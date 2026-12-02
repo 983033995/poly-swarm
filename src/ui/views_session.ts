@@ -465,25 +465,51 @@ export function renderDeliverablesPanel(snap: DashboardSnapshot, readOnly: boole
   const rows = projectDeliverables(snap);
   const task = projectTeamTaskCard(snap);
   const badge = (cls: string, text: string) => `<span class="badge ${cls}">${text}</span>`;
-  return `<section class="panel-card" aria-labelledby="delivery-evidence-title"><h2 class="section-title" id="delivery-evidence-title" tabindex="-1">${label("deliverables")}</h2>${task ? renderTaskSummary(task) : ""}<div class="deliverable-list">
+  const shortSha = (sha: string | null | undefined) => (sha ? sha.slice(0, 7) : "—");
+  const plan = snap.council_plan;
+  const planBanner = plan
+    ? `<div class="plan-frozen-banner"><div class="pill-row"><span class="badge badge-info">${esc(words(`定案冻结 r${plan.revision}`, `Plan frozen r${plan.revision}`))}</span><code class="mono">${esc(plan.plan_id)}</code>${plan.host_vendor_family ? `<span class="badge">${esc(plan.host_vendor_family)}</span>` : ""}</div><p class="muted">${esc(plan.summary)}</p></div>`
+    : "";
+  const boardPool = [...snap.board_tail, ...(snap.blackboard_messages ?? [])];
+  return `<section class="panel-card" aria-labelledby="delivery-evidence-title"><h2 class="section-title" id="delivery-evidence-title" tabindex="-1">${label("deliverables")}</h2>${planBanner}${task ? renderTaskSummary(task) : ""}<div class="deliverable-list">
 ${rows.map((item) => {
     const workerLabel = actorDisplayName(item.workerName, snap);
     const worker = esc(item.workerName);
     const disabled = item.canMerge ? "" : "disabled";
+    const evidence = snap.deliverables?.[item.workerName];
+    const latestReviewTag = evidence?.latest_review?.tag ?? null;
+    const hasDrift = Boolean(item.headSha && item.reviewedSha && item.headSha !== item.reviewedSha) || (!item.merged && item.status === "stale");
+    const blockedMsg = [...boardPool]
+      .reverse()
+      .find((m) => m.tag === "blocked" && (m.sender === item.workerName || m.text.toLowerCase().includes(`@${item.workerName.toLowerCase()}`)));
+    const reviewStatusBadge = latestReviewTag === "review_pass" && !hasDrift && !item.independentReviewNeeded
+      ? badge("badge-ok", esc(words("独立只读审校 PASS", "Strict readonly review PASS")))
+      : latestReviewTag === "review_fail"
+        ? badge("badge-err", esc(words("审校未通过 FAIL", "Strict readonly review FAIL")))
+        : !item.merged
+          ? badge("badge-warn", esc(words("待独立只读审校 PENDING", "Strict readonly review PENDING")))
+          : "";
+    const blockedBanner = blockedMsg
+      ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${esc(blockedMsg.text.replace(/\s+/g, " ").trim().slice(0, 140))}</div>`
+      : item.status === "review_failed"
+        ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${esc(words("审校未通过，合入已锁定。", "Review verdict FAIL; merge locked."))}</div>`
+        : "";
     return `<article class="deliverable-row delivery-${item.merged || item.canMerge ? "green" : "amber"}">
 <div class="section-head"><button ${buttonAttrs("open-worker-detail", "link-btn")} data-worker="${worker}" title="@${worker}">${esc(workerLabel)}</button>
 ${item.dirty === true ? badge("badge-warn", label("dirty")) : item.dirty === null ? badge("badge-warn", words("未核实", "Unverified")) : item.headSha ? badge("badge-ok", label("clean")) : ""}</div>
 <div class="mono">${esc(item.branch || "—")} → ${esc(item.targetBranch || "—")}</div>
-<div class="mono">HEAD ${esc(item.headSha || "—")}</div>
+<div class="deliverable-sha-row mono"><span>HEAD <code title="${esc(item.headSha || "—")}">${esc(shortSha(item.headSha))}</code></span>${item.reviewedSha ? `<span>${esc(words("审校基准", "Reviewed"))} <code title="${esc(item.reviewedSha)}">${esc(shortSha(item.reviewedSha))}</code></span>` : ""}</div>
 <div class="pill-row">
 ${item.merged ? badge("badge-ok", esc(item.mergedCount > 1 ? `${words("已合入", "Merged")} ×${item.mergedCount}` : words("已合入", "Merged"))) : item.status === "accepted" ? badge("badge-ok", label("reviewPassed")) : ""}
+${reviewStatusBadge}
 ${!item.merged && item.shaMatches ? badge("badge-ok", label("shaMatch")) : ""}
-${!item.merged && item.status === "stale" ? badge("badge-warn", label("staleReview")) : ""}
+${hasDrift ? badge("badge-warn", esc(words("HEAD 已漂移 · 需重新审校", "HEAD drifted · re-review required"))) : ""}
 ${!item.merged && snap.deliverables?.[item.workerName]?.latest_review?.tag === "review_fail" ? badge("badge-err", label("reviewFailed")) : ""}
 ${item.independentReviewNeeded ? badge("badge-warn", label("independentReview")) : ""}
 ${item.reviewSeq ? jump(item.reviewSeq) : ""}
 </div>
-${item.reviewText ? `<details><summary>${words("审校证据", "Review evidence")} · ${esc(item.reviewedSha ?? "—")}</summary><p class="review-text">${esc(item.reviewText)}</p></details>` : ""}
+${blockedBanner}
+${item.reviewText ? `<details><summary>${words("审校证据", "Review evidence")} · <code title="${esc(item.reviewedSha ?? "—")}">${esc(shortSha(item.reviewedSha))}</code></summary><p class="review-text">${esc(item.reviewText)}</p></details>` : ""}
 ${item.dirtyFiles.length ? `<div class="muted mono">${item.dirtyFiles.map(esc).join(" · ")}</div>` : ""}
 ${readOnly ? "" : `<div class="pill-row">
 ${item.independentReviewNeeded ? `<button ${buttonAttrs("review-candidates")} data-worker="${worker}">${label("reviewCandidates")}</button>` : ""}

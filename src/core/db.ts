@@ -2574,6 +2574,14 @@ export class PolySwarmDB {
     return normalizeRows<BoardMessage>(rows);
   }
 
+  getBoardMessage(swarmId: string, seq: number): BoardMessage | null {
+    return normalizeRow<BoardMessage>(
+      this.db
+        .prepare(`SELECT * FROM board_messages WHERE swarm_id = ? AND seq = ?`)
+        .get(swarmId, seq),
+    );
+  }
+
   getInitialWorkerBrief(swarmId: string, name: string): BoardMessage | null {
     const row = this.db.prepare(
       `SELECT m.* FROM dispatch_edges e JOIN board_messages m ON m.swarm_id=e.swarm_id AND m.seq=e.seq

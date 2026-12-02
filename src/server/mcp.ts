@@ -904,6 +904,8 @@ export function createPolySwarmMcpServer(
           "attach",
           "reopen",
           "new_wave",
+          "freeze_plan",
+          "get_plan",
         ]),
         ...SESSION_FIELDS,
         title: z.string().optional(),
@@ -954,6 +956,10 @@ export function createPolySwarmMcpServer(
           .optional(),
         ...FINISH_ACTION_OPTIONS.shape,
         replaced_by: z.string().optional().describe("For supersede, the worker name taking over this seat."),
+        request_id: z.string().optional().describe("Idempotency key for freeze_plan."),
+        acceptance: z.array(z.string()).optional().describe("Acceptance criteria for freeze_plan."),
+        host_vendor_family: z.string().nullable().optional(),
+        council_workers: z.array(z.string()).optional(),
       }),
     },
     async (raw, extra) => {
@@ -1281,6 +1287,33 @@ export function createPolySwarmMcpServer(
             return okJson(`Discarded unmerged deliverable for @${args.name}.`, {
               deliverable: deliverable as unknown as Record<string, unknown> | null,
             });
+          }
+
+          case "freeze_plan": {
+            if (!args.swarm_id) return errJson("freeze_plan requires 'swarm_id'.");
+            if (!args.request_id?.trim()) return errJson("freeze_plan requires 'request_id'.");
+            if (!args.summary?.trim()) return errJson("freeze_plan requires 'summary'.");
+            const result = await engine.freezeCouncilPlan({
+              swarm_id: args.swarm_id,
+              request_id: args.request_id,
+              summary: args.summary,
+              acceptance: args.acceptance,
+              host_vendor_family: args.host_vendor_family,
+              council_workers: args.council_workers,
+            });
+            return okJson(
+              `${result.deduplicated ? "Reused" : "Frozen"} council plan ${result.plan.plan_id} r${result.plan.revision}.`,
+              result as unknown as Record<string, unknown>,
+            );
+          }
+
+          case "get_plan": {
+            if (!args.swarm_id) return errJson("get_plan requires 'swarm_id'.");
+            const plan = engine.getCouncilPlan(args.swarm_id);
+            return okJson(
+              plan ? `Council plan ${plan.plan_id} r${plan.revision}` : "No frozen council plan.",
+              { plan: plan as unknown as Record<string, unknown> | null },
+            );
           }
         }
       } catch (err) {
@@ -1685,20 +1718,29 @@ export function createPolySwarmMcpServer(
         text: z.string(),
         channel: z.string().optional(),
         suppress_wake: z.boolean().optional(),
+        interrupt_running: z.boolean().optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
+        const suppressWake = Boolean(args.suppress_wake);
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: "user",
           channel: args.channel ?? "main",
           tag: "update",
           text: args.text,
-          suppressWake: Boolean(args.suppress_wake),
+          suppressWake,
         });
-        return okJson(`Posted #${res.message.seq}`, res as unknown as Record<string, unknown>);
+        const interrupted =
+          Boolean(args.interrupt_running) && !suppressWake
+            ? engine.interruptMentionedRunningWorkers(args.swarm_id, res.message)
+            : [];
+        return okJson(`Posted #${res.message.seq}`, {
+          ...(res as unknown as Record<string, unknown>),
+          interrupted,
+        });
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }
@@ -1709,10 +1751,12 @@ export function createPolySwarmMcpServer(
     "app_worker_action",
     {
       title: "App: Worker Action",
-      description: "Internal UI tool for cancel/switch/merge/kill/finish/gc/retire/supersede/discard/refresh_backends actions.",
+      description:
+        "Internal UI tool for cancel/interrupt_and_redirect/switch/merge/kill/finish/gc/retire/supersede/discard/refresh_backends actions.",
       inputSchema: z.object({
         action: z.enum([
           "cancel",
+          "interrupt_and_redirect",
           "switch",
           "merge",
           "kill",
@@ -1725,6 +1769,7 @@ export function createPolySwarmMcpServer(
         ]),
         swarm_id: z.string().optional(),
         name: z.string().optional(),
+        trigger_seq: z.number().int().positive().optional(),
         backend: BACKEND_ENUM.optional(),
         model: z.string().optional(),
         effort: z.string().optional(),
@@ -1782,6 +1827,13 @@ export function createPolySwarmMcpServer(
         if (args.action === "cancel") {
           const cancelled = engine.cancelWorkerTurn(args.swarm_id, args.name);
           return okJson(cancelled ? "Cancelled" : "No running turn", { cancelled });
+        }
+        if (args.action === "interrupt_and_redirect") {
+          const res = engine.interruptAndRedirectWorker(args.swarm_id, args.name, args.trigger_seq);
+          return okJson(
+            `Redirected @${res.worker_name} to #${res.trigger_seq}`,
+            res as unknown as Record<string, unknown>,
+          );
         }
         if (args.action === "switch") {
           if (!args.backend) return errJson("backend is required for switch.");
@@ -2126,6 +2178,34 @@ export function createPolySwarmMcpServer(
           ...(args.expected_revision !== undefined ? { expected_revision: args.expected_revision } : {}),
         });
         return okJson("Saved team flow", engine.previewTeamFlow(undefined, hostOpts));
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_read_board_image",
+    {
+      title: "App: Read Contained Board Image",
+      description: "Internal UI tool to safely read an image artifact inside the active swarm workspace as a bounded data URI.",
+      inputSchema: z.object({
+        swarm_id: z.string(),
+        path: z.string(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const media = engine.resolveContainedSwarmMedia(args.swarm_id, args.path, 512 * 1024);
+        const buf = fs.readFileSync(media.absPath);
+        const dataUri = `data:${media.mime};base64,${buf.toString("base64")}`;
+        return okJson("ok", {
+          data_uri: dataUri,
+          mime: media.mime,
+          size: media.size,
+          path: args.path,
+        });
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }

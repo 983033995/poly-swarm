@@ -20,6 +20,7 @@ import type {
   CapabilityTag,
   ChannelRecord,
   ConversationArchivesPayload,
+  CouncilPlanRecord,
   CouncilResolution,
   CouncilSeatCandidate,
   CustomAgentSpec,
@@ -492,6 +493,28 @@ interface SwarmLifecycleContext {
   merges: WorkerMergeRecord[];
   assignments: WorkerAssignmentRecord[];
   seatMap: Map<string, WorkerSeatLifecycleRecord>;
+}
+
+export class SwarmMediaError extends Error {
+  readonly status: 400 | 403 | 404 | 413;
+
+  constructor(status: 400 | 403 | 404 | 413, message: string) {
+    super(message);
+    this.name = "SwarmMediaError";
+    this.status = status;
+  }
+}
+
+const ALLOWED_SWARM_MEDIA_MIMES: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+function isPathContainedInRoot(target: string, root: string): boolean {
+  return target === root || target.startsWith(root + path.sep);
 }
 
 export class PolySwarmEngine extends EventEmitter {
@@ -7825,6 +7848,258 @@ export class PolySwarmEngine extends EventEmitter {
     };
   }
 
+  interruptAndRedirectWorker(
+    swarmId: string,
+    workerName: string,
+    triggerSeq?: number,
+  ): { cancelled: boolean; worker_name: string; trigger_seq: number } {
+    this.assertSwarmWritable(swarmId);
+    const worker = this.db.getWorker(swarmId, workerName);
+    if (!worker) {
+      throw new Error(`Worker '@${workerName}' not found in swarm '${swarmId}'.`);
+    }
+    if (!this.isSeatActive(worker)) {
+      throw new Error(`Worker '@${workerName}' seat is not active.`);
+    }
+    const resolvedSeq =
+      triggerSeq ??
+      this.db.getPendingDispatch(swarmId, workerName)?.trigger_seq ??
+      this.db.readBoardTail(swarmId, 1)[0]?.seq ??
+      0;
+    if (!Number.isInteger(resolvedSeq) || resolvedSeq <= 0) {
+      throw new Error(`No target message seq available to redirect '@${workerName}'.`);
+    }
+    if (!this.db.getBoardMessage(swarmId, resolvedSeq)) {
+      throw new Error(`Board message #${resolvedSeq} not found in swarm '${swarmId}'.`);
+    }
+    const cancelled = this.cancelWorkerTurn(swarmId, workerName, { skipReviewSlotPromotion: true });
+    this.db.transaction(() => {
+      this.preserveUncertainRecoveryBeforeEnqueueInTx(swarmId, workerName);
+      this.db.enqueuePendingDispatch(swarmId, workerName, resolvedSeq);
+    });
+    this.scheduleWorkerRun(swarmId, workerName, resolvedSeq, { alreadyEnqueued: true });
+    return {
+      cancelled,
+      worker_name: workerName,
+      trigger_seq: resolvedSeq,
+    };
+  }
+
+  interruptMentionedRunningWorkers(swarmId: string, message: BoardMessage): string[] {
+    const mentioned = new Set<string>();
+    try {
+      const parsed = JSON.parse(message.mentions_json) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === "string" && item.trim()) {
+            mentioned.add(item.trim().toLowerCase());
+          }
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+    for (const name of parseMessageSignals(message.text).mentions) {
+      mentioned.add(name.toLowerCase());
+    }
+    if (mentioned.size === 0) return [];
+    const seatMap = new Map(
+      this.db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s]),
+    );
+    const interrupted: string[] = [];
+    for (const worker of this.db.listWorkers(swarmId)) {
+      if (!mentioned.has(worker.name.toLowerCase())) continue;
+      if (!this.isSeatActive(worker, seatMap)) continue;
+      const isRunning =
+        worker.state === "working" ||
+        this.runningWorkers.has(this.workerKey(swarmId, worker.name));
+      if (!isRunning) continue;
+      this.interruptAndRedirectWorker(swarmId, worker.name, message.seq);
+      interrupted.push(worker.name);
+    }
+    return interrupted;
+  }
+
+  getCouncilPlan(swarmId: string): CouncilPlanRecord | null {
+    const raw = this.db.getAppKv<CouncilPlanRecord>(`council_plan:${swarmId}`);
+    if (!raw || typeof raw !== "object" || !raw.plan_id) return null;
+    return raw;
+  }
+
+  async freezeCouncilPlan(input: {
+    swarm_id: string;
+    request_id: string;
+    summary: string;
+    acceptance?: string[];
+    host_vendor_family?: string | null;
+    council_workers?: string[];
+  }): Promise<{ plan: CouncilPlanRecord; deduplicated: boolean }> {
+    this.assertSwarmWritable(input.swarm_id);
+    const requestId = input.request_id.trim();
+    const summary = input.summary.trim();
+    if (!requestId) {
+      throw new Error("request_id is required to freeze a council plan.");
+    }
+    if (!summary) {
+      throw new Error("summary is required to freeze a council plan.");
+    }
+    const acceptance = (input.acceptance ?? [])
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const councilWorkers = [
+      ...new Set(
+        (input.council_workers ?? [])
+          .map((name) => name.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    ];
+    const hostVendorFamily =
+      input.host_vendor_family !== undefined
+        ? input.host_vendor_family?.trim() || null
+        : this.resolveHostContext().vendor_family;
+
+    const { plan, deduplicated } = this.db.transaction(() => {
+      const existing = this.getCouncilPlan(input.swarm_id);
+      if (existing && existing.request_id === requestId) {
+        return { plan: existing, deduplicated: true };
+      }
+      const next: CouncilPlanRecord = {
+        swarm_id: input.swarm_id,
+        plan_id: existing?.plan_id ?? `plan-${crypto.randomUUID().slice(0, 8)}`,
+        revision: (existing?.revision ?? 0) + 1,
+        request_id: requestId,
+        summary,
+        acceptance,
+        host_vendor_family: hostVendorFamily,
+        council_workers: councilWorkers,
+        frozen_at: Date.now(),
+      };
+      this.db.setAppKv(`council_plan:${input.swarm_id}`, next);
+      return { plan: next, deduplicated: false };
+    });
+
+    if (!deduplicated) {
+      const lines = [
+        `[plan_frozen] ${plan.plan_id} · r${plan.revision}`,
+        plan.summary,
+      ];
+      if (plan.acceptance.length > 0) {
+        lines.push(`Acceptance: ${plan.acceptance.join("; ")}`);
+      }
+      await this.postMessage({
+        swarm_id: input.swarm_id,
+        sender: "coordinator",
+        channel: "main",
+        tag: "update",
+        text: lines.join("\n"),
+        suppressWake: true,
+      });
+    }
+    return { plan, deduplicated };
+  }
+
+  resolveContainedSwarmMedia(
+    swarmId: string,
+    rawPath: string,
+    maxBytes: number,
+  ): { absPath: string; mime: string; size: number } {
+    const cleaned = rawPath.trim();
+    if (!cleaned || cleaned.includes("\0") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) {
+      throw new SwarmMediaError(400, "Invalid image path.");
+    }
+    const ext = path.extname(cleaned).toLowerCase();
+    const mime = ALLOWED_SWARM_MEDIA_MIMES[ext];
+    if (!mime) {
+      throw new SwarmMediaError(
+        400,
+        `Unsupported image extension '${ext || "(none)"}'; allowed: .png, .jpg, .jpeg, .webp, .gif.`,
+      );
+    }
+    const swarm = this.db.getSwarm(swarmId);
+    if (!swarm) {
+      throw new SwarmMediaError(404, `Swarm '${swarmId}' not found.`);
+    }
+    const rawRoots = [
+      swarm.repo_root,
+      ...this.db
+        .listWorkers(swarmId)
+        .map((w) => w.workspace_path)
+        .filter((p): p is string => Boolean(p)),
+    ];
+    const lexicalRoots: string[] = [];
+    const realRoots: string[] = [];
+    const seenLexical = new Set<string>();
+    const seenReal = new Set<string>();
+    for (const root of rawRoots) {
+      const lex = path.resolve(root);
+      if (!seenLexical.has(lex)) {
+        seenLexical.add(lex);
+        lexicalRoots.push(lex);
+      }
+      try {
+        const real = fs.realpathSync(root);
+        if (!seenReal.has(real)) {
+          seenReal.add(real);
+          realRoots.push(real);
+        }
+      } catch {
+        // skip inaccessible root
+      }
+    }
+    if (realRoots.length === 0) {
+      throw new SwarmMediaError(403, "No valid workspace containment roots exist for this swarm.");
+    }
+
+    let matchedReal: string | null = null;
+    if (path.isAbsolute(cleaned)) {
+      const resolvedAbs = path.resolve(cleaned);
+      const lexContained = [...lexicalRoots, ...realRoots].some((root) =>
+        isPathContainedInRoot(resolvedAbs, root),
+      );
+      if (!lexContained) {
+        throw new SwarmMediaError(403, "Image path is outside swarm workspace roots.");
+      }
+      if (!fs.existsSync(resolvedAbs)) {
+        throw new SwarmMediaError(404, "Image artifact not found.");
+      }
+      const realTarget = fs.realpathSync(resolvedAbs);
+      if (!realRoots.some((root) => isPathContainedInRoot(realTarget, root))) {
+        throw new SwarmMediaError(403, "Symlink image target escapes swarm workspace roots.");
+      }
+      matchedReal = realTarget;
+    } else {
+      let anyLexicallyContained = false;
+      let sawRealEscape = false;
+      for (const root of realRoots) {
+        const candidate = path.resolve(root, cleaned);
+        if (!isPathContainedInRoot(candidate, root)) continue;
+        anyLexicallyContained = true;
+        if (!fs.existsSync(candidate)) continue;
+        const realTarget = fs.realpathSync(candidate);
+        if (realRoots.some((r) => isPathContainedInRoot(realTarget, r))) {
+          matchedReal = realTarget;
+          break;
+        }
+        sawRealEscape = true;
+      }
+      if (!anyLexicallyContained || (sawRealEscape && !matchedReal)) {
+        throw new SwarmMediaError(403, "Image path escapes swarm workspace roots.");
+      }
+      if (!matchedReal) {
+        throw new SwarmMediaError(404, "Image artifact not found.");
+      }
+    }
+
+    const st = fs.statSync(matchedReal);
+    if (!st.isFile()) {
+      throw new SwarmMediaError(400, "Image path must point to a regular file.");
+    }
+    if (st.size > maxBytes) {
+      throw new SwarmMediaError(413, `Image size ${st.size} exceeds limit (${maxBytes} bytes).`);
+    }
+    return { absPath: matchedReal, mime, size: st.size };
+  }
+
   async listAgyCompanyModels(id: string, refresh = false): Promise<BackendModelOption[]> {
     if (!this.db.listAgyCompanies().some((company) => company.id === id)) {
       throw new Error("这家 Antigravity 外包公司不存在。");
@@ -7965,6 +8240,10 @@ export class PolySwarmEngine extends EventEmitter {
       channels: parseChannelsJson(w.channels_json),
       latest_turn: this.db.getLatestWorkerTurn(swarmId, w.name),
       latest_event: this.db.getLatestWorkerEvent(swarmId, w.name),
+      pending_dispatch_seq: (() => {
+        const pending = this.db.getPendingDispatch(swarmId, w.name);
+        return pending?.status === "pending" ? pending.trigger_seq : null;
+      })(),
       usage: u,
       pending_approval_count: extras?.pendingCount ?? 0,
       takeover: extras?.swarm
@@ -8640,6 +8919,7 @@ export class PolySwarmEngine extends EventEmitter {
         staff_roster: staffRoster,
         team_flow: teamFlow,
         host_context: hostContext,
+        council_plan: null,
         dispatch_policy: dispatchPolicy,
         dispatch_graph: null,
         config_path: this.config.configPath,
@@ -8755,6 +9035,7 @@ export class PolySwarmEngine extends EventEmitter {
       staff_roster: staffRoster,
       team_flow: teamFlow,
       host_context: hostContext,
+      council_plan: this.getCouncilPlan(swarm.id),
       dispatch_policy: dispatchPolicy,
       dispatch_graph: dispatchGraph,
       active_risks: lifecycle ? this.buildActiveRisks(swarm, rawWorkers, lifecycle) : [],

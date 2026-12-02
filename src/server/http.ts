@@ -13,6 +13,7 @@ import {
   CUSTOM_AGENT_REQUEST,
   FINISH_ACTION_OPTIONS,
   FinishBlockedError,
+  SwarmMediaError,
   TEAM_FLOW_REQUEST,
   TeamFlowRevisionConflictError,
   UI_PREFERENCES_PATCH,
@@ -544,17 +545,41 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         return;
       }
 
+      if (req.method === "GET" && url.pathname === "/api/swarm-media") {
+        const swarmId = url.searchParams.get("swarm_id")?.trim() || "";
+        const rawPath = url.searchParams.get("path")?.trim() || "";
+        if (!swarmId || !rawPath) {
+          throw new HttpError(400, "swarm_id and path query parameters are required");
+        }
+        const media = engine.resolveContainedSwarmMedia(swarmId, rawPath, 10 * 1024 * 1024);
+        const buf = fs.readFileSync(media.absPath);
+        res.writeHead(200, {
+          "Content-Type": media.mime,
+          "Content-Length": buf.byteLength,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, max-age=60",
+        });
+        res.end(buf);
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/api/board") {
         const body = await readJsonBody(req);
+        const swarmId = String(body.swarm_id || "");
+        const suppressWake = Boolean(body.suppress_wake);
         const result = await engine.postMessage({
-          swarm_id: String(body.swarm_id || ""),
+          swarm_id: swarmId,
           sender: "user",
           channel: typeof body.channel === "string" ? body.channel : "main",
           tag: "update",
           text: String(body.text || ""),
-          suppressWake: Boolean(body.suppress_wake),
+          suppressWake,
         });
-        sendJson(res, 200, result);
+        const interrupted =
+          Boolean(body.interrupt_running) && !suppressWake
+            ? engine.interruptMentionedRunningWorkers(swarmId, result.message)
+            : [];
+        sendJson(res, 200, { ...result, interrupted });
         return;
       }
 
@@ -650,6 +675,18 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
             sendJson(res, 200, { cancelled: engine.cancelWorkerTurn(swarmId, name) });
             return;
           }
+          if (action === "interrupt_and_redirect") {
+            if (!swarmId || !name) {
+              throw new HttpError(400, "swarm_id and name are required for interrupt_and_redirect");
+            }
+            const rawSeq = body.trigger_seq;
+            if (rawSeq !== undefined && (!Number.isInteger(rawSeq) || Number(rawSeq) <= 0)) {
+              throw new HttpError(400, "trigger_seq must be a positive integer");
+            }
+            const triggerSeq = rawSeq !== undefined ? Number(rawSeq) : undefined;
+            sendJson(res, 200, engine.interruptAndRedirectWorker(swarmId, name, triggerSeq));
+            return;
+          }
           if (action === "switch") {
             const nextBackend = String(body.backend || "");
             if (!isValidBackendId(nextBackend)) {
@@ -693,7 +730,10 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      const status = err instanceof HttpError || err instanceof TeamActionError ? err.status : 500;
+      const status =
+        err instanceof HttpError || err instanceof TeamActionError || err instanceof SwarmMediaError
+          ? err.status
+          : 500;
       sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
     }
   });

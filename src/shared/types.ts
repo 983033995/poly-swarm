@@ -595,6 +595,7 @@ export interface WorkerSummary extends WorkerRecord {
   channels: string[];
   latest_turn: TurnRecord | null;
   latest_event: WorkerEvent | null;
+  pending_dispatch_seq?: number | null;
   usage: UsageAggregate;
   pending_approval_count?: number;
   takeover?: TerminalTakeoverInfo;

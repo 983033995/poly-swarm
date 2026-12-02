@@ -15,27 +15,81 @@ export function esc(value: unknown): string {
 
 export interface MarkdownRenderOptions {
   mentionLabels?: ReadonlyMap<string, string>;
+  resolveImageUrl?: (rawSrc: string) => string | null;
+  isLazyImagePath?: (rawSrc: string) => boolean;
+}
+
+const SAFE_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+export function isSafeWorkspaceImageRef(rawSrc: string): boolean {
+  const trimmed = (rawSrc ?? "").trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (/[\u0000-\u001f"'<>\\]/.test(trimmed)) return false;
+  if (trimmed.startsWith("//") || URL_SCHEME_RE.test(trimmed)) return false;
+  return SAFE_IMAGE_EXT_RE.test(trimmed);
+}
+
+export function isSafeRenderedImageUrl(url: string): boolean {
+  const trimmed = (url ?? "").trim();
+  if (!trimmed || /[\s"'<>\\]/.test(trimmed)) return false;
+  if (trimmed.startsWith("/api/swarm-media?")) return true;
+  return /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed);
+}
+
+function buildBoardImageCard(
+  rawSrc: string,
+  escapedAltOrCaption: string,
+  opts?: MarkdownRenderOptions,
+): string | null {
+  const trimmed = rawSrc.trim();
+  if (!trimmed || trimmed.includes("&") || /[\u0000-\u001f"'<>\\]/.test(trimmed)) {
+    return null;
+  }
+  const caption = escapedAltOrCaption.trim() || esc(trimmed.split("/").pop() || trimmed);
+  const resolved = opts?.resolveImageUrl?.(trimmed) ?? null;
+  if (resolved) {
+    if (!isSafeRenderedImageUrl(resolved)) return null;
+    return `<figure class="board-img-card"><img class="board-img" src="${esc(resolved)}" alt="${caption}" loading="lazy" /><figcaption>${caption}</figcaption></figure>`;
+  }
+  if (opts?.isLazyImagePath?.(trimmed)) {
+    return `<figure class="board-img-card is-loading" data-board-img-path="${esc(trimmed)}"><span class="board-img-placeholder">${caption}</span></figure>`;
+  }
+  return null;
 }
 
 function renderInline(raw: string, opts?: MarkdownRenderOptions): string {
   const codeTokens: string[] = [];
-  // Step 1: Escape raw HTML first, then extract inline code spans from the escaped string?
-  // Wait: backticks are unaffected by esc(), whereas content inside `...` MUST be escaped
-  // and must NOT be transformed by bold/italic/@mention/tag rules.
-  // Doing esc() first handles `<`, `>`, `&`, `"`, `'`; then extracting `...` puts the
-  // already-escaped code slice safely into a placeholder. Note ASCII backtick ` is preserved.
+  const wantsImages = Boolean(opts?.resolveImageUrl || opts?.isLazyImagePath);
   const escaped = esc(raw);
   const withCodeHolders = escaped.replace(/`([^`\n]+)`/g, (_m, code: string) => {
     const idx = codeTokens.length;
+    if (wantsImages && isSafeWorkspaceImageRef(code)) {
+      const card = buildBoardImageCard(code, code, opts);
+      if (card) {
+        codeTokens.push(card);
+        return `\uE000CODE${idx}\uE001`;
+      }
+    }
     codeTokens.push(`<code class="inline-code">${code}</code>`);
     return `\uE000CODE${idx}\uE001`;
   });
 
-  let formatted = withCodeHolders
+  const withImageHolders = wantsImages
+    ? withCodeHolders.replace(/!\[([^\]\n]{0,200})\]\(([^)\s\n]+)\)/g, (full, alt: string, src: string) => {
+        const card = buildBoardImageCard(src, alt, opts);
+        if (!card) return full;
+        const idx = codeTokens.length;
+        codeTokens.push(card);
+        return `\uE000CODE${idx}\uE001`;
+      })
+    : withCodeHolders;
+
+  let formatted = withImageHolders
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^\w\\*])\*([^*\n]+)\*(?=[^\w*]|$)/g, "$1<em>$2</em>")
     .replace(
-      /\[(review_pass|review_fail|done|blocked|update|brief|stall)\]/g,
+      /\[(review_pass|review_fail|done|blocked|update|brief|stall|plan_frozen)\]/g,
       '<span class="md-tag md-tag-$1">[$1]</span>',
     )
     .replace(
@@ -184,7 +238,10 @@ function renderBlocksFromLines(text: string, opts?: MarkdownRenderOptions): stri
       i += 1;
     }
     if (paraLines.length > 0) {
-      html.push(`<p class="md-p">${paraLines.map((l) => renderInline(l, opts)).join("<br />")}</p>`);
+      const renderedPara = paraLines.map((l) => renderInline(l, opts)).join("<br />");
+      const tag = renderedPara.includes('<figure class="board-img-card') ? 'div class="md-p md-has-media"' : 'p class="md-p"';
+      const closeTag = tag.startsWith("div") ? "div" : "p";
+      html.push(`<${tag}>${renderedPara}</${closeTag}>`);
     }
   }
 

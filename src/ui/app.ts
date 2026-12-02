@@ -57,7 +57,7 @@ import {
   renderEmployeeAvatarSvg,
 } from "./avatars_3d.js";
 import { applyPreferences, getLanguage, getPreferences, t, hydratePreferences } from "./i18n.js";
-import { esc, renderMarkdown } from "./markdown.js";
+import { esc, isSafeRenderedImageUrl, isSafeWorkspaceImageRef, renderMarkdown } from "./markdown.js";
 import {
   applyMentionSelection,
   buildMentionCandidates,
@@ -81,6 +81,7 @@ import {
   normalizeTab,
   normalizeWorkbenchFilter,
   parseFinishBlockedError,
+  parseMentions,
   projectDeliverables,
   projectBlackboard,
   policyLayerBadgeClass,
@@ -2195,6 +2196,100 @@ function renderCandidateDrawer(): string {
   </section></div>`;
 }
 
+const boardImageCache = new Map<string, string | "error">();
+const boardImageInflight = new Map<string, Promise<void>>();
+
+function encodeMediaQueryVal(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function hydrateBoardImages(swarmId: string | null | undefined): void {
+  if (!swarmId || !isMcpMode || !mcpApp) return;
+  const cards = [
+    ...document.querySelectorAll<HTMLElement>(".board-img-card[data-board-img-path]"),
+  ];
+  for (const card of cards) {
+    const rawPath = card.dataset.boardImgPath;
+    if (!rawPath || !isSafeWorkspaceImageRef(rawPath)) continue;
+    const cacheKey = `${swarmId}::${rawPath}`;
+    const cached = boardImageCache.get(cacheKey);
+    if (cached && cached !== "error" && isSafeRenderedImageUrl(cached)) {
+      const caption = card.textContent?.trim() || rawPath.split("/").pop() || rawPath;
+      card.classList.remove("is-loading");
+      card.removeAttribute("data-board-img-path");
+      card.innerHTML = `<img class="board-img" src="${esc(cached)}" alt="${esc(caption)}" loading="lazy" /><figcaption>${esc(caption)}</figcaption>`;
+      continue;
+    }
+    if (cached === "error" || boardImageInflight.has(cacheKey)) continue;
+    const req = callBackendTool<{ data_uri?: string }>(
+      "app_read_board_image",
+      { swarm_id: swarmId, path: rawPath },
+      {
+        method: "GET",
+        url: `/api/swarm-media?swarm_id=${encodeMediaQueryVal(swarmId)}&path=${encodeMediaQueryVal(rawPath)}`,
+      },
+    )
+      .then((res) => {
+        const uri = res?.data_uri?.trim() || "";
+        if (isSafeRenderedImageUrl(uri)) {
+          boardImageCache.set(cacheKey, uri);
+          if (state.snapshot?.swarm?.id === swarmId) render();
+        } else {
+          boardImageCache.set(cacheKey, "error");
+        }
+      })
+      .catch(() => {
+        boardImageCache.set(cacheKey, "error");
+      })
+      .finally(() => {
+        boardImageInflight.delete(cacheKey);
+      });
+    boardImageInflight.set(cacheKey, req);
+  }
+}
+
+function findMentionedWorkingWorkers(text: string, snap: DashboardSnapshot | null): WorkerSummary[] {
+  if (!snap || !text.trim()) return [];
+  const names = new Set<string>();
+  const re = /(?:^|[^a-zA-Z0-9._-])@([a-z0-9][a-z0-9_-]{0,31})\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m[1]) names.add(m[1].toLowerCase());
+  }
+  if (names.size === 0) return [];
+  const hasAll = names.has("all");
+  return snap.workers.filter(
+    (w) => w.state === "working" && (hasAll || names.has(w.name.toLowerCase())),
+  );
+}
+
+function updateComposerWorkingHint(): void {
+  const hintEl = document.getElementById("composer-working-hint");
+  if (!hintEl) return;
+  const inp = document.getElementById("board-input") as
+    | HTMLInputElement
+    | HTMLTextAreaElement
+    | null;
+  const snap = state.snapshot;
+  if (!inp || !snap || isReadOnly() || state.silentPost) {
+    hintEl.classList.add("hidden");
+    hintEl.innerHTML = "";
+    return;
+  }
+  const working = findMentionedWorkingWorkers(inp.value, snap);
+  if (working.length === 0) {
+    hintEl.classList.add("hidden");
+    hintEl.innerHTML = "";
+    return;
+  }
+  const names = working.map((w) => `@${actorDisplayName(w.name, snap)}`).join(" · ");
+  hintEl.classList.remove("hidden");
+  hintEl.innerHTML = `<span>⏳ ${esc(names)} ${esc(tr("正在执行当前轮；直接发送将排队，或点击「中止并发送」", "is busy on the current turn; send queues it, or interrupt & send"))}</span><button type="button" class="btn btn-sm-pad btn-warn" data-action="post-board-interrupt">${esc(tr("中止并发送", "Interrupt & send"))}</button>`;
+}
+
 function renderBoard(snap: DashboardSnapshot): string {
   if (!snap.swarm) return renderSessionEmptyCard(snap);
   const channels = ["main", ...snap.channels.map((c) => c.name).filter((c) => c !== "main"), "*"];
@@ -2241,6 +2336,16 @@ function renderBoard(snap: DashboardSnapshot): string {
         esc(`${workerTitleWithSeat(w, snap.staff_roster)} · ${w.backend}`));
     }),
   ].join("");
+  const swarmIdVal = snap.swarm.id;
+  const resolveImageUrl = (rawSrc: string): string | null => {
+    if (!isSafeWorkspaceImageRef(rawSrc)) return null;
+    if (!isMcpMode) {
+      return `/api/swarm-media?swarm_id=${encodeMediaQueryVal(swarmIdVal)}&path=${encodeMediaQueryVal(rawSrc)}`;
+    }
+    const cached = boardImageCache.get(`${swarmIdVal}::${rawSrc}`);
+    return cached && cached !== "error" && isSafeRenderedImageUrl(cached) ? cached : null;
+  };
+  const isLazyImagePath = (rawSrc: string): boolean => isMcpMode && isSafeWorkspaceImageRef(rawSrc);
   const list = msgs.map((m, index) => {
     const sender = workers.get(m.sender);
     const mine = !sender && (m.sender === "user" || m.sender === "coordinator");
@@ -2255,6 +2360,24 @@ function renderBoard(snap: DashboardSnapshot): string {
     const accent = mine ? m.sender === "user" ? "var(--ok)" : "var(--accent-hi)" : sender ? BACKEND_COLORS[sender.backend] ?? BACKEND_COLORS.mock! : "var(--tx-3)";
     const speaker = mine ? renderChatIdentityAvatar(m.sender === "user" ? "user" : "coordinator") : sender ? staffAvatar(sender, 34) :
       `<span class="chat-fallback-avatar" aria-hidden="true">${esc(m.sender.slice(0, 2).toUpperCase())}</span>`;
+    const mentions = m.sender === "user" && !readOnly ? parseMentions(m) : [];
+    const hasAllMention = mentions.includes("all");
+    const queuedWorkers = mentions.length > 0
+      ? snap.workers.filter((w) => {
+          if (w.state !== "working") return false;
+          if (!hasAllMention && !mentions.includes(w.name.toLowerCase())) return false;
+          if (w.pending_dispatch_seq == null) return false;
+          if (w.latest_turn?.trigger_seq === m.seq) return false;
+          return w.pending_dispatch_seq === m.seq || (
+            w.latest_turn?.trigger_seq != null &&
+            m.seq > w.latest_turn.trigger_seq &&
+            w.pending_dispatch_seq >= m.seq
+          );
+        })
+      : [];
+    const queueBarHtml = queuedWorkers
+      .map((w) => `<div class="board-queue-bar"><span class="badge badge-warn">⏳ ${esc(tr(`已排队 · @${actorDisplayName(w.name, snap)} 当前轮结束后送达`, `Queued · delivers after @${actorDisplayName(w.name, snap)} finishes current turn`))}</span><button type="button" class="btn btn-sm-pad" data-action="interrupt-redirect" data-worker="${esc(w.name)}" data-seq="${esc(m.seq)}">${esc(tr("立即中止旧轮并改派", "Interrupt & redirect"))}</button></div>`)
+      .join("");
     return `<article class="board-item chat-message ${mine ? "is-user" : system ? "is-system" : "is-employee"}${continues ? " is-continuation" : ""}${state.highlightedSeq === m.seq ? " is-highlight" : ""}" data-seq="${esc(m.seq)}" tabindex="-1" aria-label="${name} · ${tag.label}" style="--speaker:${esc(accent)}">
       ${system ? "" : `<div class="chat-avatar-slot">${continues ? "" : speaker}</div>`}
       <div class="message-main">${continues ? "" : `<div class="board-meta">
@@ -2265,8 +2388,9 @@ function renderBoard(snap: DashboardSnapshot): string {
         ${state.boardChannelFilter === "*" ? `<span class="badge">#${esc(m.channel)}</span>` : ""}
       </div>`}
       ${extra.some((item) => item.seq === m.seq) ? `<span class="chat-archived-source">${tr("从黑板定位 · 不在近期聊天窗口内", "From the coordination board · Outside the recent chat window")}</span>` : ""}
-      <div class="board-text md-body">${renderMarkdown(long && !expanded ? `${m.text.split("\n").slice(0, 8).join("\n").slice(0, 420)}…` : m.text, { mentionLabels })}</div>
+      <div class="board-text md-body">${renderMarkdown(long && !expanded ? `${m.text.split("\n").slice(0, 8).join("\n").slice(0, 420)}…` : m.text, { mentionLabels, resolveImageUrl, isLazyImagePath })}</div>
       ${long ? `<button ${buttonAttrs("toggle-board-more", "link-btn")} data-seq="${esc(m.seq)}">${expanded ? tr("收起", "Collapse") : tr("展开全文", "Read more")}</button>` : ""}
+      ${queueBarHtml}
       <footer class="message-foot"><time>${esc(fmtTime(m.created_at))}</time><span>#${esc(m.seq)}</span>
         ${readOnly || system ? "" : `<button class="link-btn" type="button" data-action="quote-seq" data-seq="${esc(m.seq)}">${tr("引用", "Quote")}</button>`}
         ${sendToChat ? `<button ${buttonAttrs("send-to-chat", "link-btn")} data-seq="${esc(m.seq)}">${esc(t("backToChat"))}</button>` : ""}</footer></div>
@@ -2290,6 +2414,7 @@ function renderBoard(snap: DashboardSnapshot): string {
       <div class="board-list" aria-label="${tr("群聊消息", "Chat messages")}" tabindex="0">${list || `<p class="chat-empty">${tr("当前筛选下没有消息", "No messages match these filters")}</p>`}</div>
       <div class="composer-wrap">
         <div class="segmented composer-modes" data-silent="${state.silentPost}" role="group" aria-label="${tr("发送方式", "Posting mode")}">${([["silent",true],["notify",false]] as const).map(([label, silent]) => `<button type="button" aria-pressed="${state.silentPost === silent}" data-action="set-post-mode" data-silent="${silent}" ${disabled}>${esc(t(label))}</button>`).join("")}</div>
+        <div id="composer-working-hint" class="composer-working-hint hidden" role="status"></div>
         <div id="mention-popover" class="mention-popover hidden" role="listbox"></div>
         <div class="composer">
           <button ${buttonAttrs("insert-at", "btn btn-icon")} ${disabled}>@</button>
@@ -3102,6 +3227,8 @@ function render(boardJumpSeq?: number): void {
   state.lastRenderDigest = computeRenderDigest();
   bindDomEvents();
   restoreInputStates(saved);
+  updateComposerWorkingHint();
+  hydrateBoardImages(snap.swarm?.id);
   if (previousPage === page && (global || sameSwarm)) {
     root.querySelectorAll("details").forEach((item, i) => { if (openDetails[i] !== undefined) item.open = openDetails[i]!; });
     let filteredScroll = sameEmployeeView ? scroll : scroll.filter(({ selector }) => selector !== ".employee-detail");
@@ -3159,7 +3286,7 @@ async function sendWorkerFollowUp(workerName: string): Promise<void> {
   }
 }
 
-async function postBoardMessage(): Promise<void> {
+async function postBoardMessage(interruptRunning = false): Promise<void> {
   if (isReadOnly()) {
     showToast(t("readonly"));
     return;
@@ -3172,10 +3299,17 @@ async function postBoardMessage(): Promise<void> {
   const text = inp?.value.trim();
   if (!text || !swarmId) return;
   const ch = state.boardChannelFilter === "*" ? "main" : state.boardChannelFilter;
+  const suppressWake = interruptRunning ? false : state.silentPost;
   try {
-    await callBackendTool(
+    const res = await callBackendTool<{ interrupted?: string[] }>(
       "app_board_post",
-      { swarm_id: swarmId, text, channel: ch, suppress_wake: state.silentPost },
+      {
+        swarm_id: swarmId,
+        text,
+        channel: ch,
+        suppress_wake: suppressWake,
+        ...(interruptRunning ? { interrupt_running: true } : {}),
+      },
       { method: "POST", url: "/api/board" },
     );
     if (inp) {
@@ -3183,7 +3317,16 @@ async function postBoardMessage(): Promise<void> {
       inp.style.height = "auto";
     }
     closeMentionPopover();
-    showToast("已发送到群聊");
+    updateComposerWorkingHint();
+    const interrupted = Array.isArray(res?.interrupted) ? res.interrupted : [];
+    showToast(
+      interrupted.length > 0
+        ? tr(
+            `已中止旧轮并改派: ${interrupted.map((n) => `@${n}`).join(", ")}`,
+            `Interrupted and redirected: ${interrupted.map((n) => `@${n}`).join(", ")}`,
+          )
+        : tr("已发送到群聊", "Posted to chat"),
+    );
     await refreshDashboard();
   } catch (err) {
     showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -3245,6 +3388,7 @@ function renderMentionPopover(): void {
 }
 
 function refreshMentionFromInput(inp: HTMLInputElement | HTMLTextAreaElement): void {
+  updateComposerWorkingHint();
   if (mentionBlurTimer) {
     window.clearTimeout(mentionBlurTimer);
     mentionBlurTimer = null;
@@ -3296,6 +3440,7 @@ function selectMentionCandidate(index: number): void {
   inp.focus();
   inp.setSelectionRange(nextCursor, nextCursor);
   closeMentionPopover();
+  updateComposerWorkingHint();
 }
 
 async function jumpToWorker(swarmId: string, worker: string): Promise<void> {
@@ -5539,7 +5684,39 @@ function bindDomEvents(): void {
         return;
       }
       if (action === "post-board") {
-        await postBoardMessage();
+        await postBoardMessage(false);
+        return;
+      }
+      if (action === "post-board-interrupt") {
+        await postBoardMessage(true);
+        return;
+      }
+      if (action === "interrupt-redirect" && worker && swarmId && !isReadOnly()) {
+        const triggerSeq = Number(btn.dataset.seq);
+        if (!Number.isInteger(triggerSeq) || triggerSeq <= 0) return;
+        try {
+          await callBackendTool(
+            "app_worker_action",
+            {
+              action: "interrupt_and_redirect",
+              swarm_id: swarmId,
+              name: worker,
+              trigger_seq: triggerSeq,
+            },
+            { method: "POST", url: "/api/worker-action" },
+          );
+          showToast(
+            tr(
+              `已中止旧轮并改派 @${worker} → #${triggerSeq}`,
+              `Interrupted and redirected @${worker} to #${triggerSeq}`,
+            ),
+          );
+          await refreshDashboard();
+        } catch (err) {
+          showToast(
+            `改派失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         return;
       }
       if (action === "send-to-chat" && btn.dataset.seq && mcpApp && state.snapshot) {
