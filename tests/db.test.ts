@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import { parseMessageSignals, PolySwarmDB } from "../src/core/db.js";
+import { buildSessionTurnUsageItem } from "../src/core/pricing.js";
 
 const tmpDirs: string[] = [];
 
@@ -83,6 +84,48 @@ describe("PolySwarmDB", () => {
     } finally {
       left.close();
       right.close();
+    }
+  });
+
+  it("imports a newly added legacy talent source even when the old boolean latch is already set", () => {
+    const host = makeDb();
+    const newSource = makeDb();
+    const sharedPath = path.join(path.dirname(host.dbPath), "talent.db");
+    const newId = "agy-" + "b".repeat(24);
+    try {
+      // 先在共享库建立 Boolean 闩（模拟已装过 Codex/Antigravity 的存量用户）。
+      const first = new PolySwarmDB(path.dirname(host.dbPath), { file: sharedPath, legacyFiles: [] });
+      first.close();
+      const latch = new DatabaseSync(sharedPath);
+      latch.exec("CREATE TABLE IF NOT EXISTS app_kv (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER)");
+      latch.prepare("INSERT OR REPLACE INTO app_kv (key,value_json,updated_at) VALUES (?,?,?)")
+        .run("legacy_talent_imported", "true", Date.now());
+      latch.close();
+
+      // 新源带有独有员工；即便闩已置位也应被增量导入。
+      const roster = [{ id: newId, name: "WorkBuddy-only", role: "author", backend: "agy" }];
+      const sourceDb = new DatabaseSync(newSource.dbPath);
+      sourceDb.exec("CREATE TABLE IF NOT EXISTS app_kv (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER)");
+      sourceDb.prepare("INSERT OR REPLACE INTO app_kv (key,value_json,updated_at) VALUES (?,?,?)")
+        .run("staff_roster", JSON.stringify(roster), Date.now());
+      sourceDb.close();
+
+      const second = new PolySwarmDB(path.dirname(host.dbPath), {
+        file: sharedPath,
+        legacyFiles: [newSource.dbPath],
+      });
+      try {
+        const shared = new DatabaseSync(sharedPath, { readOnly: true });
+        const row = shared.prepare("SELECT value_json FROM app_kv WHERE key='staff_roster'").get() as { value_json: string } | undefined;
+        shared.close();
+        const imported = JSON.parse(row?.value_json ?? "[]");
+        assert.ok(imported.some((e: { id: string }) => e.id === newId), "新源的员工未被增量导入共享库");
+      } finally {
+        second.close();
+      }
+    } finally {
+      host.close();
+      newSource.close();
     }
   });
 
@@ -861,6 +904,61 @@ describe("PolySwarmDB", () => {
       // tGrokDefault joins workers.model ("grok-4.7") when u.model and t.model are null, so all grok turns roll into grok-4.7
       assert.equal(grokVendor.models.length, 1);
       assert.equal(grokVendor.models[0]!.model, "grok-4.7");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates usage_ledger provider_credits idempotently and preserves true zero vs missing without summing", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "poly-swarm-credits-mig-"));
+    tmpDirs.push(dir);
+    const dbPath = path.join(dir, "poly-swarm.db");
+    const legacy = new DatabaseSync(dbPath);
+    try {
+      legacy.exec(`
+        CREATE TABLE swarms (id TEXT PRIMARY KEY, title TEXT NOT NULL, repo_root TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', plan_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE workers (id TEXT PRIMARY KEY, swarm_id TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, capability TEXT NOT NULL, backend TEXT NOT NULL, model TEXT, effort TEXT, state TEXT NOT NULL DEFAULT 'waiting', workspace_mode TEXT NOT NULL, workspace_path TEXT NOT NULL, worktree_branch TEXT, session_id TEXT, needs_handoff INTEGER NOT NULL DEFAULT 0, auto_fallback INTEGER NOT NULL DEFAULT 1, review_of TEXT, channels_json TEXT NOT NULL DEFAULT '["main"]', last_read_seq INTEGER NOT NULL DEFAULT 0, last_post_seq INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE turns (id TEXT PRIMARY KEY, swarm_id TEXT NOT NULL, worker_name TEXT NOT NULL, backend TEXT NOT NULL, model TEXT, mode TEXT NOT NULL, trigger_seq INTEGER, prompt_preview TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', error_kind TEXT NOT NULL DEFAULT 'none', error_message TEXT, output_text TEXT, structured_json TEXT, session_id_used TEXT, session_id_returned TEXT, duration_ms INTEGER, tool_calls_count INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL, ended_at INTEGER);
+        CREATE TABLE usage_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL, swarm_id TEXT NOT NULL, worker_name TEXT NOT NULL, backend TEXT NOT NULL, model TEXT, accuracy TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL, duration_ms INTEGER NOT NULL DEFAULT 0, tool_calls_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+        INSERT INTO swarms (id, title, repo_root, created_at, updated_at) VALUES ('sw-leg', 'Legacy', '/tmp/r', 1, 1);
+        INSERT INTO turns (id, swarm_id, worker_name, backend, mode, prompt_preview, status, started_at) VALUES ('t-leg', 'sw-leg', 'cb', 'codebuddy', 'readonly', 'old', 'completed', 1);
+        INSERT INTO usage_ledger (turn_id, swarm_id, worker_name, backend, accuracy, input_tokens, output_tokens, total_tokens, duration_ms, tool_calls_count, created_at) VALUES ('t-leg', 'sw-leg', 'cb', 'codebuddy', 'exact', 10, 5, 15, 100, 0, 1);
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const db = new PolySwarmDB(dir);
+    try {
+      const swarm = db.getSwarm("sw-leg")!;
+      const tZero = db.createTurn({
+        swarm_id: swarm.id, worker_name: "cb", backend: "codebuddy", mode: "readonly", prompt_preview: "zero",
+      });
+      db.insertUsage({
+        turn_id: tZero.id, swarm_id: swarm.id, worker_name: "cb", backend: "codebuddy", accuracy: "exact",
+        input_tokens: 20, output_tokens: 5, duration_ms: 10, tool_calls_count: 0,
+        provider_credits: 0, provider_credits_scope: "turn", provider_credits_status: "known",
+      });
+      const tQ1 = db.createTurn({
+        swarm_id: swarm.id, worker_name: "qd", backend: "qoder", mode: "readonly", prompt_preview: "q1",
+      });
+      db.insertUsage({
+        turn_id: tQ1.id, swarm_id: swarm.id, worker_name: "qd", backend: "qoder", accuracy: "estimated",
+        input_tokens: 15, output_tokens: 5, duration_ms: 10, tool_calls_count: 0,
+        provider_credits: 3.5, provider_credits_scope: "session", provider_credits_status: "known",
+      });
+
+      const items = db.listSwarmUsageWithTurns(swarm.id, 10).map(buildSessionTurnUsageItem);
+      const legItem = items.find((item) => item.turn_id === "t-leg");
+      const zeroItem = items.find((item) => item.turn_id === tZero.id);
+      const q1Item = items.find((item) => item.turn_id === tQ1.id);
+      assert.equal(legItem?.provider_credits, null);
+      assert.equal(legItem?.provider_credits_scope, null);
+      assert.equal(zeroItem?.provider_credits, 0);
+      assert.equal(zeroItem?.provider_credits_scope, "turn");
+      assert.equal(zeroItem?.provider_credits_status, "known");
+      assert.equal(q1Item?.provider_credits, 3.5);
+      assert.equal(q1Item?.provider_credits_scope, "session");
     } finally {
       db.close();
     }

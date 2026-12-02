@@ -68,28 +68,48 @@ export function extractUsageFromObj(obj: Record<string, unknown>): UsageSummary 
   if (!u || typeof u !== "object") return null;
 
   const input =
-    numVal(u.input_tokens) ?? numVal(u.inputTokens) ?? numVal(u.input) ?? numVal(u.prompt_tokens) ?? 0;
+    numVal(u.input_tokens) ??
+    numVal(u.inputTokens) ??
+    numVal(u.input) ??
+    numVal(u.prompt_tokens) ??
+    numVal(u.promptTokens) ??
+    0;
   const output =
     numVal(u.output_tokens) ??
     numVal(u.outputTokens) ??
     numVal(u.output) ??
     numVal(u.completion_tokens) ??
+    numVal(u.completionTokens) ??
     0;
-  const reasoning = numVal(u.reasoning_tokens) ?? numVal(u.thinking_tokens) ?? numVal(u.reasoning) ?? 0;
+  const reasoning =
+    numVal(u.reasoning_tokens) ??
+    numVal(u.thinking_tokens) ??
+    numVal(u.reasoningTokens) ??
+    numVal(u.thinkingTokens) ??
+    numVal(u.reasoning) ??
+    0;
   const cacheObj = (u.cache ?? undefined) as Record<string, unknown> | undefined;
   const cacheRead =
     numVal(u.cache_read_tokens) ??
     numVal(u.cache_read_input_tokens) ??
     numVal(u.cached_input_tokens) ??
+    numVal(u.cacheReadTokens) ??
+    numVal(u.cacheReadInputTokens) ??
+    numVal(u.cachedInputTokens) ??
+    numVal(u.cache_read) ??
     numVal(cacheObj?.read) ??
     0;
   const cacheWrite =
     numVal(u.cache_write_tokens) ??
     numVal(u.cache_creation_input_tokens) ??
+    numVal(u.cacheWriteTokens) ??
+    numVal(u.cacheCreationInputTokens) ??
+    numVal(u.cache_write) ??
     numVal(cacheObj?.write) ??
     0;
   const total =
     numVal(u.total_tokens) ??
+    numVal(u.totalTokens) ??
     numVal(u.total) ??
     input + output + reasoning + cacheRead + cacheWrite;
   const cost =
@@ -138,6 +158,7 @@ export function handleGenericJsonLine(
 
   const type = (strVal(obj.type) ?? strVal(obj.event) ?? "").toLowerCase();
   const subtype = (strVal(obj.subtype) ?? "").toLowerCase();
+  tracker.finalReply = null;
 
   if (type === "error" || obj.is_error === true) {
     const errorsArr = Array.isArray(obj.errors)
@@ -207,6 +228,7 @@ export function handleGenericJsonLine(
       extractTextContent(obj.result ?? obj.text ?? obj.message ?? obj.output) || "";
     if (resText) {
       tracker.lastResultText = resText;
+      if (obj.is_error !== true) tracker.finalReply = resText;
       if (tracker.textParts.length === 0) {
         emit({ kind: "text", title: "Result", content: resText });
       }

@@ -50,6 +50,355 @@ export interface MergeResult {
   merged_commit?: string;
   conflicts: string[];
   message: string;
+  source_oid?: string;
+  target_before_oid?: string;
+  merge_oid?: string;
+  parent1_oid?: string;
+  parent2_oid?: string;
+  already_ancestor?: boolean;
+}
+
+/**
+ * Replayed merge inputs. Every receipt is a single no-ff merge commit; replaying
+ * each `parent1..merge` range separately keeps other authors' concurrent
+ * commits on the target branch out of this worker's diff.
+ */
+export interface MergeReceiptInput {
+  merge_oid: string;
+  parent1_oid: string;
+  source_oid?: string;
+}
+
+export interface ReplayDiffResult extends WorkspaceDiffResult {
+  mode?: "live" | "replayed" | "dual";
+  merged_count?: number;
+  merged_stat?: string;
+  merged_files?: string[];
+  merged_patch_preview?: string;
+  merged_truncated?: boolean;
+  merged_errors?: string[];
+}
+
+export interface WorktreeCloseInspection {
+  workspace_path: string;
+  inside_poly_swarm: boolean;
+  is_git_repo: boolean;
+  common_dir_matches_repo: boolean;
+  branch: string | null;
+  head_oid: string | null;
+  dirty: boolean;
+  dirty_files: string[];
+  ahead_of_target: number;
+  target_ref_resolved: boolean;
+  ignored_files: string[];
+  ignored_rebuildable: string[];
+  unknown_ignored: string[];
+  expected_branch_matches: boolean | null;
+  problems: string[];
+}
+
+export interface SafeGcResult {
+  status: "none" | "clean" | "pending_manual";
+  reason?: string;
+  unknownIgnored?: string[];
+  dirtyFiles?: string[];
+  unmergedCommits?: number;
+}
+
+export interface SafeGcParams {
+  repoRoot: string;
+  workspacePath: string;
+  mode: WorkspaceMode;
+  expectedBranch?: string | null;
+  expectedHeadOid?: string | null;
+  targetRef?: string | null;
+  allowUnmergedDisposed?: boolean;
+  /**
+   * Optional observability/test seam invoked after all asynchronous preflight
+   * and immediately before the first deletion. Production callers leave unset.
+   */
+  beforeDelete?: () => void | Promise<void>;
+}
+
+export interface ReopenWorktreeParams {
+  repoRoot: string;
+  swarmId: string;
+  workerName: string;
+  mode: WorkspaceMode;
+  worktreeBranch?: string | null;
+  baseBranch?: string | null;
+}
+
+/** Ignored paths that are safe to delete because they can be rebuilt locally. */
+const REBUILDABLE_IGNORED_NAMES = new Set([
+  "node_modules",
+  "dist",
+  "dist-tests",
+  ".turbo",
+  ".next",
+  ".cache",
+  "coverage",
+  ".vite",
+  ".parcel-cache",
+]);
+
+export function isRebuildableIgnoredPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalized) return false;
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+  const last = segments[segments.length - 1]!;
+  if (REBUILDABLE_IGNORED_NAMES.has(last)) return true;
+  if (/\.tsbuildinfo$/.test(last)) return true;
+  return REBUILDABLE_IGNORED_NAMES.has(normalized);
+}
+
+/**
+ * Return the outermost whitelisted build-artifact root that contains `relPath`
+ * (e.g. `dist/.env.local` -> `dist`), or null when nothing in the path is on
+ * the rebuildable whitelist.
+ */
+export function rebuildableRootOfPath(relPath: string): string | null {
+  const parts = relPath.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean);
+  if (parts.length === 0) return null;
+  for (let i = 0; i < parts.length; i++) {
+    if (REBUILDABLE_IGNORED_NAMES.has(parts[i]!)) return parts.slice(0, i + 1).join("/");
+  }
+  return /\.tsbuildinfo$/.test(parts[parts.length - 1]!) ? parts.join("/") : null;
+}
+
+/**
+ * Never delete credentials that happen to live inside a "build" directory.
+ */
+const ALWAYS_SENSITIVE_ENTRY_RE =
+  /(^|\.)env(\.|$)|id_(rsa|dsa|ecdsa|ed25519)|\.(key|pem|p12|pfx|crt|cer|csr|der|kdbx|keystore|jks)$/i;
+
+const SECRET_OR_CREDENTIAL_WORD_RE = /secret|credential/i;
+
+function isAlwaysSensitiveEntryName(name: string): boolean {
+  const lower = name.toLowerCase();
+  // Reject any basename that carries a ".env" segment: local.env, prod.env,
+  // local.env-prod, dev.env.bak, .env.local, ...
+  if (lower.includes(".env")) return true;
+  return ALWAYS_SENSITIVE_ENTRY_RE.test(name);
+}
+
+const CREDENTIAL_FILE_NAMES = /^(\.npmrc|\.yarnrc(\.yml)?|\.netrc|\.pypirc|\.git-credentials)$/i;
+
+/** Extensions that are unambiguously emitted build/cache output. */
+const SAFE_BUILD_EXTENSIONS = new Set([
+  "js",
+  "mjs",
+  "cjs",
+  "jsx",
+  "ts",
+  "tsx",
+  "css",
+  "map",
+  "json",
+  "html",
+  "htm",
+  "xml",
+  "svg",
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "avif",
+  "ico",
+  "bmp",
+  "woff",
+  "woff2",
+  "ttf",
+  "otf",
+  "eot",
+  "wasm",
+  "webmanifest",
+  "br",
+  "gz",
+  "zip",
+  "node",
+]);
+
+/** Hidden bookkeeping that package managers legitimately keep in node_modules. */
+const NODE_MODULES_ALLOWED_HIDDEN = new Set([
+  ".pnpm",
+  ".bin",
+  ".cache",
+  ".vite",
+  ".turbo",
+  ".package-lock.json",
+  ".modules.yaml",
+  ".yarn-integrity",
+  ".pnpm-workspace-state-v1.json",
+]);
+
+const NODE_MODULES_PACKAGE_DOTFILE_RE =
+  /^(\.npmignore|\.gitignore|\.gitkeep|\.eslintignore|\.prettierignore|\.editorconfig|\.nycrc|\.jshintrc|\.DS_Store|\.(eslintrc|prettierrc|babelrc)(\.[a-z0-9]+)?)$/i;
+
+const NODE_MODULES_CODE_ASSET_RE = /\.(?:[cm]?[jt]s|d\.[cm]?ts|jsx|tsx|map)$/i;
+
+/**
+ * Whether an ignored file may be deleted as rebuildable output. This is a
+ * strict allowlist: `dist/notes.txt`, `.npmrc`, `.env*`, keys and anything
+ * outside a reviewed build-artifact tree are rejected.
+ */
+export function isSafeRebuildableFilePath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalized) return false;
+  const root = rebuildableRootOfPath(normalized);
+  if (!root) return false;
+  const segments = normalized.split("/").filter(Boolean);
+  const base = segments[segments.length - 1]!;
+  if (isAlwaysSensitiveEntryName(base) || CREDENTIAL_FILE_NAMES.test(base)) return false;
+
+  const rootSegments = root.split("/").filter(Boolean).length;
+  const rootName = segments[rootSegments - 1]!;
+  if (rootName === "node_modules") {
+    for (let i = rootSegments; i < segments.length; i++) {
+      const segment = segments[i]!;
+      if (segment.startsWith(".")) {
+        const allowed =
+          NODE_MODULES_ALLOWED_HIDDEN.has(segment) ||
+          (i > rootSegments && NODE_MODULES_PACKAGE_DOTFILE_RE.test(segment));
+        if (!allowed) return false;
+      }
+    }
+    if (SECRET_OR_CREDENTIAL_WORD_RE.test(base)) {
+      return segments.length > rootSegments + 1 && NODE_MODULES_CODE_ASSET_RE.test(base);
+    }
+    return true;
+  }
+
+  if (SECRET_OR_CREDENTIAL_WORD_RE.test(base)) return false;
+
+  for (const segment of segments) {
+    if (segment.startsWith(".") && !REBUILDABLE_IGNORED_NAMES.has(segment)) return false;
+  }
+  if (/\.tsbuildinfo$/i.test(base)) return true;
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return SAFE_BUILD_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
+}
+
+function isPathInside(parent: string, child: string): boolean {
+  const resolvedParent = path.resolve(parent);
+  const resolvedChild = path.resolve(child);
+  return resolvedChild === resolvedParent || resolvedChild.startsWith(resolvedParent + path.sep);
+}
+
+/**
+ * Verify that every directory between the workspace root and an ignored file
+ * is a real directory inside the workspace, so a symlinked `dist/` (including
+ * a TOCTOU swap after `git ls-files`) can never redirect a deletion.
+ */
+export function assertIgnoredFileOnDisk(
+  workspacePath: string,
+  realWorkspace: string,
+  relPath: string,
+): { ok: boolean; reason?: string } {
+  const normalized = relPath.replace(/\\/g, "/");
+  const absPath = path.resolve(workspacePath, normalized);
+  if (!isPathInside(workspacePath, absPath) || absPath === path.resolve(workspacePath)) {
+    return { ok: false, reason: `ignored path escapes the workspace: ${relPath}` };
+  }
+  // Validate the workspace root itself every time: a top-level ignored file
+  // (parent ".") would otherwise skip the ancestor walk entirely.
+  let rootStat: fs.Stats;
+  try {
+    rootStat = fs.lstatSync(workspacePath);
+  } catch {
+    return { ok: false, reason: `workspace root disappeared: ${workspacePath}` };
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return { ok: false, reason: `workspace root is not a real directory: ${workspacePath}` };
+  }
+  let rootReal: string;
+  try {
+    rootReal = fs.realpathSync(workspacePath);
+  } catch {
+    return { ok: false, reason: `cannot resolve workspace root: ${workspacePath}` };
+  }
+  if (rootReal !== realWorkspace) {
+    return { ok: false, reason: `workspace root drifted to: ${rootReal}` };
+  }
+  const dirRel = path.posix.dirname(normalized);
+  const segments = dirRel === "." ? [] : dirRel.split("/").filter(Boolean);
+  let walked = path.resolve(workspacePath);
+  for (let i = 0; i < segments.length; i++) {
+    walked = path.join(walked, segments[i]!);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(walked);
+    } catch {
+      return { ok: false, reason: `missing ancestor directory: ${walked}` };
+    }
+    if (stat.isSymbolicLink()) {
+      return { ok: false, reason: `symbolic link ancestor: ${walked}` };
+    }
+    if (!stat.isDirectory()) {
+      return { ok: false, reason: `non-directory ancestor: ${walked}` };
+    }
+    let real: string;
+    try {
+      real = fs.realpathSync(walked);
+    } catch {
+      return { ok: false, reason: `cannot resolve ancestor: ${walked}` };
+    }
+    const expected = path.resolve(realWorkspace, ...segments.slice(0, i + 1));
+    if (real !== expected) {
+      return { ok: false, reason: `ancestor escapes the workspace: ${walked}` };
+    }
+  }
+  return { ok: true };
+}
+
+/** Truncate a diff preview on a UTF-8 boundary, measured in bytes. */
+const MAX_PATCH_BYTES = 64 * 1024;
+const TRUNCATION_MARKER = "\n\n... [diff truncated at 64 KiB] ...";
+
+function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return { text, truncated: false };
+  const buf = Buffer.from(text, "utf8");
+  let end = Math.min(maxBytes, buf.length);
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
+}
+
+/**
+ * Truncate a preview so the *entire* output, including the truncation marker,
+ * fits within `maxBytes` UTF-8 bytes.
+ */
+function limitPreview(text: string, maxBytes = MAX_PATCH_BYTES): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return { text, truncated: false };
+  const markerBytes = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
+  const budget = Math.max(0, maxBytes - markerBytes);
+  return { text: truncateUtf8(text, budget).text + TRUNCATION_MARKER, truncated: true };
+}
+
+interface ParsedPorcelain {
+  dirtyFiles: string[];
+  ignored: string[];
+}
+
+function parsePorcelainStatus(stdout: string): ParsedPorcelain {
+  const entries = stdout.split("\0");
+  const dirty = new Set<string>();
+  const ignored = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const relPath = entry.slice(3);
+    if (xy === "!!") {
+      ignored.add(relPath.replace(/\/+$/, ""));
+      continue;
+    }
+    dirty.add(relPath);
+    if (/[RC]/.test(xy) && entries[i + 1]) i += 1;
+  }
+  return { dirtyFiles: [...dirty], ignored: [...ignored] };
 }
 
 const MAX_SNAP_FILE_BYTES = 2 * 1024 * 1024;
@@ -106,14 +455,32 @@ export class WorkspaceManager {
     }
   }
 
-  async getCurrentBranch(repoRoot: string): Promise<string | null> {
+  async getCurrentBranchResult(repoRoot: string): Promise<{ branch: string | null; verified: boolean }> {
     try {
       const { stdout } = await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
       const branch = stdout.trim();
-      return branch && branch !== "HEAD" ? branch : null;
+      return { branch: branch && branch !== "HEAD" ? branch : null, verified: true };
     } catch {
-      return null;
+      return { branch: null, verified: false };
     }
+  }
+
+  async getCurrentBranch(repoRoot: string): Promise<string | null> {
+    const result = await this.getCurrentBranchResult(repoRoot);
+    return result.branch;
+  }
+
+  private async resolveOid(dir: string, ref: string): Promise<string | null> {
+    const res = await runGit(dir, ["rev-parse", "--verify", `${ref}^{commit}`]).catch(() => null);
+    return res?.stdout.trim().toLowerCase() || null;
+  }
+
+  private async isAncestor(dir: string, ancestor: string, descendant: string): Promise<boolean> {
+    if (!ancestor || !descendant) return false;
+    return runGit(dir, ["merge-base", "--is-ancestor", ancestor, descendant]).then(
+      () => true,
+      () => false,
+    );
   }
 
   private async ensurePolySwarmExcluded(repoRoot: string): Promise<void> {
@@ -359,19 +726,25 @@ export class WorkspaceManager {
 
   async getWorkspaceStatus(dir: string): Promise<{
     branch: string | null;
+    branch_verified: boolean;
     head_sha: string | null;
+    head_oid: string | null;
     dirty: boolean;
     dirty_files: string[];
   } | null> {
     if (!(await this.isGitRepo(dir))) return null;
-    const [branch, head, status] = await Promise.all([
-      this.getCurrentBranch(dir),
+    const [branchResult, head, fullHead, status] = await Promise.all([
+      this.getCurrentBranchResult(dir),
       runGit(dir, ["rev-parse", "--short", "HEAD"]).catch(() => null),
+      runGit(dir, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(() => null),
       runGit(dir, ["status", "--porcelain=v1", "-z", "-uall"]),
     ]);
+    const rawFull = fullHead?.stdout.trim() || null;
     return {
-      branch,
+      branch: branchResult.branch,
+      branch_verified: branchResult.verified,
       head_sha: head?.stdout.trim() || null,
+      head_oid: rawFull && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(rawFull) ? rawFull.toLowerCase() : null,
       dirty: status.stdout.length > 0,
       dirty_files: dirtyPaths(status.stdout),
     };
@@ -407,8 +780,14 @@ export class WorkspaceManager {
 
         const { stdout: patch } = await runGit(dir, ["diff", `${baseBranch}...HEAD`]);
         if (patch.trim()) patchParts.push(patch);
-      } catch {
-        // baseBranch may not exist in an isolated clone or detached state
+      } catch (err) {
+        // A missing base branch is normal in isolated clones; surface anything
+        // else instead of silently returning an empty diff.
+        statsParts.push(
+          `# diff unavailable (${baseBranch}...HEAD): ${
+            err instanceof Error ? err.message.split("\n")[0] : String(err)
+          }`,
+        );
       }
     }
 
@@ -419,25 +798,1006 @@ export class WorkspaceManager {
 
       const { stdout: wtPatch } = await runGit(dir, ["diff", "HEAD"]);
       if (wtPatch.trim()) patchParts.push(wtPatch);
-    } catch {
-      // ignore if HEAD doesn't exist yet
+    } catch (err) {
+      statsParts.push(
+        `# uncommitted diff unavailable: ${
+          err instanceof Error ? err.message.split("\n")[0] : String(err)
+        }`,
+      );
     }
 
     const rawPatch = patchParts.join("\n");
-    const MAX_PATCH_BYTES = 64 * 1024;
-    const truncated = rawPatch.length > MAX_PATCH_BYTES;
-    const patchPreview = truncated
-      ? `${rawPatch.slice(0, MAX_PATCH_BYTES)}\n\n... [diff truncated at 64 KiB] ...`
-      : rawPatch;
+    const limited = limitPreview(rawPatch);
 
     return {
       ...status,
       target_branch,
       stat: statsParts.join("\n\n"),
       files: [...filesSet],
-      patch_preview: patchPreview,
-      truncated,
+      patch_preview: limited.text,
+      truncated: limited.truncated,
     };
+  }
+
+  /**
+   * Diff of everything committed after `sinceRef` plus the current dirty tree.
+   * Used for retained seats so a stale local base branch never re-shows work
+   * that has already been merged.
+   */
+  private async collectLiveDeltaSince(
+    dir: string,
+    sinceRef: string,
+  ): Promise<{
+    files: string[];
+    stat: string;
+    patch_preview: string;
+    truncated: boolean;
+    dirty_files: string[];
+  }> {
+    const status = await this.getWorkspaceStatus(dir);
+    const dirtyFiles = status?.dirty_files ?? [];
+    const files = new Set<string>(dirtyFiles);
+    const statParts: string[] = [];
+    const patchParts: string[] = [];
+
+    try {
+      const { stdout: names } = await runGit(dir, ["diff", "--name-only", `${sinceRef}..HEAD`]);
+      for (const file of names.split(/\r?\n/).filter(Boolean)) files.add(file);
+      const { stdout: stat } = await runGit(dir, ["diff", "--stat", `${sinceRef}..HEAD`]);
+      if (stat.trim()) statParts.push(`# Unmerged since ${sinceRef.slice(0, 12)}\n${stat.trim()}`);
+      const { stdout: patch } = await runGit(dir, ["diff", `${sinceRef}..HEAD`]);
+      if (patch.trim()) patchParts.push(patch);
+    } catch (err) {
+      console.error("[poly-swarm] failed to diff retained seat against last merge:", err);
+    }
+
+    try {
+      const { stdout: wtStat } = await runGit(dir, ["diff", "--stat", "HEAD"]);
+      if (wtStat.trim()) statParts.push(`# Uncommitted\n${wtStat.trim()}`);
+      const { stdout: wtPatch } = await runGit(dir, ["diff", "HEAD"]);
+      if (wtPatch.trim()) patchParts.push(wtPatch);
+    } catch {
+      // HEAD may not exist on an unborn checkout.
+    }
+
+    const limited = limitPreview(patchParts.join("\n"));
+    return {
+      files: [...files],
+      stat: statParts.join("\n\n"),
+      patch_preview: limited.text,
+      truncated: limited.truncated,
+      dirty_files: dirtyFiles,
+    };
+  }
+
+  /**
+   * Working-tree-only delta: tracked edits plus untracked file names. Used when
+   * the committed HEAD is already contained in the primary repo's target.
+   */
+  private async collectWorkingTreeDelta(dir: string): Promise<{
+    files: string[];
+    stat: string;
+    patch_preview: string;
+    truncated: boolean;
+    dirty_files: string[];
+  }> {
+    const status = await this.getWorkspaceStatus(dir);
+    const dirtyFiles = status?.dirty_files ?? [];
+    const statParts: string[] = [];
+    const patchParts: string[] = [];
+    try {
+      const { stdout: wtStat } = await runGit(dir, ["diff", "--stat", "HEAD"]);
+      if (wtStat.trim()) statParts.push(`# Uncommitted\n${wtStat.trim()}`);
+      const { stdout: wtPatch } = await runGit(dir, ["diff", "HEAD"]);
+      if (wtPatch.trim()) patchParts.push(wtPatch);
+    } catch (err) {
+      statParts.push(
+        `# uncommitted diff unavailable: ${
+          err instanceof Error ? err.message.split("\n")[0] : String(err)
+        }`,
+      );
+    }
+    const limited = limitPreview(patchParts.join("\n"));
+    return {
+      files: dirtyFiles,
+      stat: statParts.join("\n\n"),
+      patch_preview: limited.text,
+      truncated: limited.truncated,
+      dirty_files: dirtyFiles,
+    };
+  }
+
+  /**
+   * Replay the exact diff introduced by each persisted no-ff merge receipt.
+   * Receipts are replayed one by one so that commits another author landed on
+   * the target branch between merges never leak into this worker's diff.
+   */
+  private async replayMergedChanges(
+    repoRoot: string,
+    receipts: MergeReceiptInput[],
+  ): Promise<{
+    files: string[];
+    stat: string;
+    patch_preview: string;
+    truncated: boolean;
+    errors: string[];
+  }> {
+    const files: string[] = [];
+    const seen = new Set<string>();
+    const statParts: string[] = [];
+    const patchParts: string[] = [];
+    const errors: string[] = [];
+
+    for (const receipt of receipts) {
+      const label = receipt.merge_oid.slice(0, 12);
+      try {
+        const { stdout: names } = await runGit(repoRoot, [
+          "diff",
+          "--name-only",
+          receipt.parent1_oid,
+          receipt.merge_oid,
+        ]);
+        for (const file of names.split(/\r?\n/).filter(Boolean)) {
+          if (seen.has(file)) continue;
+          seen.add(file);
+          files.push(file);
+        }
+
+        const { stdout: stat } = await runGit(repoRoot, [
+          "diff",
+          "--stat",
+          receipt.parent1_oid,
+          receipt.merge_oid,
+        ]);
+        if (stat.trim()) statParts.push(`# Merge ${label}\n${stat.trim()}`);
+
+        const { stdout: patch } = await runGit(repoRoot, [
+          "diff",
+          receipt.parent1_oid,
+          receipt.merge_oid,
+        ]);
+        if (patch) patchParts.push(patch);
+      } catch (err) {
+        const message = `replay of merge ${label} failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+        errors.push(message);
+        console.error(`[poly-swarm] ${message}`);
+      }
+    }
+
+    const limited = limitPreview(patchParts.join("\n"));
+    return {
+      files,
+      stat: statParts.join("\n\n"),
+      patch_preview: limited.text,
+      truncated: limited.truncated,
+      errors,
+    };
+  }
+
+  /**
+   * Dual-segment diff: the live (still-unmerged) delta of the retained seat,
+   * plus a lossless replay of everything already merged from that seat.
+   */
+  async collectReplayAndLiveDiff(params: {
+    repoRoot: string;
+    workspacePath: string;
+    baseBranch?: string | null;
+    receipts?: MergeReceiptInput[];
+  }): Promise<ReplayDiffResult> {
+    const receipts = params.receipts ?? [];
+    const replay = await this.replayMergedChanges(params.repoRoot, receipts);
+    const replayedFields = {
+      merged_count: receipts.length,
+      merged_files: replay.files,
+      merged_stat: replay.stat,
+      merged_patch_preview: replay.patch_preview,
+      merged_truncated: replay.truncated,
+      ...(replay.errors.length > 0 ? { merged_errors: replay.errors } : {}),
+    };
+
+    const exists = fs.existsSync(params.workspacePath);
+    const isRepo = exists && (await this.isGitRepo(params.workspacePath));
+    if (isRepo) {
+      const status = await this.getWorkspaceStatus(params.workspacePath);
+      const headOid = await this.resolveOid(params.workspacePath, "HEAD");
+      const dirty = status?.dirty === true;
+      const dirtyFiles = status?.dirty_files ?? [];
+      const baseFields = {
+        branch: status?.branch ?? null,
+        head_sha: status?.head_sha ?? null,
+        dirty,
+        dirty_files: dirtyFiles,
+        target_branch: params.baseBranch ?? null,
+      };
+
+      if (receipts.length > 0 && headOid) {
+        // Prove merged state from the repository root, not the seat's own
+        // (possibly stale) local base branch, e.g. an isolated clone.
+        const lastSource = [...receipts]
+          .reverse()
+          .map((r) => r.source_oid?.toLowerCase())
+          .find((oid): oid is string => Boolean(oid));
+        const targetOid = await this.resolveOid(params.repoRoot, params.baseBranch ?? "HEAD");
+        const containedInRepo =
+          targetOid !== null && (await this.isAncestor(params.repoRoot, headOid, targetOid));
+        const matchesReceiptSource = receipts.some(
+          (r) => r.source_oid?.toLowerCase() === headOid,
+        );
+
+        if (containedInRepo || matchesReceiptSource) {
+          if (!dirty) {
+            return {
+              ...baseFields,
+              stat: replay.stat,
+              files: replay.files,
+              patch_preview: replay.patch_preview,
+              truncated: replay.truncated,
+              mode: "replayed",
+              ...replayedFields,
+            };
+          }
+          // HEAD is already merged; only the working tree is pending. Never
+          // re-add committed history to the pending segment.
+          const workingTree = await this.collectWorkingTreeDelta(params.workspacePath);
+          return {
+            ...baseFields,
+            stat: workingTree.stat,
+            files: workingTree.files,
+            patch_preview: workingTree.patch_preview,
+            truncated: workingTree.truncated,
+            mode: "dual",
+            ...replayedFields,
+          };
+        }
+
+        if (lastSource && (await this.isAncestor(params.workspacePath, lastSource, headOid))) {
+          const delta = await this.collectLiveDeltaSince(params.workspacePath, lastSource);
+          return {
+            ...baseFields,
+            stat: delta.stat,
+            files: delta.files,
+            patch_preview: delta.patch_preview,
+            truncated: delta.truncated,
+            mode: "dual",
+            ...replayedFields,
+          };
+        }
+      }
+
+      const live = await this.collectDiff(params.workspacePath, params.baseBranch ?? null);
+      if (live.dirty === true || live.files.length > 0) {
+        return receipts.length > 0
+          ? { ...live, mode: "dual", ...replayedFields }
+          : { ...live, mode: "live" };
+      }
+      if (receipts.length > 0) {
+        return {
+          ...live,
+          stat: replay.stat,
+          files: replay.files,
+          patch_preview: replay.patch_preview,
+          truncated: replay.truncated,
+          mode: "replayed",
+          ...replayedFields,
+        };
+      }
+      return { ...live, mode: "live" };
+    }
+
+    return {
+      branch: null,
+      head_sha: null,
+      dirty: false,
+      dirty_files: [],
+      target_branch: params.baseBranch ?? null,
+      stat: replay.stat,
+      files: replay.files,
+      patch_preview: replay.patch_preview,
+      truncated: replay.truncated,
+      mode: "replayed",
+      ...replayedFields,
+    };
+  }
+
+  /**
+   * Read-only pre-close inspection. Never mutates the worktree.
+   */
+  async inspectWorktreeForClose(params: {
+    repoRoot: string;
+    workspacePath: string;
+    expectedBranch?: string | null;
+    targetRef?: string | null;
+  }): Promise<WorktreeCloseInspection> {
+    const repoRoot = path.resolve(params.repoRoot);
+    const workspacePath = path.resolve(params.workspacePath);
+    const allowedParent = path.resolve(repoRoot, ".poly-swarm");
+    const insidePolySwarm =
+      workspacePath !== allowedParent && isPathInside(allowedParent, workspacePath);
+    const problems: string[] = [];
+    const blank: WorktreeCloseInspection = {
+      workspace_path: workspacePath,
+      inside_poly_swarm: insidePolySwarm,
+      is_git_repo: false,
+      common_dir_matches_repo: false,
+      branch: null,
+      head_oid: null,
+      dirty: false,
+      dirty_files: [],
+      ahead_of_target: 0,
+      target_ref_resolved: params.targetRef == null,
+      ignored_files: [],
+      ignored_rebuildable: [],
+      unknown_ignored: [],
+      expected_branch_matches: params.expectedBranch ? false : null,
+      problems,
+    };
+
+    if (!insidePolySwarm) {
+      problems.push(`workspace path is outside ${allowedParent}`);
+      return blank;
+    }
+    if (!fs.existsSync(workspacePath)) {
+      problems.push("workspace path does not exist");
+      return blank;
+    }
+
+    const isRepo = await this.isGitRepo(workspacePath);
+    blank.is_git_repo = isRepo;
+    if (!isRepo) {
+      problems.push("workspace is not a Git repository");
+      return blank;
+    }
+
+    let commonDirMatchesRepo = false;
+    try {
+      const { stdout } = await runGit(workspacePath, ["rev-parse", "--git-common-dir"]);
+      const commonDir = path.resolve(workspacePath, stdout.trim());
+      const expectedCommon = path.resolve(repoRoot, ".git");
+      try {
+        commonDirMatchesRepo = fs.realpathSync(commonDir) === fs.realpathSync(expectedCommon);
+      } catch {
+        commonDirMatchesRepo = commonDir === expectedCommon;
+      }
+    } catch {
+      commonDirMatchesRepo = false;
+    }
+
+    const branch = await this.getCurrentBranch(workspacePath);
+    const head = await runGit(workspacePath, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(
+      () => null,
+    );
+    const { stdout: statusOut } = await runGit(workspacePath, [
+      "status",
+      "--porcelain=v1",
+      "--ignored=matching",
+      "-z",
+      "-uall",
+    ]);
+    const parsed = parsePorcelainStatus(statusOut);
+
+    // `--ignored=matching` collapses a whole ignored directory into one entry,
+    // which can hide secrets nested inside it (e.g. dist/.env.local). Enumerate
+    // every ignored file as well before deciding what is safe to delete.
+    let completeIgnored: string[] = [];
+    try {
+      const { stdout: ignoredOut } = await runGit(workspacePath, [
+        "ls-files",
+        "-o",
+        "-i",
+        "--exclude-standard",
+        "-z",
+      ]);
+      completeIgnored = ignoredOut
+        .split("\0")
+        .filter(Boolean)
+        .map((p) => p.replace(/\/+$/, ""));
+    } catch (err) {
+      problems.push(
+        `cannot enumerate ignored files: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      completeIgnored = [...parsed.ignored];
+    }
+
+    const ignoredFiles = [...new Set(completeIgnored)];
+    const ignoredRebuildable = ignoredFiles.filter((relPath) => isSafeRebuildableFilePath(relPath));
+    const unknownIgnored = ignoredFiles.filter((relPath) => !isSafeRebuildableFilePath(relPath));
+
+    let aheadOfTarget = 0;
+    let targetRefResolved = params.targetRef == null;
+    if (params.targetRef) {
+      try {
+        const [revList, targetOid] = await Promise.all([
+          runGit(workspacePath, ["rev-list", "--count", `${params.targetRef}..HEAD`]),
+          runGit(workspacePath, ["rev-parse", "--verify", `${params.targetRef}^{commit}`]),
+        ]);
+        const parsedCount = Number.parseInt(revList.stdout.trim(), 10);
+        if (!Number.isFinite(parsedCount)) throw new Error("rev-list returned a non-numeric count");
+        if (!targetOid.stdout.trim()) throw new Error("target ref has no commit");
+        aheadOfTarget = parsedCount;
+        targetRefResolved = true;
+      } catch (err) {
+        // A clone may not have fetched the target ref; the primary repository
+        // is authoritative for whether the seat is merged.
+        const repoOid = await this.resolveOid(repoRoot, params.targetRef);
+        targetRefResolved = repoOid !== null;
+        if (repoOid === null) {
+          problems.push(
+            `cannot resolve target ref '${params.targetRef}' in workspace or repository root: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      }
+    }
+
+    const expectedBranchMatches =
+      params.expectedBranch != null ? branch === params.expectedBranch : null;
+    if (expectedBranchMatches === false) {
+      problems.push(
+        `checked-out branch '${branch ?? "(detached)"}' does not match expected '${params.expectedBranch}'`,
+      );
+    }
+
+    return {
+      workspace_path: workspacePath,
+      inside_poly_swarm: insidePolySwarm,
+      is_git_repo: true,
+      common_dir_matches_repo: commonDirMatchesRepo,
+      branch,
+      head_oid: head?.stdout.trim().toLowerCase() || null,
+      dirty: parsed.dirtyFiles.length > 0,
+      dirty_files: parsed.dirtyFiles,
+      ahead_of_target: aheadOfTarget,
+      target_ref_resolved: targetRefResolved,
+      ignored_files: ignoredFiles,
+      ignored_rebuildable: ignoredRebuildable,
+      unknown_ignored: unknownIgnored,
+      expected_branch_matches: expectedBranchMatches,
+      problems,
+    };
+  }
+
+  /**
+   * Safest possible GC: only remove a seat when the working tree is clean,
+   * every user-authored commit is merged (or explicitly disposed), and all
+   * ignored leftovers are rebuildable. Never forced, never follows symlinks.
+   */
+  private validatePolySwarmBoundary(
+    repoRoot: string,
+    workspacePath: string,
+    opts: { mustExist: boolean; action: string },
+  ):
+    | { ok: true; realParent: string; realWorkspace: string | null }
+    | { ok: false; reason: string } {
+    const logicalParent = path.resolve(repoRoot, ".poly-swarm");
+    const target = path.resolve(workspacePath);
+    if (!isPathInside(logicalParent, target) || target === logicalParent) {
+      return { ok: false, reason: `${opts.action}: workspace path is outside ${logicalParent}` };
+    }
+    const relParts = path.relative(logicalParent, target).split(path.sep).filter(Boolean);
+    const chain = [logicalParent];
+    for (const part of relParts) chain.push(path.join(chain[chain.length - 1]!, part));
+
+    // `.poly-swarm` itself and every existing component must be a real
+    // directory, never a symlink that could redirect deletion.
+    for (const component of chain) {
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(component);
+      } catch {
+        if (component === logicalParent && opts.mustExist) {
+          return { ok: false, reason: `${opts.action}: '${logicalParent}' does not exist` };
+        }
+        break;
+      }
+      if (stat.isSymbolicLink()) {
+        return {
+          ok: false,
+          reason: `${opts.action}: refusing to use symbolic link '${component}'`,
+        };
+      }
+    }
+
+    if (!fs.existsSync(logicalParent)) {
+      if (opts.mustExist) {
+        return { ok: false, reason: `${opts.action}: '${logicalParent}' does not exist` };
+      }
+      return { ok: true, realParent: path.join(fs.realpathSync(repoRoot), ".poly-swarm"), realWorkspace: null };
+    }
+
+    let realParent: string;
+    try {
+      realParent = fs.realpathSync(logicalParent);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `${opts.action}: cannot resolve '${logicalParent}': ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      };
+    }
+    const expectedParent = path.join(fs.realpathSync(repoRoot), ".poly-swarm");
+    if (realParent !== expectedParent) {
+      return {
+        ok: false,
+        reason: `${opts.action}: '${logicalParent}' resolves to '${realParent}', outside the repository`,
+      };
+    }
+    if (!fs.existsSync(target)) {
+      if (opts.mustExist) {
+        return { ok: false, reason: `${opts.action}: '${target}' does not exist` };
+      }
+      return { ok: true, realParent, realWorkspace: null };
+    }
+    let realWorkspace: string;
+    try {
+      realWorkspace = fs.realpathSync(target);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `${opts.action}: cannot resolve '${target}': ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      };
+    }
+    if (realWorkspace === realParent || !isPathInside(realParent, realWorkspace)) {
+      return {
+        ok: false,
+        reason: `${opts.action}: resolved workspace '${realWorkspace}' escapes '${realParent}'`,
+      };
+    }
+    return { ok: true, realParent, realWorkspace };
+  }
+
+  async safeGcWorktree(params: SafeGcParams): Promise<SafeGcResult> {
+    if (params.mode === "inherit") return { status: "none" };
+
+    const repoRoot = path.resolve(params.repoRoot);
+    const workspacePath = path.resolve(params.workspacePath);
+
+    const boundary = this.validatePolySwarmBoundary(repoRoot, workspacePath, {
+      mustExist: false,
+      action: "Refusing to GC workspace",
+    });
+    if (!boundary.ok) {
+      return { status: "pending_manual", reason: boundary.reason };
+    }
+
+    if (!fs.existsSync(workspacePath)) {
+      if (params.mode === "share") {
+        await runGit(repoRoot, ["worktree", "prune"]).catch(() => {});
+      }
+      return { status: "clean" };
+    }
+    const realWorkspace = boundary.realWorkspace!;
+
+    try {
+      const inspection = await this.inspectWorktreeForClose({
+        repoRoot,
+        workspacePath,
+        expectedBranch: params.expectedBranch ?? null,
+        targetRef: params.targetRef ?? null,
+      });
+
+      if (!inspection.is_git_repo) {
+        return {
+          status: "pending_manual",
+          reason: "Workspace is not a usable Git repository",
+        };
+      }
+      if (params.mode === "share" && !inspection.common_dir_matches_repo) {
+        return {
+          status: "pending_manual",
+          reason: "Worktree does not belong to the repository root (git common-dir mismatch)",
+        };
+      }
+      if (params.expectedBranch && inspection.branch !== params.expectedBranch) {
+        return {
+          status: "pending_manual",
+          reason: `Branch '${inspection.branch ?? "(detached)"}' drifted from expected '${params.expectedBranch}'`,
+        };
+      }
+      if (params.expectedHeadOid) {
+        const expected = params.expectedHeadOid.toLowerCase();
+        if (!inspection.head_oid || inspection.head_oid !== expected) {
+          return {
+            status: "pending_manual",
+            reason: `Branch HEAD '${inspection.head_oid ?? "(unknown)"}' drifted from expected '${expected}'`,
+          };
+        }
+      }
+      if (inspection.dirty_files.length > 0) {
+        return {
+          status: "pending_manual",
+          reason: "Workspace has uncommitted tracked or untracked changes",
+          dirtyFiles: inspection.dirty_files,
+        };
+      }
+      // The primary repository is authoritative: a clone's stale or missing
+      // local base branch must never veto a workspace the repo already contains.
+      const targetRef = params.targetRef ?? "HEAD";
+      const targetOid = await this.resolveOid(repoRoot, targetRef);
+      if (!targetOid) {
+        return {
+          status: "pending_manual",
+          reason: `Cannot resolve target ref '${targetRef}' in repository root`,
+        };
+      }
+      const headOid = inspection.head_oid;
+      if (!params.allowUnmergedDisposed) {
+        if (!headOid) {
+          return { status: "pending_manual", reason: "Cannot resolve workspace HEAD" };
+        }
+        const objectPresent = await runGit(repoRoot, ["cat-file", "-e", `${headOid}^{commit}`]).then(
+          () => true,
+          () => false,
+        );
+        if (!objectPresent) {
+          return {
+            status: "pending_manual",
+            reason: `Workspace HEAD ${headOid.slice(0, 12)} is not present in the repository root; cannot prove it was merged`,
+            unmergedCommits: 1,
+          };
+        }
+        const mergedIntoRoot = await this.isAncestor(repoRoot, headOid, targetOid);
+        if (!mergedIntoRoot) {
+          return {
+            status: "pending_manual",
+            reason: `Workspace HEAD ${headOid.slice(0, 12)} is not contained in repository target '${targetRef}'`,
+            unmergedCommits: 1,
+          };
+        }
+      }
+
+      // A locked worktree cannot be removed safely; never delete its contents
+      // before learning that Git will refuse the removal.
+      let worktreeGitDir: string | null = null;
+      if (params.mode === "share") {
+        const gitDirRes = await runGit(workspacePath, ["rev-parse", "--absolute-git-dir"]).catch(
+          () => null,
+        );
+        const gitDir = gitDirRes?.stdout.trim();
+        if (!gitDir) {
+          return { status: "pending_manual", reason: "Cannot resolve worktree Git directory" };
+        }
+        worktreeGitDir = gitDir;
+        if (fs.existsSync(path.join(gitDir, "locked"))) {
+          return {
+            status: "pending_manual",
+            reason: "Worktree is locked; unlock it before closing or cleaning it up",
+          };
+        }
+      }
+      const lockFilePath = worktreeGitDir ? path.join(worktreeGitDir, "locked") : null;
+      const isWorktreeLocked = () => lockFilePath !== null && fs.existsSync(lockFilePath);
+      const lockedResult = (): SafeGcResult => ({
+        status: "pending_manual",
+        reason: "Worktree became locked; refusing to delete any files",
+      });
+
+      // An isolated clone owns its own .git: refuse to delete stashes or
+      // branches whose commits the primary repository does not contain.
+      if (params.mode === "branch") {
+        const { stdout: refsOut } = await runGit(workspacePath, [
+          "for-each-ref",
+          "--format=%(refname)",
+          "refs/stash",
+          "refs/heads",
+        ]);
+        const refs = refsOut.split(/\r?\n/).filter(Boolean);
+        if (refs.includes("refs/stash")) {
+          return {
+            status: "pending_manual",
+            reason: "Isolated clone has stashed changes; refusing to delete its .git",
+          };
+        }
+        const verifiedBranch = params.expectedBranch ?? inspection.branch;
+        for (const ref of refs.filter((r) => r.startsWith("refs/heads/"))) {
+          if (verifiedBranch && ref === `refs/heads/${verifiedBranch}`) continue;
+          const oid = await this.resolveOid(workspacePath, ref);
+          const contained =
+            oid !== null &&
+            (await runGit(repoRoot, ["cat-file", "-e", `${oid}^{commit}`]).then(
+              () => true,
+              () => false,
+            )) &&
+            (await this.isAncestor(repoRoot, oid, targetOid));
+          if (!contained) {
+            return {
+              status: "pending_manual",
+              reason: `Isolated clone has an unmerged local branch '${ref}'; refusing to delete its .git`,
+            };
+          }
+        }
+      }
+
+      // `ls-files` enumerates every ignored file individually, even inside a
+      // wholly ignored directory. Delete only those exact untracked files so
+      // tracked content in `dist/` (or anywhere else) is never removed.
+      const { stdout: trackedOut } = await runGit(workspacePath, ["ls-files", "-z"]);
+      const tracked = new Set(trackedOut.split("\0").filter(Boolean));
+      const unsafeIgnored: string[] = [];
+      const safeIgnoredFiles: string[] = [];
+
+      let realRepoNodeModules: string | null = null;
+      try {
+        realRepoNodeModules = fs.realpathSync(path.join(repoRoot, "node_modules"));
+      } catch {
+        realRepoNodeModules = null;
+      }
+
+      for (const relPath of inspection.ignored_files) {
+        const absPath = path.resolve(workspacePath, relPath);
+        if (
+          !isPathInside(workspacePath, absPath) ||
+          tracked.has(relPath) ||
+          !isSafeRebuildableFilePath(relPath)
+        ) {
+          unsafeIgnored.push(relPath);
+          continue;
+        }
+        const ancestorCheck = assertIgnoredFileOnDisk(workspacePath, realWorkspace, relPath);
+        if (!ancestorCheck.ok) {
+          unsafeIgnored.push(relPath);
+          continue;
+        }
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(absPath);
+        } catch {
+          continue;
+        }
+        if (stat.isSymbolicLink()) {
+          try {
+            const real = fs.realpathSync(absPath);
+            const isSharedRepoNodeModules =
+              relPath.replace(/\\/g, "/") === "node_modules" &&
+              realRepoNodeModules !== null &&
+              real === realRepoNodeModules;
+            if (!isPathInside(realWorkspace, real) && !isSharedRepoNodeModules) {
+              unsafeIgnored.push(relPath);
+              continue;
+            }
+          } catch {
+            unsafeIgnored.push(relPath);
+            continue;
+          }
+          safeIgnoredFiles.push(relPath);
+          continue;
+        }
+        if (!stat.isFile()) {
+          unsafeIgnored.push(relPath);
+          continue;
+        }
+        safeIgnoredFiles.push(relPath);
+      }
+
+      const unknownIgnored = [...new Set([...inspection.unknown_ignored, ...unsafeIgnored])];
+      if (unknownIgnored.length > 0) {
+        return {
+          status: "pending_manual",
+          reason: "Workspace contains ignored files that are not provably rebuildable",
+          unknownIgnored,
+        };
+      }
+
+      // Every asynchronous Git query is finished. Re-validate the boundary and
+      // lock state, then run the pre-delete hook before touching anything.
+      const boundaryAgain = this.validatePolySwarmBoundary(repoRoot, workspacePath, {
+        mustExist: true,
+        action: "Refusing to GC workspace",
+      });
+      if (!boundaryAgain.ok) {
+        return { status: "pending_manual", reason: boundaryAgain.reason };
+      }
+      if (isWorktreeLocked()) return lockedResult();
+      await params.beforeDelete?.();
+
+      // Final synchronous gate after the last await: path identity must still
+      // match before any deletion, including removal of a seat with no ignored
+      // files (where the per-file loop below would be empty).
+      const finalBoundary = this.validatePolySwarmBoundary(repoRoot, workspacePath, {
+        mustExist: true,
+        action: "Refusing to GC workspace",
+      });
+      if (!finalBoundary.ok) {
+        return { status: "pending_manual", reason: finalBoundary.reason };
+      }
+      if (!finalBoundary.realWorkspace || finalBoundary.realWorkspace !== realWorkspace) {
+        return {
+          status: "pending_manual",
+          reason: `Workspace identity changed during GC: ${finalBoundary.realWorkspace}`,
+        };
+      }
+      if (isWorktreeLocked()) return lockedResult();
+
+      // Delete only the reviewed ignored files, then prune directories that
+      // became empty (tracked files keep their directories alive).
+      const touchedDirs = new Set<string>();
+      for (const relPath of safeIgnoredFiles) {
+        if (isWorktreeLocked()) return lockedResult();
+        // Re-validate immediately before each unlink to narrow the TOCTOU
+        // window where the workspace or a parent directory is swapped.
+        const recheck = assertIgnoredFileOnDisk(workspacePath, realWorkspace, relPath);
+        if (!recheck.ok) {
+          return {
+            status: "pending_manual",
+            reason: `Refusing to delete '${relPath}': ${recheck.reason}`,
+            unknownIgnored: [relPath],
+          };
+        }
+        const absPath = path.resolve(workspacePath, relPath);
+        try {
+          fs.unlinkSync(absPath);
+        } catch (err) {
+          return {
+            status: "pending_manual",
+            reason: `Failed to remove '${relPath}': ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+            unknownIgnored: [relPath],
+          };
+        }
+        let dir = path.dirname(absPath);
+        while (dir !== workspacePath && isPathInside(workspacePath, dir)) {
+          touchedDirs.add(dir);
+          dir = path.dirname(dir);
+        }
+      }
+      const emptyCandidates = [...touchedDirs].sort((a, b) => b.length - a.length);
+      for (const dir of emptyCandidates) {
+        try {
+          if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+        } catch {
+          // A non-empty or already-removed directory is fine.
+        }
+      }
+
+      if (params.mode === "share") {
+        await runGit(repoRoot, ["worktree", "remove", workspacePath]);
+      } else {
+        fs.rmSync(workspacePath, { recursive: true, force: true });
+        await runGit(repoRoot, ["worktree", "prune"]).catch(() => {});
+      }
+
+      if (params.expectedBranch && params.expectedHeadOid) {
+        const ref = `refs/heads/${params.expectedBranch}`;
+        const expected = params.expectedHeadOid.toLowerCase();
+        const current = await runGit(repoRoot, ["rev-parse", "--verify", `${ref}^{commit}`]).then(
+          (r) => r.stdout.trim().toLowerCase(),
+          () => null,
+        );
+        if (current === expected) {
+          await runGit(repoRoot, ["update-ref", "-d", ref, current]).catch(() => {});
+        }
+      }
+
+      return { status: "clean" };
+    } catch (err) {
+      return {
+        status: "pending_manual",
+        reason: `GC failed safely: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  /**
+   * Recreate a recycled seat for a reopened swarm. Reuses an existing clean
+   * checkout; otherwise recreates the branch/worktree from the base branch.
+   */
+  async ensureWorktreeExistsForReopen(params: ReopenWorktreeParams): Promise<PreparedWorkspace> {
+    if (params.mode === "inherit") {
+      return { workspacePath: params.repoRoot, worktreeBranch: null };
+    }
+    const repoRoot = path.resolve(params.repoRoot);
+    if (!(await this.isGitRepo(repoRoot))) {
+      throw new Error(`Cannot recreate workspace: '${repoRoot}' is not a git repository.`);
+    }
+
+    const swarmShort = params.swarmId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16);
+    const branchName =
+      params.worktreeBranch && params.worktreeBranch.trim()
+        ? params.worktreeBranch
+        : `poly-swarm/${swarmShort}/${params.workerName}`;
+    const baseRef = params.baseBranch && params.baseBranch.trim() ? params.baseBranch : "HEAD";
+    const targetPath =
+      params.mode === "share"
+        ? path.join(repoRoot, ".poly-swarm", "worktrees", swarmShort, params.workerName)
+        : path.join(repoRoot, ".poly-swarm", "clones", swarmShort, params.workerName);
+    const resolvedTarget = path.resolve(targetPath);
+
+    const boundary = this.validatePolySwarmBoundary(repoRoot, resolvedTarget, {
+      mustExist: false,
+      action: "Refusing to recreate workspace",
+    });
+    if (!boundary.ok) throw new Error(boundary.reason);
+
+    if (fs.existsSync(resolvedTarget)) {
+      if (!(await this.isGitRepo(resolvedTarget))) {
+        throw new Error(
+          `Refusing to reuse '${resolvedTarget}': the existing directory is not a Git repository.`,
+        );
+      }
+      if (params.mode === "share") {
+        const { stdout } = await runGit(resolvedTarget, ["rev-parse", "--git-common-dir"]);
+        const commonDir = path.resolve(resolvedTarget, stdout.trim());
+        const expectedCommon = path.resolve(repoRoot, ".git");
+        const sameRepo = (() => {
+          try {
+            return fs.realpathSync(commonDir) === fs.realpathSync(expectedCommon);
+          } catch {
+            return commonDir === expectedCommon;
+          }
+        })();
+        if (!sameRepo) {
+          throw new Error(
+            `Refusing to reuse '${resolvedTarget}': it belongs to a different repository.`,
+          );
+        }
+      }
+      const current = await this.getCurrentBranch(resolvedTarget);
+      if (current !== branchName) {
+        throw new Error(
+          `Refusing to reuse '${resolvedTarget}': checked-out branch '${current ?? "(detached)"}' is not '${branchName}'.`,
+        );
+      }
+      const status = await this.getWorkspaceStatus(resolvedTarget);
+      if (!status) {
+        throw new Error(`Refusing to reuse '${resolvedTarget}': workspace status is unreadable.`);
+      }
+      if (status.dirty) {
+        throw new Error(
+          `Refusing to reuse '${resolvedTarget}': workspace has uncommitted changes (${status.dirty_files
+            .slice(0, 5)
+            .join(", ")}).`,
+        );
+      }
+      return { workspacePath: resolvedTarget, worktreeBranch: branchName };
+    }
+
+    await this.ensurePolySwarmExcluded(repoRoot);
+    if (params.mode === "share") {
+      fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
+      const branchExists = await runGit(repoRoot, [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        `refs/heads/${branchName}`,
+      ]).then(
+        () => true,
+        () => false,
+      );
+      if (branchExists) {
+        await runGit(repoRoot, ["worktree", "add", resolvedTarget, branchName]);
+      } else {
+        await runGit(repoRoot, ["worktree", "add", "-b", branchName, resolvedTarget, baseRef]);
+      }
+      return { workspacePath: resolvedTarget, worktreeBranch: branchName };
+    }
+
+    // mode === "branch": isolated local clone
+    fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
+    await runGit(repoRoot, ["clone", "--local", repoRoot, resolvedTarget]);
+    const localBranchExists = await runGit(resolvedTarget, [
+      "show-ref",
+      "--verify",
+      "--quiet",
+      `refs/heads/${branchName}`,
+    ]).then(
+      () => true,
+      () => false,
+    );
+    if (localBranchExists) {
+      await runGit(resolvedTarget, ["checkout", branchName]);
+    } else {
+      const remoteBase = params.baseBranch ? `origin/${params.baseBranch}` : "HEAD";
+      await runGit(resolvedTarget, ["checkout", "-b", branchName, remoteBase]).catch(async () => {
+        await runGit(resolvedTarget, ["checkout", "-b", branchName, "HEAD"]);
+      });
+    }
+    return { workspacePath: resolvedTarget, worktreeBranch: branchName };
   }
 
   async commitAllIfDirty(dir: string, message: string): Promise<boolean> {
@@ -525,6 +1885,43 @@ export class WorkspaceManager {
     const targetChanged = await checkTargetBranch();
     if (targetChanged) return targetChanged;
 
+    let sourceOid: string;
+    let targetBeforeOid: string;
+    try {
+      sourceOid = (await runGit(repoRoot, ["rev-parse", "--verify", `${mergeRef}^{commit}`]))
+        .stdout.trim()
+        .toLowerCase();
+      targetBeforeOid = (await runGit(repoRoot, ["rev-parse", "--verify", "HEAD^{commit}"]))
+        .stdout.trim()
+        .toLowerCase();
+    } catch (err) {
+      return reject(
+        `Cannot resolve merge source '${mergeRef}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const alreadyAncestor = await runGit(repoRoot, [
+      "merge-base",
+      "--is-ancestor",
+      sourceOid,
+      targetBeforeOid,
+    ]).then(
+      () => true,
+      () => false,
+    );
+    if (alreadyAncestor) {
+      const short = targetBeforeOid.slice(0, 7);
+      return {
+        ok: true,
+        already_ancestor: true,
+        source_oid: sourceOid,
+        target_before_oid: targetBeforeOid,
+        merged_commit: short,
+        conflicts: [],
+        message: `Branch ${branchName} is already contained in the target at ${short}`,
+      };
+    }
+
     // Synchronous final authorization: no awaits between this check and spawning Git.
     opts?.beforeMerge?.();
     try {
@@ -535,12 +1932,80 @@ export class WorkspaceManager {
         "-m",
         `poly-swarm: merge ${branchName}`,
       ]);
-      const { stdout } = await runGit(repoRoot, ["rev-parse", "--short", "HEAD"]);
+      // Read the created commit and all of its parents in one atomic command;
+      // separate HEAD / HEAD^1 / HEAD^2 queries can straddle a concurrent move.
+      const revList = await runGit(repoRoot, ["rev-list", "--parents", "-n", "1", "HEAD"]).catch(
+        () => null,
+      );
+      const fields = revList?.stdout.trim().split(/\s+/).filter(Boolean) ?? [];
+      const headOid = fields[0]?.toLowerCase() ?? null;
+      const parents = fields.slice(1).map((oid) => oid.toLowerCase());
+      if (!headOid) {
+        return reject("Merge completed but HEAD cannot be resolved.");
+      }
+
+      const containedNow = await this.isAncestor(repoRoot, sourceOid, headOid);
+      if (headOid === targetBeforeOid) {
+        if (containedNow) {
+          return {
+            ok: true,
+            already_ancestor: true,
+            source_oid: sourceOid,
+            target_before_oid: targetBeforeOid,
+            merged_commit: headOid.slice(0, 7),
+            conflicts: [],
+            message: `Branch ${branchName} is already contained in the target at ${headOid.slice(0, 7)}`,
+          };
+        }
+        return reject(`Merge of '${branchName}' did not advance the target branch.`);
+      }
+      if (parents.length !== 2) {
+        // A concurrent fast-forward can land the source without a merge commit.
+        if (containedNow) {
+          return {
+            ok: true,
+            already_ancestor: true,
+            source_oid: sourceOid,
+            target_before_oid: targetBeforeOid,
+            merged_commit: headOid.slice(0, 7),
+            conflicts: [],
+            message: `Branch ${branchName} became contained in the target during merge (${headOid.slice(0, 7)}); no merge commit created`,
+          };
+        }
+        return reject(
+          `Merge of '${branchName}' produced no merge commit (HEAD ${headOid.slice(0, 12)} has ${parents.length} parent(s)).`,
+        );
+      }
+      const [parent1, parent2] = parents as [string, string];
+      if (parent1 !== targetBeforeOid || parent2 !== sourceOid) {
+        // If the target fast-forwarded to a commit that merely contains the
+        // source, report already_ancestor; otherwise never record a receipt.
+        if (containedNow && parent2 !== sourceOid) {
+          return {
+            ok: true,
+            already_ancestor: true,
+            source_oid: sourceOid,
+            target_before_oid: targetBeforeOid,
+            merged_commit: headOid.slice(0, 7),
+            conflicts: [],
+            message: `Branch ${branchName} was already contained in the target during merge`,
+          };
+        }
+        return reject(
+          `Merge of '${branchName}' produced unexpected parents (expected ${targetBeforeOid.slice(0, 12)} + ${sourceOid.slice(0, 12)}, got ${parent1.slice(0, 12)} + ${parent2.slice(0, 12)}).`,
+        );
+      }
+      const mergedCommit = headOid.slice(0, 7);
       return {
         ok: true,
-        merged_commit: stdout.trim(),
+        merged_commit: mergedCommit,
+        source_oid: sourceOid,
+        target_before_oid: targetBeforeOid,
+        merge_oid: headOid,
+        parent1_oid: parent1,
+        parent2_oid: parent2,
         conflicts: [],
-        message: `Merged ${branchName} at ${stdout.trim()}`,
+        message: `Merged ${branchName} at ${mergedCommit}`,
       };
     } catch (err) {
       let conflicts: string[] = [];

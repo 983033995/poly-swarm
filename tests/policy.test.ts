@@ -368,4 +368,146 @@ describe("Four-Layer Weighted Dispatch Policy", () => {
       db.close();
     }
   });
+
+  it("preserves the 16 builtin identity invariants, omits default skill_paths, and enforces role prompt contracts", () => {
+    const expectedIds = [
+      "architect",
+      "tech-lead",
+      "product-analyst",
+      "researcher",
+      "verifier",
+      "sec-auditor",
+      "perf-reviewer",
+      "qa-challenger",
+      "author",
+      "backend-author",
+      "frontend-author",
+      "refactor-specialist",
+      "test-engineer",
+      "devops-sre",
+      "enterprise-worker",
+      "worker",
+    ];
+    assert.equal(Object.keys(BUILTIN_IDENTITIES).length, 16);
+    assert.deepEqual(Object.keys(BUILTIN_IDENTITIES), expectedIds);
+
+    const sectionMarkers = ["【角色定位】", "【核心职责与方法】", "【边界禁令】", "【交付标准】"] as const;
+    for (const [key, spec] of Object.entries(BUILTIN_IDENTITIES)) {
+      assert.equal(spec.id, key, `key=${key}`);
+      assert.equal(spec.skill_paths, undefined, `${key} must not preset skill_paths`);
+      if (spec.base_role === "researcher" || spec.base_role === "verifier") {
+        assert.equal(spec.workspace_mode, "inherit", key);
+        assert.equal(spec.require_cross_vendor, spec.base_role === "verifier", key);
+      } else if (spec.base_role === "author") {
+        assert.equal(spec.workspace_mode, "share", key);
+      } else {
+        assert.equal(spec.base_role, "worker", key);
+        assert.equal(spec.workspace_mode, "inherit", key);
+      }
+
+      assert.equal(typeof spec.system_prompt, "string", `${key} missing system_prompt`);
+      const prompt = spec.system_prompt ?? "";
+      let cursor = -1;
+      for (const marker of sectionMarkers) {
+        const idx = prompt.indexOf(marker);
+        assert.ok(idx > cursor, `${key} prompt missing or misordered section ${marker}`);
+        cursor = idx;
+      }
+    }
+
+    const defaultConfig = loadPolySwarmConfig(path.join(makeTempDir("poly-builtin-defaults-"), "backends.json"));
+    const defaultResolved = resolveDispatchPolicy({ config: defaultConfig });
+    for (const id of expectedIds) {
+      assert.equal(defaultResolved.identities[id]?.skill_paths, undefined, `${id} resolved default skill_paths`);
+    }
+
+    const promptContracts: Array<{ id: string; required: string[]; forbidden?: string[] }> = [
+      {
+        id: "architect",
+        required: [
+          "本轮确认的需求",
+          "历史讨论和既有结论只作线索",
+          "逐条复核",
+          "[blocked]",
+          "解除条件",
+          "不得将未验证方案写成已定稿",
+        ],
+      },
+      {
+        id: "verifier",
+        required: [
+          "完整 SHA",
+          "比较基线",
+          "Git 对象",
+          "[blocked]",
+          "解除条件",
+          "不给通过或失败裁定",
+          "[review_pass] commit:",
+          "[review_fail] commit:",
+          "全文只标一个被审 commit 对象",
+          "证据位置",
+        ],
+      },
+      {
+        id: "qa-challenger",
+        required: [
+          "独立验证交付是否满足验收",
+          "反例",
+          "待核验主张",
+          "已执行",
+          "未执行",
+          "不可执行",
+          "[blocked]",
+          "解除条件",
+          "[review_pass] commit:",
+          "[review_fail] commit:",
+        ],
+        forbidden: ["证明交付“不成立”"],
+      },
+      {
+        id: "sec-auditor",
+        required: [
+          "资产、主体、入口和数据流画出信任边界",
+          "身份校验",
+          "授权",
+          "反证",
+          "上游校验",
+          "可达性",
+          "待核实",
+          "防御性静态核验",
+          "静态证据链",
+          "[blocked]",
+          "[review_pass] commit:",
+          "[review_fail] commit:",
+        ],
+        forbidden: ["最小复现", "可执行攻击场景"],
+      },
+      {
+        id: "enterprise-worker",
+        required: [
+          "文档声明",
+          "接口",
+          "默认值",
+          "实质差异",
+          "文档位置",
+          "实现位置",
+          "实际行为",
+          "不写赞美",
+          "未发现漂移",
+          "未核验范围",
+          "未经授权",
+        ],
+      },
+    ];
+
+    for (const contract of promptContracts) {
+      const prompt = BUILTIN_IDENTITIES[contract.id]?.system_prompt ?? "";
+      for (const anchor of contract.required) {
+        assert.ok(prompt.includes(anchor), `${contract.id} missing contract anchor: ${anchor}`);
+      }
+      for (const banned of contract.forbidden ?? []) {
+        assert.equal(prompt.includes(banned), false, `${contract.id} contains stale phrase: ${banned}`);
+      }
+    }
+  });
 });

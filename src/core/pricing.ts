@@ -1,6 +1,8 @@
 import type {
   BackendId,
   BackendUsageBreakdown,
+  ProviderCreditsScope,
+  ProviderCreditsStatus,
   SessionTurnUsageItem,
   TurnRecord,
   UsageBreakdownSummary,
@@ -27,9 +29,10 @@ export interface NormalizedUsageMetrics {
   output_tokens: number;
   reasoning_tokens: number;
   effective_total_tokens: number;
+  breakdown_available: boolean;
 }
 
-const INCLUSIVE_CACHE_BACKENDS = new Set<BackendId>(["codex", "trae", "agy", "codebuddy"]);
+const INCLUSIVE_CACHE_BACKENDS = new Set<BackendId>(["codex", "trae", "codebuddy"]);
 
 const RATES = {
   gptFlagship: { inputPerMillion: 2.5, cacheReadPerMillion: 0.25, cacheWritePerMillion: 2.5, outputPerMillion: 15.0 },
@@ -50,7 +53,7 @@ const RATES = {
  * Resolves a public-API reference rate table for unpriced/subscription turns.
  * Returns null only for synthetic/unknown mock backends.
  */
-export function resolveReferencePriceRate(backend: BackendId, model: string | null): ModelPriceRate | null {
+export function resolveReferencePriceRate(backend: BackendId, model: string | null, allowBackendFallback = true): ModelPriceRate | null {
   const m = (model ?? "").trim().toLowerCase();
   if (m) {
     if (m.includes("free") || m === "mock") return RATES.free;
@@ -75,6 +78,7 @@ export function resolveReferencePriceRate(backend: BackendId, model: string | nu
     }
   }
 
+  if (!allowBackendFallback) return null;
   switch (backend) {
     case "codex":
       return RATES.gptFlagship;
@@ -92,25 +96,63 @@ export function resolveReferencePriceRate(backend: BackendId, model: string | nu
       return RATES.deepseek;
     case "mock":
       return null;
+    case "claude-code":
+      return RATES.claudeSonnet;
+    default:
+      return null;
   }
 }
 
 /**
  * Normalizes inclusive vs exclusive cached-input accounting across heterogeneous CLIs:
- * - Codex / TRAE / Agy / CodeBuddy report input_tokens inclusive of cache_read_tokens.
- * - Grok / OpenCode / Cursor / Qoder report input_tokens exclusive of cache_read_tokens.
+ * - Codex / TRAE / CodeBuddy report input_tokens inclusive of cache_read_tokens.
+ * - AGY / Claude Code / Grok / OpenCode / Cursor / Qoder report input_tokens exclusive of cache_read_tokens.
+ * - Total-only records (zero subfields with positive total_tokens) preserve total_tokens and mark breakdown unavailable.
  */
 export function normalizeUsageRow(
   row: Pick<
     UsageRecord,
     "backend" | "input_tokens" | "output_tokens" | "reasoning_tokens" | "cache_read_tokens" | "cache_write_tokens"
-  >,
+  > & {
+    total_tokens?: number | null;
+    breakdown_available?: number | boolean | null;
+    accounting_mode?: string | null;
+  },
 ): NormalizedUsageMetrics {
+  if (row.accounting_mode === "missing_frame_diagnostic") {
+    return {
+      uncached_input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      total_input_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+      effective_total_tokens: 0,
+      breakdown_available: false,
+    };
+  }
+
   const input = Math.max(0, Number(row.input_tokens) || 0);
   const output = Math.max(0, Number(row.output_tokens) || 0);
   const reasoning = Math.max(0, Number(row.reasoning_tokens) || 0);
   const cacheRead = Math.max(0, Number(row.cache_read_tokens) || 0);
   const cacheWrite = Math.max(0, Number(row.cache_write_tokens) || 0);
+  const rawTotal = Math.max(0, Number(row.total_tokens) || 0);
+  const componentSum = input + output + reasoning + cacheRead + cacheWrite;
+
+  const explicitUnavailable = row.breakdown_available === 0 || row.breakdown_available === false;
+  if (explicitUnavailable || (componentSum === 0 && rawTotal > 0)) {
+    return {
+      uncached_input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      total_input_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+      effective_total_tokens: rawTotal,
+      breakdown_available: false,
+    };
+  }
 
   const inclusive = INCLUSIVE_CACHE_BACKENDS.has(row.backend) && cacheRead > 0 && input >= cacheRead;
   if (inclusive) {
@@ -124,6 +166,7 @@ export function normalizeUsageRow(
       output_tokens: output,
       reasoning_tokens: reasoning,
       effective_total_tokens: totalInput + output + reasoning,
+      breakdown_available: true,
     };
   }
 
@@ -136,6 +179,7 @@ export function normalizeUsageRow(
     output_tokens: output,
     reasoning_tokens: reasoning,
     effective_total_tokens: totalInput + output + reasoning,
+    breakdown_available: true,
   };
 }
 
@@ -144,6 +188,7 @@ export function estimateUsageCostUsd(
   normalized: NormalizedUsageMetrics,
 ): number | null {
   if (row.cost_usd !== null && row.cost_usd !== undefined) return null;
+  if (!normalized.breakdown_available) return null;
   const rate = resolveReferencePriceRate(row.backend, row.model);
   if (!rate) return null;
   const usd =
@@ -155,7 +200,13 @@ export function estimateUsageCostUsd(
   return Number(usd.toFixed(6));
 }
 
-export function aggregateNormalizedUsage(rows: readonly UsageRecord[]): UsageBreakdownSummary {
+export type NormalizableUsageRecord = UsageRecord & {
+  source_total_tokens?: number | null;
+  breakdown_available?: number | boolean | null;
+  accounting_mode?: string | null;
+};
+
+export function aggregateNormalizedUsage(rows: readonly NormalizableUsageRecord[]): UsageBreakdownSummary {
   let turns = 0;
   let toolCallsCount = 0;
   let durationMs = 0;
@@ -322,11 +373,40 @@ export function aggregateNormalizedUsage(rows: readonly UsageRecord[]): UsageBre
   };
 }
 
-export interface SwarmTurnUsageRow extends UsageRecord {
+export interface SwarmTurnUsageRow extends NormalizableUsageRecord {
   turn_status?: TurnRecord["status"] | null;
   trigger_seq?: number | null;
   prompt_preview?: string | null;
   resolved_model?: string | null;
+}
+
+export function normalizeProviderCredits(input: {
+  provider_credits?: unknown;
+  provider_credits_scope?: unknown;
+  provider_credits_status?: unknown;
+}): {
+  provider_credits: number | null;
+  provider_credits_scope: ProviderCreditsScope | null;
+  provider_credits_status: ProviderCreditsStatus | null;
+} {
+  if (
+    typeof input.provider_credits === "number" &&
+    Number.isFinite(input.provider_credits) &&
+    input.provider_credits >= 0 &&
+    (input.provider_credits_scope === "turn" || input.provider_credits_scope === "session") &&
+    (input.provider_credits_status === "known" || input.provider_credits_status === "partial")
+  ) {
+    return {
+      provider_credits: input.provider_credits,
+      provider_credits_scope: input.provider_credits_scope,
+      provider_credits_status: input.provider_credits_status,
+    };
+  }
+  return {
+    provider_credits: null,
+    provider_credits_scope: null,
+    provider_credits_status: null,
+  };
 }
 
 export function buildSessionTurnUsageItem(row: SwarmTurnUsageRow): SessionTurnUsageItem {
@@ -338,6 +418,7 @@ export function buildSessionTurnUsageItem(row: SwarmTurnUsageRow): SessionTurnUs
   );
   const rawPreview = row.prompt_preview ? row.prompt_preview.replace(/\s+/g, " ").trim() : "";
   const promptPreview = rawPreview ? rawPreview.slice(0, 160) : null;
+  const credits = normalizeProviderCredits(row);
   return {
     turn_id: row.turn_id,
     worker_name: row.worker_name,
@@ -360,6 +441,7 @@ export function buildSessionTurnUsageItem(row: SwarmTurnUsageRow): SessionTurnUs
         : null,
     cost_usd: row.cost_usd ?? null,
     estimated_cost_usd: estCost,
+    ...credits,
     duration_ms: Math.max(0, Number(row.duration_ms) || 0),
     tool_calls_count: Math.max(0, Number(row.tool_calls_count) || 0),
     created_at: row.created_at,
@@ -367,7 +449,7 @@ export function buildSessionTurnUsageItem(row: SwarmTurnUsageRow): SessionTurnUs
 }
 
 export function aggregateUsageByVendor(
-  rows: readonly UsageRecord[],
+  rows: readonly NormalizableUsageRecord[],
 ): Partial<Record<BackendId, VendorUsageSummary>> {
   const grouped = new Map<BackendId, UsageRecord[]>();
   for (const row of rows) {

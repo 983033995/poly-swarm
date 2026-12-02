@@ -140,4 +140,37 @@ describe("Mention Picker (@ autocomplete)", () => {
     assert.equal(res2.nextValue, "@reg-grok 请查收");
     assert.equal(res2.nextCursor, "@reg-grok".length);
   });
+
+  it("displays employee names, supports CJK filtering and duplicate disambiguation, and still inserts @seat", () => {
+    const triggerCjk = detectMentionTrigger("请@搬砖", 4);
+    assert.deepEqual(triggerCjk, { start: 1, end: 4, query: "搬砖" });
+
+    const candidates = buildMentionCandidates({
+      workers: [
+        makeWorker({ name: "auto-a", staff_id: "s-1", display_name: "搬砖工-1号", backend: "agy", state: "waiting" }),
+        makeWorker({ name: "auto-b", staff_id: "s-2", display_name: "搬砖工-1号", backend: "codex", state: "working" }),
+        makeWorker({ name: "temp-c", staff_id: null, display_name: null, backend: "grok", state: "waiting" }),
+      ],
+      channels: [makeChannel("main", 0, "主频道")],
+      staffRoster: [
+        { id: "s-1", name: "搬砖工-1号", title: "", avatar: "leo", backend: "agy", model: "", role: "author", capability: "author", enabled: true, created_at: 1, updated_at: 1 },
+        { id: "s-2", name: "搬砖工-1号", title: "", avatar: "theo", backend: "codex", model: "", role: "verifier", capability: "verifier", enabled: true, created_at: 1, updated_at: 1 },
+      ],
+      avatarFor: (b) => ({ letter: b[0]!.toUpperCase(), bg: "#111" }),
+      stateLabel: (s) => s,
+    });
+
+    const autoA = candidates.find((c) => c.insertText === "@auto-a");
+    const autoB = candidates.find((c) => c.insertText === "@auto-b");
+    const tempC = candidates.find((c) => c.insertText === "@temp-c");
+    assert.equal(autoA?.label, "搬砖工-1号 (@auto-a)");
+    assert.equal(autoB?.label, "搬砖工-1号 (@auto-b)");
+    assert.equal(tempC?.label, "@temp-c");
+
+    const byChinese = filterMentionCandidates(candidates, "搬砖");
+    assert.deepEqual(byChinese.map((c) => c.insertText), ["@auto-a", "@auto-b"]);
+
+    const bySeat = filterMentionCandidates(candidates, "auto-b");
+    assert.equal(bySeat[0]?.insertText, "@auto-b");
+  });
 });

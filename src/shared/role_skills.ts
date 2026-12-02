@@ -11,6 +11,10 @@ export const READONLY_BUILTIN_IDENTITY_IDS = [
   "qa-challenger",
 ] as const;
 
+export function isReadonlyBuiltinIdentity(value: unknown): boolean {
+  return typeof value === "string" && (READONLY_BUILTIN_IDENTITY_IDS as readonly string[]).includes(value);
+}
+
 export function isRoleSkillPath(value: unknown): value is string {
   if (typeof value !== "string" || value.length > 240) return false;
   const parts = value.split("/");

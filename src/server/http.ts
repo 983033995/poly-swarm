@@ -1,9 +1,20 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { z } from "zod";
-import { REAL_BACKEND_IDS } from "../core/adapters/registry.js";
+import { isValidBackendId } from "../core/config.js";
+import { STAFF_AVATAR_IDS } from "../shared/avatars.js";
 import type { PolySwarmEngine } from "../core/engine.js";
-import { AGY_COMPANY_ID, AGY_COMPANY_REQUEST, UI_PREFERENCES_PATCH } from "../core/engine.js";
+import {
+  AGY_COMPANY_ID,
+  AGY_COMPANY_REQUEST,
+  COMPANY_ID,
+  COMPANY_REQUEST,
+  CUSTOM_AGENT_REQUEST,
+  FINISH_ACTION_OPTIONS,
+  FinishBlockedError,
+  UI_PREFERENCES_PATCH,
+} from "../core/engine.js";
 import type {
   BackendId,
   CapabilityTag,
@@ -18,7 +29,9 @@ import { runTeamAction, SURFACE, TEAM_ACTION_SCHEMA, TeamActionError } from "./t
 
 const MAX_BODY_BYTES = 256 * 1024;
 const ALLOWED_LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
-const VALID_BACKENDS = new Set<string>([...REAL_BACKEND_IDS, "mock"]);
+const STAFF_BACKEND = z.string().refine((value) => value !== "mock" && isValidBackendId(value), {
+  message: "Invalid backend id.",
+});
 const PREFERENCES_BODY = z.union([
   z.strictObject({ patch: UI_PREFERENCES_PATCH }).transform(({ patch }) => patch),
   UI_PREFERENCES_PATCH,
@@ -31,6 +44,50 @@ const CANDIDATE_QUERY = z.object({
   identity_id: z.string().optional(),
   review_of: z.string().optional(),
 });
+const APPROVAL_RESPOND_BODY = z.object({
+  swarm_id: z.string().min(1),
+  approval_id: z.string().min(1),
+  decision: z.enum(["allow_once", "reject_once"]),
+  action_token: z.string().optional(),
+});
+
+function timingSafeTokenEqual(expected: string, provided: string): boolean {
+  const left = Buffer.from(expected);
+  const right = Buffer.from(provided);
+  if (left.length !== right.length) {
+    crypto.timingSafeEqual(left, left);
+    return false;
+  }
+  return crypto.timingSafeEqual(left, right);
+}
+
+function originMatchesBoundPort(originHeader: string, boundPort: number): boolean {
+  let origin: URL;
+  try {
+    origin = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  const host = origin.hostname.toLowerCase();
+  return origin.protocol === "http:" && ALLOWED_LOCAL_HOSTS.has(host) && origin.port === String(boundPort);
+}
+
+/** UI mutations share one gate: loopback socket, exact bound-port Origin, then action token. */
+function assertUiOrigin(req: http.IncomingMessage, server: http.Server): void {
+  const address = server.address();
+  const boundPort = address && typeof address === "object" ? address.port : null;
+  const originHeader = String(req.headers.origin || "").trim();
+  if (!originHeader || boundPort === null || !originMatchesBoundPort(originHeader, boundPort)) {
+    throw new HttpError(403, "Forbidden origin header");
+  }
+}
+
+function assertUiActionToken(engine: PolySwarmEngine, provided: string): void {
+  if (!provided || !timingSafeTokenEqual(engine.getUiActionToken(), provided)) {
+    throw new HttpError(403, "Forbidden action token");
+  }
+}
+
 const STAFF_ROSTER_BODY = z.object({
   op: z.enum(["list", "upsert", "delete", "reset"]),
   id: z.string().optional(),
@@ -39,14 +96,14 @@ const STAFF_ROSTER_BODY = z.object({
       id: z.string().optional(),
       name: z.string().min(1),
       title: z.string().optional(),
-      avatar: z.enum(["aria", "leo", "theo", "jules", "mia"]).optional(),
-      backend: z.enum(REAL_BACKEND_IDS),
+      avatar: z.enum(STAFF_AVATAR_IDS).optional(),
+      backend: STAFF_BACKEND,
       model: z.string().optional(),
       effort: z.string().nullable().optional(),
       role: z.enum(["author", "verifier", "researcher", "worker"]),
       capability: z.enum(["architect", "author", "verifier", "research", "enterprise", "fanout"]).optional(),
       identity_id: z.string().nullable().optional(),
-      company_id: AGY_COMPANY_ID.nullable().optional(),
+      company_id: COMPANY_ID.nullable().optional(),
       bio: z.string().nullable().optional(),
       enabled: z.boolean().optional(),
     })
@@ -229,6 +286,37 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         return;
       }
 
+      if (url.pathname === "/api/companies" && (req.method === "GET" || req.method === "POST")) {
+        if (req.method === "GET") {
+          const backend = url.searchParams.get("backend")?.trim() || undefined;
+          if (backend && !isValidBackendId(backend)) throw new HttpError(400, "Invalid backend id");
+          const request = COMPANY_REQUEST.parse({ op: "list", backend });
+          sendJson(res, 200, engine.handleCompaniesRequest(request));
+          return;
+        }
+        assertUiOrigin(req, server);
+        const raw = await readJsonBody(req);
+        assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
+        const parsed = COMPANY_REQUEST.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        sendJson(res, 200, engine.handleCompaniesRequest(parsed.data));
+        return;
+      }
+
+      if (url.pathname === "/api/custom-agents" && (req.method === "GET" || req.method === "POST")) {
+        if (req.method === "GET") {
+          sendJson(res, 200, engine.handleCustomAgentsRequest({ op: "list" }));
+          return;
+        }
+        assertUiOrigin(req, server);
+        const raw = await readJsonBody(req);
+        assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
+        const parsed = CUSTOM_AGENT_REQUEST.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        sendJson(res, 200, engine.handleCustomAgentsRequest(parsed.data));
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === "/api/staff-roster") {
         sendJson(res, 200, { staff_roster: engine.getStaffRoster() });
         return;
@@ -309,7 +397,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
           .map((item) => {
             const backend = String(item.backend || "");
-            if (!REAL_BACKEND_IDS.includes(backend as RealBackendId)) {
+            if (!isValidBackendId(backend) || backend === "mock") {
               throw new HttpError(400, `Unsupported backend '${backend}'`);
             }
             return {
@@ -425,52 +513,137 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         return;
       }
 
+      if (req.method === "POST" && url.pathname === "/api/approvals/respond") {
+        assertUiOrigin(req, server);
+        const parsed = APPROVAL_RESPOND_BODY.safeParse(await readJsonBody(req));
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        assertUiActionToken(engine, parsed.data.action_token ?? "");
+        try {
+          const record = engine.respondApproval({
+            swarm_id: parsed.data.swarm_id,
+            approval_id: parsed.data.approval_id,
+            decision: parsed.data.decision,
+          });
+          sendJson(res, 200, { ok: true, approval: engine.approvals.toSummary(record) });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          throw new HttpError(409, message);
+        }
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/api/worker-action") {
         const body = await readJsonBody(req);
         const action = String(body.action || "");
-        if (action === "refresh_backends") {
-          const backends = await engine.refreshBackends();
-          sendJson(res, 200, { backends });
-          return;
-        }
-        const swarmId = String(body.swarm_id || "");
-        const name = String(body.name || "");
-        if (action === "cancel") {
-          sendJson(res, 200, { cancelled: engine.cancelWorkerTurn(swarmId, name) });
-          return;
-        }
-        if (action === "switch") {
-          const nextBackend = String(body.backend || "");
-          if (!VALID_BACKENDS.has(nextBackend)) {
-            throw new HttpError(400, `Invalid backend '${nextBackend}'`);
+        try {
+          if (action === "refresh_backends") {
+            const backends = await engine.refreshBackends();
+            sendJson(res, 200, { backends });
+            return;
           }
-          const w = await engine.switchWorkerBackend({
-            swarm_id: swarmId,
-            name,
-            backend: nextBackend as BackendId,
-            model: typeof body.model === "string" ? body.model : null,
-            effort: typeof body.effort === "string" ? body.effort : null,
-            reason: typeof body.reason === "string" ? body.reason : "Switched from web UI",
-            resume_prompt: typeof body.resume_prompt === "string" ? body.resume_prompt : undefined,
-          });
-          sendJson(res, 200, { worker: w });
-          return;
-        }
-        if (action === "merge") {
-          if (body.expected_sha !== undefined && typeof body.expected_sha !== "string") {
-            throw new HttpError(400, "expected_sha must be a string");
+          const swarmId = typeof body.swarm_id === "string" ? body.swarm_id : "";
+          const name = typeof body.name === "string" ? body.name : "";
+          if (["finish", "gc", "retire", "supersede", "discard"].includes(action) && !swarmId) {
+            throw new HttpError(400, "swarm_id is required");
           }
-          sendJson(res, 200, await engine.mergeWorker(swarmId, name, { expectedSha: body.expected_sha }));
+          if (["retire", "supersede", "discard"].includes(action) && !name) {
+            throw new HttpError(400, `name is required for ${action}`);
+          }
+          if (action === "finish") {
+            const parsed = FINISH_ACTION_OPTIONS.safeParse(body);
+            if (!parsed.success) throw new HttpError(400, parsed.error.message);
+            await engine.finishSwarm(swarmId, parsed.data.summary, {
+              discardUnmerged: parsed.data.discard_unmerged,
+              skipGc: parsed.data.skip_gc,
+            });
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          if (action === "gc") {
+            const result = await engine.gcSwarm(swarmId, name || undefined);
+            sendJson(res, 200, result);
+            return;
+          }
+          if (action === "retire") {
+            const seat = await engine.retireWorker(
+              swarmId,
+              name,
+              typeof body.reason === "string" ? body.reason : undefined,
+            );
+            sendJson(res, 200, { seat });
+            return;
+          }
+          if (action === "supersede") {
+            const replacedBy = typeof body.replaced_by === "string" ? body.replaced_by : "";
+            if (!replacedBy) throw new HttpError(400, "replaced_by is required for supersede");
+            const seat = await engine.supersedeWorker(
+              swarmId,
+              name,
+              replacedBy,
+              typeof body.reason === "string" ? body.reason : undefined,
+            );
+            sendJson(res, 200, { seat });
+            return;
+          }
+          if (action === "discard") {
+            if (typeof body.reason !== "string" || !body.reason.trim()) {
+              throw new HttpError(400, "A non-empty reason is required for discard");
+            }
+            if (body.expected_sha !== undefined && typeof body.expected_sha !== "string") {
+              throw new HttpError(400, "expected_sha must be a string");
+            }
+            const deliverable = await engine.discardWorker(
+              swarmId,
+              name,
+              body.reason,
+              body.expected_sha,
+            );
+            sendJson(res, 200, { deliverable });
+            return;
+          }
+          if (action === "cancel") {
+            sendJson(res, 200, { cancelled: engine.cancelWorkerTurn(swarmId, name) });
+            return;
+          }
+          if (action === "switch") {
+            const nextBackend = String(body.backend || "");
+            if (!isValidBackendId(nextBackend)) {
+              throw new HttpError(400, `Invalid backend '${nextBackend}'`);
+            }
+            const w = await engine.switchWorkerBackend({
+              swarm_id: swarmId,
+              name,
+              backend: nextBackend as BackendId,
+              model: typeof body.model === "string" ? body.model : null,
+              effort: typeof body.effort === "string" ? body.effort : null,
+              reason: typeof body.reason === "string" ? body.reason : "Switched from web UI",
+              resume_prompt: typeof body.resume_prompt === "string" ? body.resume_prompt : undefined,
+            });
+            sendJson(res, 200, { worker: w });
+            return;
+          }
+          if (action === "merge") {
+            if (body.expected_sha !== undefined && typeof body.expected_sha !== "string") {
+              throw new HttpError(400, "expected_sha must be a string");
+            }
+            sendJson(res, 200, await engine.mergeWorker(swarmId, name, { expectedSha: body.expected_sha }));
+            return;
+          }
+          if (action === "kill") {
+            sendJson(res, 200, {
+              worker: await engine.killWorker(swarmId, name, Boolean(body.cleanup_workspace)),
+            });
+            return;
+          }
+          sendJson(res, 400, { error: `Unknown action: ${action}` });
           return;
+        } catch (err) {
+          if (err instanceof FinishBlockedError) {
+            sendJson(res, 409, { ok: false, error: err.summary, finish_blocked: err.items });
+            return;
+          }
+          throw err;
         }
-        if (action === "kill") {
-          sendJson(res, 200, {
-            worker: await engine.killWorker(swarmId, name, Boolean(body.cleanup_workspace)),
-          });
-          return;
-        }
-        sendJson(res, 400, { error: `Unknown action: ${action}` });
-        return;
       }
 
       sendJson(res, 404, { error: "Not found" });

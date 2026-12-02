@@ -1,0 +1,49 @@
+name: CLI Adapter Compatibility
+description: 反馈某款官方 CLI / 自定义 ACP 在参数、流式输出、严格只读或用量解析上的兼容性问题
+title: "[CLI]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: backend
+    attributes:
+      label: 目标 CLI / Backend
+      options:
+        - codex
+        - agy (Antigravity)
+        - cursor
+        - grok
+        - codebuddy / workbuddy
+        - qoder
+        - trae
+        - claude-code
+        - opencode
+        - custom:<slug> (ACP)
+    validations:
+      required: true
+  - type: input
+    id: cli_version
+    attributes:
+      label: 目标 CLI 版本号
+      placeholder: "例如 codex-cli 0.171.0 / opencode v2.3.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      options:
+        - Headless / ACP 参数或协议变更
+        - 严格只读模式约束失效或误拦截
+        - 终答边界 (finalReply) 识别偏差
+        - Token / Cost 用量或模型目录解析偏差
+        - 希望新增一款 CLI 适配器
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 实测命令与脱敏流式输出片段
+      description: 请说明 CLI 原生命令行为与适配器预期差异（附脱敏后的 JSONL/ACP 样本）。
+      render: json
+    validations:
+      required: true

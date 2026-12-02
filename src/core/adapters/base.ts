@@ -3,11 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type {
+  ApprovalDecision,
+  ApprovalOptionItem,
+  ApprovalReasonCode,
   BackendHealth,
   BackendId,
   BackendModelOption,
   ErrorKind,
   EventKind,
+  ProviderCreditsScope,
+  ProviderCreditsStatus,
   UsageAccuracy,
 } from "../../shared/types.js";
 import { buildAugmentedPath, type BackendOverrideConfig } from "../config.js";
@@ -22,6 +27,32 @@ export interface NormalizedEvent {
   meta?: Record<string, unknown>;
 }
 
+export interface ProviderCreditsSnapshot {
+  credits: number;
+  scope: ProviderCreditsScope;
+  status: ProviderCreditsStatus;
+}
+
+export type UsageSnapshotScope = "thread_cumulative" | "turn_delta";
+
+export interface UsageSnapshotFrame {
+  scope: UsageSnapshotScope;
+  backend?: BackendId;
+  threadId?: string | null;
+  seq: number;
+  vendorSeq?: number | null;
+  logicalTurnIndex?: number;
+  vendorTurnId?: string | null;
+  accuracy: UsageAccuracy;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  total_tokens?: number | null;
+  cost_usd?: number | null;
+}
+
 export interface UsageSummary {
   accuracy: UsageAccuracy;
   input_tokens: number;
@@ -31,6 +62,42 @@ export interface UsageSummary {
   cache_write_tokens?: number;
   total_tokens?: number;
   cost_usd?: number | null;
+  provider_credits?: number | null;
+  provider_credits_scope?: ProviderCreditsScope | null;
+  provider_credits_status?: ProviderCreditsStatus | null;
+  usageSnapshots?: UsageSnapshotFrame[];
+}
+
+export interface AdapterApprovalRequest {
+  rpcId: string | number;
+  connectionId: string;
+  vendorTurnId?: string | null;
+  toolCallId?: string | null;
+  toolName?: string | null;
+  actionKind: string;
+  title: string;
+  preview: string;
+  rawTargetPaths?: string[];
+  options: ApprovalOptionItem[];
+}
+
+export interface AdapterApprovalResolution {
+  approvalId: string;
+  decision: ApprovalDecision;
+  selectedOptionId: string | null;
+  reasonCode: ApprovalReasonCode;
+}
+
+export interface AdapterTurnApprovalBridge {
+  requestApproval: (req: AdapterApprovalRequest, signal?: AbortSignal) => Promise<AdapterApprovalResolution>;
+  markDelivery?: (approvalId: string, status: "sent" | "failed" | "unknown") => void;
+}
+
+/** Resolved per-company isolation passed to adapters by the engine. */
+export interface AdapterCompanyProfile {
+  companyId: string;
+  profileDir?: string | null;
+  envVars?: Record<string, string>;
 }
 
 export interface AdapterRunInput {
@@ -46,19 +113,24 @@ export interface AdapterRunInput {
   hookMetricsDir: string;
   override?: BackendOverrideConfig;
   agyProfile?: AgyLaunchProfile;
+  companyProfile?: AdapterCompanyProfile;
   signal?: AbortSignal;
+  approvalBridge?: AdapterTurnApprovalBridge;
   onEvent: (event: NormalizedEvent) => void;
 }
 
 export interface AdapterRunResult {
   ok: boolean;
   outputText: string;
+  /** Terminal assistant reply only; null means the stream did not prove a completed reply. */
+  finalReply?: string | null;
   structuredJson?: string | null;
   sessionId?: string | null;
   actualModel?: string | null;
   errorKind: ErrorKind;
   errorMessage?: string | null;
   usage: UsageSummary;
+  usageSnapshots?: UsageSnapshotFrame[];
   durationMs: number;
   toolCallsCount: number;
   hadFileChange?: boolean;
@@ -83,6 +155,7 @@ export interface WorkerAdapter {
   readonly capabilities: AdapterCapabilities;
   buildCommand(input: AdapterRunInput, binaryPath: string): {
     args: string[];
+    trailingArgs?: string[];
     env?: Record<string, string>;
     stdinText?: string;
   };
@@ -218,6 +291,117 @@ export function readBackendEnvFiles(files: BackendOverrideConfig["envFiles"]): R
   return env;
 }
 
+const COMPANY_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Variables that must never be supplied by a registered company profile:
+ * process paths, loader hooks and shell startup files are all isolation or
+ * code-execution vectors. The raised PATH is always preserved by the spawner.
+ */
+const PROTECTED_COMPANY_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "BASH_ENV",
+  "ENV",
+  "SHELL",
+  "PWD",
+  "USER",
+  "LOGNAME",
+  // Native isolation variables are owned by companyProfile.profileDir only.
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "POLY_SWARM_PROFILE_DIR",
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+  "AGY_CLI_DISABLE_AUTO_UPDATE",
+]);
+
+const COMPANY_PROXY_ENV_KEYS = new Set([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+]);
+
+/** Drop invalid names, empty/NUL values and protected isolation keys. */
+export function sanitizeCompanyEnvVars(raw: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!COMPANY_ENV_KEY_RE.test(key)) continue;
+    if (PROTECTED_COMPANY_ENV_KEYS.has(key.toUpperCase())) continue;
+    if (typeof value !== "string" || value.length === 0 || value.includes("\0")) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function sanitizeProfileDir(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("\0") || /[\r\n]/.test(trimmed) || !path.isAbsolute(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Build the per-company environment for a CLI or ACP adapter. Company profile
+ * directories are mapped to each backend's native home variable; other
+ * backends receive POLY_SWARM_PROFILE_DIR for informational isolation.
+ */
+export function buildCompanyEnv(backend: BackendId, input: AdapterRunInput): Record<string, string> {
+  const env = sanitizeCompanyEnvVars(input.companyProfile?.envVars);
+  const profileDir = sanitizeProfileDir(input.companyProfile?.profileDir);
+  if (profileDir) {
+    if (backend === "claude-code") env.CLAUDE_CONFIG_DIR = profileDir;
+    else if (backend === "codex") env.CODEX_HOME = profileDir;
+    else env.POLY_SWARM_PROFILE_DIR = profileDir;
+  }
+  return env;
+}
+
+/**
+ * A managed AGY profile already owns HOME/TMPDIR and the token store. Only
+ * proxy tuning can be layered on top of it; anything else must be rejected
+ * instead of silently dropped.
+ */
+function hasManagedAgyProfileConflict(input: AdapterRunInput): boolean {
+  const companyProfile = input.companyProfile;
+  if (!companyProfile) return false;
+  if (typeof companyProfile.profileDir === "string" && companyProfile.profileDir.trim()) return true;
+  for (const key of Object.keys(companyProfile.envVars ?? {})) {
+    // Must match agyProxyEnv's exact-case lookup; mixed-case keys would be
+    // dropped there and silently fall back to the backend default proxy.
+    if (!COMPANY_PROXY_ENV_KEYS.has(key)) return true;
+  }
+  return false;
+}
+
+const CURSOR_USAGE_LIMIT_RE =
+  /^.*?(?:^|\n)\s*(?:error:\s*)?actionrequirederror:\s*increase limits for faster responses[.!]?\s*you['’]re out of usage\b/i;
+
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b(?:\[[0-9;]*m|\][^\u0007]*(?:\u0007|\u001b\\))/g, "");
+}
+
+function matchesCursorUsageLimit(text: string): boolean {
+  return text.split(/\r?\n/).some((line) => {
+    const normalized = stripAnsi(line).replace(/[^\S\n]+/g, " ").trim();
+    return normalized.length > 0 && CURSOR_USAGE_LIMIT_RE.test(normalized);
+  });
+}
+
 export function classifyError(params: {
   exitCode: number | null;
   stderr: string;
@@ -226,6 +410,7 @@ export function classifyError(params: {
   hasOutput?: boolean;
   timedOut: boolean;
   cancelled: boolean;
+  backend?: BackendId;
 }): ErrorKind {
   if (params.cancelled) return "cancelled";
   if (params.timedOut) return "timeout";
@@ -238,10 +423,27 @@ export function classifyError(params: {
     return "none";
   }
 
+  if (!params.backend || params.backend === "cursor") {
+    const parts = [params.lastErrorText, params.stderr].filter(
+      (part): part is string => typeof part === "string" && part.length > 0,
+    );
+    if (parts.some((part) => matchesCursorUsageLimit(part))) return "quota_exhausted";
+  }
+
   const combined = `${params.lastErrorText ?? ""}\n${params.stderr}`.toLowerCase();
 
   if (isMissingWorkerEnvironment(combined)) return "config_error";
-  if (/permission check failed for unsandboxed|permission required:.*headless run cannot ask for approval/.test(combined)) {
+  const genericPermissionDenial =
+    /permission check failed for unsandboxed|permission required:.*headless run cannot ask for approval/.test(combined);
+  // Claude reports tool denials in prose. HTTP 401/403 from the provider must
+  // stay on the auth path, so this narrower pattern is backend-scoped.
+  const claudeToolDenial =
+    params.backend === "claude-code" &&
+    !/\b401\b|\b403\b/.test(combined) &&
+    /permission (?:denied|has been denied|to use [^\n]* (?:has been|was) denied)|tool [^\n]* (?:is )?not allowed|disallowed (?:tool|by permission)/.test(
+      combined,
+    );
+  if (genericPermissionDenial || claudeToolDenial) {
     return "permission_denied";
   }
   if (/agent turn stopped after repeated resume attempts made no progress|^\s*(?:error:\s*)?\[unavailable\]\s*$/m.test(combined)) {
@@ -330,6 +532,11 @@ export interface SpawnStreamingResult {
   durationMs: number;
 }
 
+export interface IdleTimeoutControl {
+  pauseIdle(): void;
+  resumeIdle(): void;
+}
+
 export function spawnStreamingCli(params: {
   command: string;
   args: string[];
@@ -340,6 +547,8 @@ export function spawnStreamingCli(params: {
   timeoutMs: number;
   idleTimeoutMs?: number;
   signal?: AbortSignal;
+  /** Replaced synchronously with controls that pause only the idle timer. */
+  idleControl?: IdleTimeoutControl;
   onLine: (stream: "stdout" | "stderr", line: string) => void;
 }): Promise<SpawnStreamingResult> {
   const started = Date.now();
@@ -367,6 +576,8 @@ export function spawnStreamingCli(params: {
     let timedOut = false;
     let timeoutReason: "hard" | "idle" | null = null;
     let cancelled = false;
+    let closed = false;
+    let pauseCount = 0;
     let killEscalation: NodeJS.Timeout | null = null;
     let hardTimer: NodeJS.Timeout | null = null;
     let idleTimer: NodeJS.Timeout | null = null;
@@ -425,15 +636,30 @@ export function spawnStreamingCli(params: {
         clearTimeout(idleTimer);
         idleTimer = null;
       }
+      if (pauseCount > 0 || closed || timedOut || cancelled) return;
       if (
         idleMs > 0 &&
-        !timedOut &&
-        !cancelled &&
         (params.timeoutMs <= 0 || idleMs < params.timeoutMs)
       ) {
         idleTimer = setTimeout(() => terminateGroup("idle", false), idleMs);
       }
     };
+    const pauseIdle = () => {
+      pauseCount += 1;
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const resumeIdle = () => {
+      if (pauseCount <= 0) return;
+      pauseCount -= 1;
+      if (pauseCount === 0 && !closed && !timedOut && !cancelled) armIdleTimer();
+    };
+    if (params.idleControl) {
+      params.idleControl.pauseIdle = pauseIdle;
+      params.idleControl.resumeIdle = resumeIdle;
+    }
 
     if (params.timeoutMs > 0) {
       hardTimer = setTimeout(() => terminateGroup("hard", false), params.timeoutMs);
@@ -458,7 +684,7 @@ export function spawnStreamingCli(params: {
       let buf = "";
       stream.setEncoding("utf8");
       stream.on("data", (chunk: string) => {
-        if (name === "stdout" && chunk.trim().length > 0 && !timedOut && !cancelled) {
+        if (name === "stdout" && chunk.trim().length > 0 && pauseCount === 0 && !closed && !timedOut && !cancelled) {
           armIdleTimer();
         }
         collector.push(chunk);
@@ -482,6 +708,7 @@ export function spawnStreamingCli(params: {
     bindReader(child.stderr, "stderr", stderrChunks);
 
     child.on("error", (err) => {
+      closed = true;
       clearTimers();
       if (killEscalation) clearTimeout(killEscalation);
       params.signal?.removeEventListener("abort", onAbort);
@@ -489,6 +716,7 @@ export function spawnStreamingCli(params: {
     });
 
     child.on("close", (code) => {
+      closed = true;
       clearTimers();
       if (killEscalation) clearTimeout(killEscalation);
       params.signal?.removeEventListener("abort", onAbort);
@@ -509,6 +737,9 @@ export interface StreamTurnTracker {
   sessionId: string | null;
   actualModel: string | null;
   textParts: string[];
+  replyStart?: number;
+  pendingResultReply?: string | null;
+  finalReply?: string | null;
   lastResultText: string | null;
   structuredJson: string | null;
   lastErrorText: string | null;
@@ -516,6 +747,8 @@ export interface StreamTurnTracker {
   toolCallsCount: number;
   hadFileChange: boolean;
   usage: UsageSummary | null;
+  usageSnapshots: UsageSnapshotFrame[];
+  providerCredits: ProviderCreditsSnapshot | null;
 }
 
 export function createTurnTracker(): StreamTurnTracker {
@@ -530,6 +763,8 @@ export function createTurnTracker(): StreamTurnTracker {
     toolCallsCount: 0,
     hadFileChange: false,
     usage: null,
+    usageSnapshots: [],
+    providerCredits: null,
   };
 }
 
@@ -539,6 +774,7 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
 
   abstract buildCommand(input: AdapterRunInput, binaryPath: string): {
     args: string[];
+    trailingArgs?: string[];
     env?: Record<string, string>;
     stdinText?: string;
   };
@@ -584,7 +820,17 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
     tracker: StreamTurnTracker,
     outputText: string,
   ): UsageSummary {
-    return tracker.usage ?? buildEstimatedUsage(input.prompt, outputText);
+    const base = tracker.usage ?? buildEstimatedUsage(input.prompt, outputText);
+    const withSnapshots = tracker.usageSnapshots.length > 0
+      ? { ...base, usageSnapshots: [...tracker.usageSnapshots] }
+      : base;
+    if (!tracker.providerCredits) return withSnapshots;
+    return {
+      ...withSnapshots,
+      provider_credits: tracker.providerCredits.credits,
+      provider_credits_scope: tracker.providerCredits.scope,
+      provider_credits_status: tracker.providerCredits.status,
+    };
   }
 
   async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
@@ -622,10 +868,30 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
       };
     }
 
-    const { args, env, stdinText } = this.buildCommand(input, binaryPath);
-    const finalArgs = [...args, ...(input.override?.extraArgs ?? [])];
-    const mergedEnv = { ...(input.override?.env ?? {}), ...envFiles, ...(env ?? {}) };
-    const launch = profile ? agyProfileCommand(profile, binaryPath, args, input.override?.env)
+    if (profile && hasManagedAgyProfileConflict(input)) {
+      const message =
+        "Managed AGY profiles cannot be combined with a company profile directory or non-proxy environment variables.";
+      input.onEvent({ kind: "error", title: "Company Profile Conflict", content: message });
+      return {
+        ok: false, outputText: "", errorKind: "config_error", errorMessage: message,
+        usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: null },
+        durationMs: 0, toolCallsCount: 0, exitCode: null,
+      };
+    }
+
+    const { args, trailingArgs, env, stdinText } = this.buildCommand(input, binaryPath);
+    const finalArgs = [...args, ...(input.override?.extraArgs ?? []), ...(trailingArgs ?? [])];
+    const mergedEnv = {
+      ...(input.override?.env ?? {}),
+      ...envFiles,
+      ...buildCompanyEnv(this.id, input),
+      ...(env ?? {}),
+    };
+    const launch = profile
+      ? agyProfileCommand(profile, binaryPath, [...args, ...(trailingArgs ?? [])], {
+          ...(input.override?.env ?? {}),
+          ...buildCompanyEnv(this.id, input),
+        })
       : { command: binaryPath, args: finalArgs, env: mergedEnv };
 
     const tracker = createTurnTracker();
@@ -661,6 +927,7 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
       hasOutput: outputText.length > 0,
       timedOut: spawnRes.timedOut,
       cancelled: spawnRes.cancelled,
+      backend: this.id,
     });
 
     const ok =
@@ -688,12 +955,17 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
     return {
       ok,
       outputText,
+      ...((this.id === "codex" || this.id === "grok" || this.id === "agy" || this.id === "cursor" ||
+        this.id === "codebuddy" || this.id === "qoder" || this.id === "trae")
+        ? { finalReply: ok ? tracker.finalReply ?? null : null }
+        : {}),
       structuredJson: tracker.structuredJson,
       sessionId: tracker.sessionId ?? input.sessionId ?? null,
       actualModel: tracker.actualModel,
       errorKind,
       errorMessage,
       usage,
+      ...(tracker.usageSnapshots.length > 0 ? { usageSnapshots: [...tracker.usageSnapshots] } : {}),
       durationMs: spawnRes.durationMs,
       toolCallsCount: tracker.toolCallsCount,
       hadFileChange: tracker.hadFileChange,
@@ -712,7 +984,7 @@ export function extractTextContent(val: unknown): string {
     if (typeof obj.text === "string") return obj.text;
     if (typeof obj.content === "string") return obj.content;
     if (typeof obj.delta === "string") return obj.delta;
-    if (Array.isArray(obj.content)) return extractTextContent(obj.content);
+    if (obj.content && typeof obj.content === "object") return extractTextContent(obj.content);
   }
   return "";
 }

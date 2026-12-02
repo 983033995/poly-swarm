@@ -1,0 +1,3433 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import type { AdapterRunInput, AdapterRunResult, WorkerAdapter } from "../src/core/adapters/base.js";
+import { AdapterRegistry } from "../src/core/adapters/registry.js";
+import { loadPolySwarmConfig } from "../src/core/config.js";
+import { PolySwarmDB } from "../src/core/db.js";
+import { PolySwarmEngine } from "../src/core/engine.js";
+import {
+  evaluatePromotablePendingReviewTarget,
+  evaluateTemplateReviewPause,
+  extractStableReviewFindingIds,
+  getAuthorReviewSlot,
+  getFormalReviewBlock,
+  inspectReviewIntentLiveness,
+  markActiveReviewIntentRunning,
+  reviewSlotKey,
+  scheduleFormalReviewInTx,
+  setAuthorReviewSlot,
+  settleVerifierClaimAndPromoteInTx,
+} from "../src/core/review_scheduling.js";
+import { STAFF_SCHEDULE_SCHEMA, swarmSchedulePointerKey } from "../src/core/staff_scheduler.js";
+import { runGit } from "../src/core/worktree.js";
+import type { BackendId, WorkerRecord } from "../src/shared/types.js";
+
+const tmpDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+async function initRepo(): Promise<string> {
+  const dir = makeTempDir("poly-rev-sched-repo-");
+  await runGit(dir, ["init", "-b", "main"]);
+  await runGit(dir, ["config", "user.name", "Poly Test"]);
+  await runGit(dir, ["config", "user.email", "poly@example.com"]);
+  fs.writeFileSync(path.join(dir, "app.ts"), "export const v = 1;\n", "utf8");
+  await runGit(dir, ["add", "-A"]);
+  await runGit(dir, ["commit", "-m", "init"]);
+  return dir;
+}
+
+async function waitForCondition(fn: () => boolean, timeoutMs = 10000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (fn()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Condition not met within ${timeoutMs}ms`);
+}
+
+function createDeferred<T>() {
+  let resolve!: (val: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function installFakeAdapter(
+  engine: PolySwarmEngine,
+  id: BackendId,
+  options?: {
+    sessionId?: string;
+    actualModel?: string;
+    supportsStrictReadonly?: boolean;
+    execute?: (input: AdapterRunInput) => Promise<string | Partial<AdapterRunResult>>;
+  },
+): AdapterRunInput[] {
+  const captures: AdapterRunInput[] = [];
+  const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+  const adapters = (registry as unknown as { adapters: Map<BackendId, WorkerAdapter> }).adapters;
+  const fake: WorkerAdapter = {
+    id,
+    capabilities: {
+      supportsAcp: false,
+      cliSupportsAcp: false,
+      activeProtocol: "headless_cli",
+      supportsHeadless: true,
+      supportsResume: true,
+      supportsExactUsage: true,
+      supportsStrictReadonly: options?.supportsStrictReadonly ?? true,
+      defaultBinaryCandidates: ["fake-cli"],
+      versionArgs: ["--version"],
+    },
+    buildCommand: () => ({ args: [] }),
+    checkHealth: async () => ({
+      backend: id,
+      installed: 1,
+      binary_path: "/bin/fake-cli",
+      version: "fake 1.0",
+      supports_acp: 0,
+      cli_supports_acp: 0,
+      active_protocol: "headless_cli",
+      supports_headless: 1,
+      supports_resume: 1,
+      supports_exact_usage: 1,
+      supports_strict_readonly: options?.supportsStrictReadonly === false ? 0 : 1,
+      installed_version: "1.0",
+      last_checked_at: Date.now(),
+      detail: "ok",
+    }),
+    runTurn: async (input: AdapterRunInput): Promise<AdapterRunResult> => {
+      captures.push(input);
+      const out = options?.execute ? await options.execute(input) : "[update] ok";
+      if (typeof out === "string") {
+        return {
+          ok: true,
+          outputText: out,
+          sessionId: options?.sessionId ?? input.sessionId ?? `sess-${id}-${captures.length}`,
+          actualModel: options?.actualModel ?? input.model ?? `${id}-model`,
+          errorKind: "none",
+          usage: {
+            accuracy: "exact",
+            input_tokens: 100,
+            output_tokens: 40,
+            total_tokens: 140,
+            cost_usd: 0.01,
+          },
+          durationMs: 10,
+          toolCallsCount: 1,
+          exitCode: 0,
+        };
+      }
+      return {
+        ok: out.ok ?? true,
+        outputText: out.outputText ?? "",
+        finalReply: out.finalReply,
+        sessionId: out.sessionId ?? options?.sessionId ?? input.sessionId ?? `sess-${id}`,
+        actualModel: out.actualModel ?? options?.actualModel ?? input.model ?? `${id}-model`,
+        errorKind: out.errorKind ?? "none",
+        errorMessage: out.errorMessage,
+        usage: out.usage ?? {
+          accuracy: "exact",
+          input_tokens: 50,
+          output_tokens: 10,
+          total_tokens: 60,
+          cost_usd: null,
+        },
+        durationMs: out.durationMs ?? 10,
+        toolCallsCount: out.toolCallsCount ?? 0,
+        exitCode: out.exitCode ?? 0,
+      };
+    },
+  };
+  adapters.set(id, fake);
+  return captures;
+}
+
+function createTestEngine(dbPath: string, overrides?: Partial<ReturnType<typeof loadPolySwarmConfig>>): {
+  db: PolySwarmDB;
+  engine: PolySwarmEngine;
+} {
+  const db = new PolySwarmDB(dbPath);
+  const cfg = {
+    ...loadPolySwarmConfig("/nonexistent-path"),
+    defaultTimeoutMs: 5000,
+    ...overrides,
+  };
+  const engine = new PolySwarmEngine({ db, config: cfg });
+  return { db, engine };
+}
+
+async function setupIsolatedSwarm(engine: PolySwarmEngine, repo: string) {
+  const swarm = await engine.createSwarm({
+    repo_root: repo,
+    title: "Review Scheduling Suite",
+  });
+  const { worker: author } = await engine.addWorker({
+    swarm_id: swarm.id,
+    name: "dev",
+    backend: "codex",
+    model: "gpt-5",
+    role: "author",
+    workspace_mode: "share",
+    brief: "Implement assigned feature and submit clean commits.",
+  });
+  return { swarm, author };
+}
+
+async function commitInAuthor(author: WorkerRecord, file: string, content: string, msg: string): Promise<string> {
+  fs.writeFileSync(path.join(author.workspace_path, file), content, "utf8");
+  await runGit(author.workspace_path, ["add", "-A"]);
+  await runGit(author.workspace_path, ["commit", "-m", msg]);
+  return (await runGit(author.workspace_path, ["rev-parse", "HEAD"])).stdout.trim().toLowerCase();
+}
+
+describe("review scheduling & delivery protocol gating", () => {
+  const engines: PolySwarmEngine[] = [];
+  const dbs: PolySwarmDB[] = [];
+
+  afterEach(async () => {
+    while (engines.length > 0) {
+      await engines.pop()!.shutdown();
+    }
+    while (dbs.length > 0) {
+      dbs.pop()!.close();
+    }
+    while (tmpDirs.length > 0) {
+      fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts only explicit top-level stable finding IDs", () => {
+    assert.deepEqual(
+      [...extractStableReviewFindingIds([
+        "Finding-ID: AUTH-INPUT-VALIDATION",
+        "Finding-ID: auth-input-validation",
+        "> Finding-ID: QUOTED-HISTORY",
+        "- Finding-ID: LIST-ITEM",
+        "  Finding-ID: INDENTED-COPY",
+        "```text",
+        "Finding-ID: CODE-EXAMPLE",
+        "```",
+        "````md",
+        "```",
+        "Finding-ID: NESTED-CODE-EXAMPLE",
+        "```",
+        "````",
+        "Finding-ID: xy",
+        "Finding-ID: AFTER-CODE",
+      ].join("\n"))],
+      ["AUTH-INPUT-VALIDATION", "AFTER-CODE"],
+    );
+  });
+
+  it("stops automatic author retries when a stable finding recurs on a different SHA, but permits same-SHA re-review", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-repeat-finding-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const reviewCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_fail] commit: ${sha}\nFinding-ID: AUTH-INPUT-VALIDATION\nScenario: a malformed request bypasses the required validation invariant.\nClosure test: cover both entry points.`;
+      },
+    });
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+    const { worker: reviewer } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev-repeat",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+
+    const c1 = await commitInAuthor(author, "repeat.ts", "export const input = 1;\n", "first revision");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => reviewCap.length === 1 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    await waitForCondition(() => db.getWorker(swarm.id, author.name)?.state === "waiting" && !db.getPendingDispatch(swarm.id, author.name));
+
+    const callsBeforeOrdinaryRetry = codexCap.length;
+    const ordinaryRetry = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${author.name} make the requested correction`,
+    });
+    assert.deepEqual(ordinaryRetry.woken, [author.name]);
+    await waitForCondition(() => codexCap.length > callsBeforeOrdinaryRetry && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewer.name} recheck the same SHA`,
+    });
+    await waitForCondition(() => reviewCap.length === 2 && db.getWorker(swarm.id, reviewer.name)?.state === "waiting");
+    assert.equal(db.listBlackboardMessages(swarm.id).some((m) => m.tag === "stall"), false);
+
+    const c2 = await commitInAuthor(author, "repeat.ts", "export const input = 2;\n", "second revision");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}` });
+    await waitForCondition(() => reviewCap.length === 3 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    await waitForCondition(() => db.getWorker(swarm.id, reviewer.name)?.state === "waiting");
+
+    const stalls = db.listBlackboardMessages(swarm.id).filter((m) => m.tag === "stall");
+    assert.equal(stalls.length, 1);
+    assert.match(stalls[0]!.text, /AUTH-INPUT-VALIDATION/);
+    assert.ok(stalls[0]!.text.includes(c1) && stalls[0]!.text.includes(c2));
+    assert.equal(db.getPendingDispatch(swarm.id, author.name), null);
+    assert.equal(db.getWorker(swarm.id, author.name)?.state, "waiting");
+    assert.equal(reviewCap.length, 3);
+
+    const scheduleKey = `test-reviewed-change:${swarm.id}`;
+    db.setAppKv(scheduleKey, {
+      status: "dispatched",
+      fingerprint: "test-fingerprint",
+      swarm_id: swarm.id,
+      plan: {
+        strategy: "auto",
+        effective_strategy: "balanced",
+        risk: "normal",
+        task: "write",
+        primary: null,
+        reviewer: null,
+        reasons: [],
+        excluded: [],
+      },
+      workers: [author.name, reviewer.name],
+      owner_instance_id: "test-owner",
+      template: "reviewed_change",
+      acceptance: ["The shared input-validation invariant holds across both entry points."],
+    });
+    db.setAppKv(swarmSchedulePointerKey(swarm.id), scheduleKey);
+    const pausedSnapshot = await engine.getModelSnapshot(swarm.id);
+    assert.equal(pausedSnapshot.team_task?.stage, "needs_attention");
+    assert.equal(pausedSnapshot.team_task?.reason, "repeated_finding");
+    assert.equal(pausedSnapshot.team_task?.next_actor, "user");
+    assert.equal(pausedSnapshot.team_task?.evidence?.seq, stalls[0]!.seq);
+    assert.equal(pausedSnapshot.team_task?.evidence?.sha, c2);
+
+    const callsBeforePausedSameShaRecheck = codexCap.length;
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewer.name} recheck paused revision ${c2}`,
+    });
+    await waitForCondition(
+      () =>
+        reviewCap.length === 4 &&
+        db.getWorker(swarm.id, reviewer.name)?.state === "waiting" &&
+        db.listBlackboardMessages(swarm.id).filter((m) => m.sender === reviewer.name && m.tag === "review_fail").length === 3,
+    );
+    assert.equal(codexCap.length, callsBeforePausedSameShaRecheck);
+    assert.equal(db.getPendingDispatch(swarm.id, author.name), null);
+    assert.equal(db.getWorker(swarm.id, author.name)?.state, "waiting");
+    const c2Deliverable = db.getOpenDeliverable(author.id)!;
+    assert.equal(
+      db.listDeliverableReviews(c2Deliverable.id).filter(
+        (review) => review.decision === "fail" && review.reviewed_oid === c2 && review.applied_to_state === 1,
+      ).length,
+      2,
+    );
+    const stillPausedSnapshot = await engine.getModelSnapshot(swarm.id);
+    assert.equal(stillPausedSnapshot.team_task?.stage, "needs_attention");
+    assert.equal(stillPausedSnapshot.team_task?.reason, "repeated_finding");
+
+    const callsBeforeManualResume = codexCap.length;
+    const manualResume = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${author.name} review both entry points before proposing one complete fix`,
+    });
+    assert.deepEqual(manualResume.woken, [author.name]);
+    await waitForCondition(() => codexCap.length > callsBeforeManualResume && db.getWorker(swarm.id, author.name)?.state === "waiting");
+    const resumedSnapshot = await engine.getModelSnapshot(swarm.id);
+    assert.notEqual(resumedSnapshot.team_task?.reason, "repeated_finding");
+  });
+
+  it("wakes at most one eligible verifier per isolated [done], blocks invalid git/turn states & @mention bypass, and prioritizes prior reviewer over created_at", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-sched-db-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    let rev1Fail = false;
+    const codexCap = installFakeAdapter(engine, "codex");
+    const rev1Cap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        const sha = m?.[1] ?? "";
+        return rev1Fail
+          ? `[review_fail] @dev Needs work commit: ${sha}`
+          : `[review_pass] @dev Approved commit: ${sha}`;
+      },
+    });
+    const rev2Cap = installFakeAdapter(engine, "opencode", {
+      execute: async (input) => {
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        return `[review_fail] @dev Missing unit case commit: ${m?.[1] ?? ""}`;
+      },
+    });
+
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    const { worker: rev1 } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev1",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      channels: ["review"],
+      brief: "Stand by to review dev.",
+    });
+    const { worker: rev2 } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev2",
+      backend: "opencode",
+      model: "claude-sonnet-4",
+      role: "verifier",
+      review_of: author.name,
+      channels: ["review"],
+      brief: "Stand by as secondary reviewer.",
+    });
+    // Start rev-bad as Google vendor, then mutate to same vendor as author to exercise runtime G6 check.
+    const { worker: revBad } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev-bad",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      channels: ["review"],
+      brief: "Stand by.",
+    });
+    db.updateWorkerBackend(swarm.id, revBad.name, "codex", "gpt-5", null);
+
+    assert.equal(rev1Cap.length, 0);
+    assert.equal(rev2Cap.length, 0);
+
+    // 1) Initial start_oid (0 commits) + @verifier/@all/@#channel bypass attempt -> no wake.
+    const emptyDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: "[done] @rev1 @rev2 @rev-bad @all @#review claim empty done",
+    });
+    assert.deepEqual(emptyDone.woken, []);
+    assert.equal(rev1Cap.length, 0);
+
+    // 2) Dirty worktree -> rejected.
+    const c1 = await commitInAuthor(author, "f1.ts", "export const x = 1;\n", "commit 1");
+    fs.writeFileSync(path.join(author.workspace_path, "untracked.tmp"), "dirty", "utf8");
+    const dirtyDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: "[done] @rev1 @rev2 @all @#review dirty repo",
+    });
+    assert.deepEqual(dirtyDone.woken, []);
+    assert.equal(db.getOpenDeliverable(author.id)?.source_oid ?? null, null);
+    fs.rmSync(path.join(author.workspace_path, "untracked.tmp"));
+
+    // 3) Wrong branch -> rejected.
+    await runGit(author.workspace_path, ["checkout", "-b", "wrong-branch"]);
+    const wrongBranchDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: "[done] @rev1 wrong branch",
+    });
+    assert.deepEqual(wrongBranchDone.woken, []);
+    await runGit(author.workspace_path, ["checkout", author.worktree_branch!]);
+    await runGit(author.workspace_path, ["branch", "-D", "wrong-branch"]);
+
+    // 4) Failed write turn -> rejected without turn_id and with failed turn_id.
+    const failedTurn = db.createTurn({
+      swarm_id: swarm.id,
+      worker_name: author.name,
+      backend: "codex",
+      model: "gpt-5",
+      mode: "write",
+      protocol: "headless_cli",
+      trigger_seq: emptyDone.message.seq,
+      prompt_preview: "write fail",
+      owner_instance_id: "test-inst",
+    });
+    db.completeTurn(failedTurn.id, {
+      status: "completed",
+      error_kind: "timeout",
+      error_message: "timed out",
+      output_text: "",
+      duration_ms: 100,
+      tool_calls_count: 0,
+    });
+    const failedTurnDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @rev1 after failed write turn ${c1}`,
+    });
+    assert.deepEqual(failedTurnDone.woken, []);
+
+    // Record a clean completed write turn so author is eligible again.
+    const okTurn = db.createTurn({
+      swarm_id: swarm.id,
+      worker_name: author.name,
+      backend: "codex",
+      model: "gpt-5",
+      mode: "write",
+      protocol: "headless_cli",
+      trigger_seq: emptyDone.message.seq,
+      prompt_preview: "write ok",
+      owner_instance_id: "test-inst",
+    });
+    db.completeTurn(okTurn.id, {
+      status: "completed",
+      error_kind: "none",
+      output_text: "[done] ready",
+      duration_ms: 50,
+      tool_calls_count: 1,
+    });
+
+    // 5) Clean branch & clean worktree -> wakes ONLY 1 verifier deterministically (rev1 by created_at ASC), ignores @rev2/@all/@#review.
+    const firstDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @rev2 @all @#review ${c1}`,
+      turn_id: okTurn.id,
+    });
+    assert.deepEqual(firstDone.woken, [rev1.name]);
+
+    await waitForCondition(() => db.getOpenDeliverable(author.id)?.state === "approved" && rev1Cap.length === 1);
+    assert.equal(rev2Cap.length, 0);
+    assert.match(rev1Cap[0]!.prompt, /FIRST-ROUND REVIEW/);
+    assert.match(rev1Cap[0]!.prompt, new RegExp(c1));
+
+    const openAfterFirst = db.getOpenDeliverable(author.id)!;
+    assert.equal(openAfterFirst.submit_seq, firstDone.message.seq);
+    const epoch1 = openAfterFirst.review_epoch;
+
+    // Duplicate [done] on same c1 preserves submit_seq and review_epoch and does NOT re-trigger review.
+    const dupDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @rev2 @all @#review duplicate ${c1}`,
+    });
+    assert.deepEqual(dupDone.woken, []);
+    const openAfterDup = db.getOpenDeliverable(author.id)!;
+    assert.equal(openAfterDup.submit_seq, firstDone.message.seq);
+    assert.equal(openAfterDup.review_epoch, epoch1);
+
+    // Explicitly ask newer verifier rev2 (created AFTER rev1) to re-review c1 -> rev2 fails c1 effectively.
+    const explicitRev2 = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: "[brief] @rev2 please perform secondary review",
+    });
+    assert.deepEqual(explicitRev2.woken, [rev2.name]);
+    await waitForCondition(() => rev2Cap.length === 1 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    assert.match(rev2Cap[0]!.prompt, /RE-REVIEW/);
+
+    // Commit c2: prior most-recent qualified reviewer (rev2) takes priority over older rev1!
+    const c2 = await commitInAuthor(author, "f2.ts", "export const y = 2;\n", "commit 2");
+    const secondDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @coordinator ${c2}`,
+    });
+    assert.deepEqual(secondDone.woken, [rev2.name]);
+    await waitForCondition(() => rev2Cap.length === 2);
+    assert.match(rev2Cap[1]!.prompt, /RE-REVIEW/);
+    assert.ok(rev2Cap[1]!.sessionId, "expected resumed turn sessionId on rev2");
+
+    // Cleanly merged commit cannot re-trigger [done] as already_ancestor.
+    rev1Fail = false;
+    const c3 = await commitInAuthor(author, "f3.ts", "export const z = 3;\n", "commit 3");
+    await engine.retireWorker(swarm.id, rev2.name, "test fallback to rev1");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c3}` });
+    await waitForCondition(() => rev1Cap.length === 2 && db.getOpenDeliverable(author.id)?.state === "approved");
+    const mRes = await engine.mergeWorker(swarm.id, author.name);
+    assert.equal(mRes.ok, true);
+
+    const postMergeDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @rev1 post-merge ${c3}`,
+    });
+    assert.deepEqual(postMergeDone.woken, []);
+    assert.equal(rev1Cap.length, 2);
+  });
+
+  it("preserves [update] collaboration wakes for isolated authors while blocking formal verdicts from [update] turns", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-update-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const revCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const m = input.prompt.match(/commit ([a-f0-9]{40})/i);
+        return m ? `[review_pass] @dev trying to smuggle commit: ${m[1]}` : "[update] advice given";
+      },
+    });
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by for review.",
+    });
+
+    // Consultation on [update] before any commit wakes rev cleanly.
+    const update1 = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "update",
+      text: "[update] @rev should I split this module?",
+    });
+    assert.deepEqual(update1.woken, ["rev"]);
+    await waitForCondition(() => revCap.length === 1);
+
+    // Even if author committed and submitted c1, an [update] turn trying to output [review_pass] cannot apply!
+    const c1 = await commitInAuthor(author, "u.ts", "export const u = 1;\n", "commit u");
+    db.submitDeliverableRevision({
+      worker_id: author.id,
+      swarm_id: swarm.id,
+      source_oid: c1,
+      submit_seq: null,
+      reason: "head_commit_produced",
+    });
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "update",
+      text: `[update] @rev check commit ${c1} in passing`,
+    });
+    await waitForCondition(() => revCap.length === 2);
+    await waitForCondition(() =>
+      db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "blocked"),
+    );
+    assert.equal(db.getOpenDeliverable(author.id)?.state, "submitted");
+  });
+
+  it("queues concurrent newer SHA in pending_target without clobbering executing claim, downgrades drifted old verdict, and promotes newest revision", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-race-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const firstTurnStarted = createDeferred<void>();
+    const releaseFirstTurn = createDeferred<void>();
+    let turnIdx = 0;
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const revCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        turnIdx += 1;
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        const sha = m?.[1] ?? "";
+        if (turnIdx === 1) {
+          firstTurnStarted.resolve();
+          await releaseFirstTurn.promise;
+        }
+        return `[review_pass] @dev Verified commit: ${sha}`;
+      },
+    });
+    installFakeAdapter(engine, "opencode");
+
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev1",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev2",
+      backend: "opencode",
+      model: "claude-sonnet-4",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+
+    const c1 = await commitInAuthor(author, "r1.ts", "export const r = 1;\n", "rev 1");
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @coordinator ${c1}`,
+    });
+    await firstTurnStarted.promise;
+
+    const claimedBefore = db.getPendingDispatch(swarm.id, "rev1");
+    assert.equal(claimedBefore?.status, "claimed");
+
+    // While rev1 is executing on c1, author commits c2 and posts [done].
+    const c2 = await commitInAuthor(author, "r2.ts", "export const r = 2;\n", "rev 2");
+    const c2Done = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @coordinator ${c2}`,
+    });
+    assert.deepEqual(c2Done.woken, [], "must not dual-wake rev2 or overwrite claimed rev1");
+
+    // Executing pending_dispatches claim was NOT clobbered!
+    const claimedDuring = db.getPendingDispatch(swarm.id, "rev1");
+    assert.equal(claimedDuring?.status, "claimed");
+    assert.equal(claimedDuring?.trigger_seq, claimedBefore?.trigger_seq);
+
+    const slotDuring = getAuthorReviewSlot(db, swarm.id, author.name)!;
+    assert.equal(slotDuring.active_intent?.reviewer_name, "rev1");
+    assert.equal(slotDuring.active_intent?.source_oid, c1);
+    assert.equal(slotDuring.pending_target?.source_oid, c2);
+
+    // Release rev1's stale review of c1 -> must downgrade to [blocked], not mutate c2, then auto-promote c2!
+    releaseFirstTurn.resolve();
+
+    await waitForCondition(() => revCap.length === 2 && db.getOpenDeliverable(author.id)?.state === "approved");
+    const msgs = db.listBlackboardMessages(swarm.id);
+    const staleBlocked = msgs.find(
+      (m) => m.sender === "rev1" && m.tag === "blocked" && m.suppress_wake === 1,
+    );
+    assert.ok(staleBlocked, "expected stale c1 verdict to downgrade to suppressed [blocked]");
+    const open = db.getOpenDeliverable(author.id)!;
+    assert.equal(open.source_oid, c2);
+    assert.equal(open.state, "approved");
+    const reviews = db.listDeliverableReviews(open.id);
+    assert.ok(reviews.some((r) => r.reviewed_oid === c2 && r.decision === "pass" && r.applied_to_state === 1));
+    assert.equal(reviews.filter((r) => r.reviewed_oid === c1 && r.applied_to_state === 1).length, 0);
+  });
+
+  it("downgrades mid-review branch switch / working drift to suppressed [blocked] without mutating deliverable, waking author, or incrementing fuse", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-drift-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const turnStarted = createDeferred<void>();
+    const releaseTurn = createDeferred<void>();
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const revCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        turnStarted.resolve();
+        await releaseTurn.promise;
+        return `[review_fail] @dev issue on commit: ${m?.[1] ?? ""}`;
+      },
+    });
+
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+
+    const c1 = await commitInAuthor(author, "d1.ts", "export const d = 1;\n", "drift commit");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await turnStarted.promise;
+
+    // Switch author's branch mid-review without creating a new pending_target.
+    await runGit(author.workspace_path, ["checkout", "-b", "side-experiment"]);
+    releaseTurn.resolve();
+
+    await waitForCondition(() =>
+      revCap.length === 1 &&
+      db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "blocked") &&
+      db.getWorker(swarm.id, "rev")?.state === "waiting",
+    );
+    const open = db.getOpenDeliverable(author.id)!;
+    assert.equal(open.state, "submitted");
+    assert.equal(db.listDeliverableReviews(open.id).filter((r) => r.applied_to_state === 1).length, 0);
+    assert.equal(db.getPendingDispatch(swarm.id, author.name), null, "drifted review_fail must not wake author");
+    const blockedMsg = db.listBlackboardMessages(swarm.id).find((m) => m.sender === "rev" && m.tag === "blocked");
+    assert.equal(blockedMsg?.suppress_wake, 1);
+
+    await runGit(author.workspace_path, ["checkout", author.worktree_branch!]);
+  });
+
+  it("handles coordinator explicit [brief] @verifier bypass of same-SHA dedup, preserves existing pass on [blocked], and warns coordinator", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-explicit-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    let mode: "pass" | "blocked" = "pass";
+    const codexCap = installFakeAdapter(engine, "codex");
+    const revCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        const sha = m?.[1] ?? "";
+        return mode === "pass"
+          ? `[review_pass] @dev Approved commit: ${sha}`
+          : "[blocked] @coordinator Needs runtime verification trace.";
+      },
+    });
+    const opencodeCap = installFakeAdapter(engine, "opencode");
+
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev1",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+    const { worker: revSame } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev-same",
+      backend: "opencode",
+      model: "claude-sonnet-4",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+    // Switch rev-same to same vendor as author to validate G6 guard on explicit coordinator [brief].
+    db.updateWorkerBackend(swarm.id, revSame.name, "codex", "gpt-5", null);
+
+    const c1 = await commitInAuthor(author, "e.ts", "export const e = 1;\n", "explicit commit");
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @coordinator ${c1}`,
+    });
+    await waitForCondition(() => db.getOpenDeliverable(author.id)?.state === "approved");
+    assert.equal(revCap.length, 1);
+
+    // Same-vendor G6 violator cannot be bypassed even by coordinator [brief] @rev-same.
+    const badBrief = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: "[brief] @rev-same force same vendor",
+    });
+    assert.deepEqual(badBrief.woken, []);
+    assert.equal(opencodeCap.length, 0);
+
+    // Dirty worktree blocks explicit coordinator [brief] @rev1 too.
+    fs.writeFileSync(path.join(author.workspace_path, "dirty.txt"), "dirty", "utf8");
+    const dirtyBrief = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: "[brief] @rev1 check dirty",
+    });
+    assert.deepEqual(dirtyBrief.woken, []);
+    assert.equal(revCap.length, 1);
+    fs.rmSync(path.join(author.workspace_path, "dirty.txt"));
+
+    // Clean worktree + coordinator explicit [brief] @rev1 bypasses auto-dedup and runs RE-REVIEW on approved c1.
+    // Returning [blocked] MUST NOT revoke approved review_pass and warns coordinator.
+    mode = "blocked";
+    const explicitBrief = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: "[brief] @rev1 re-check commit thoroughly",
+    });
+    assert.deepEqual(explicitBrief.woken, ["rev1"]);
+    await waitForCondition(() => revCap.length === 2 && db.getWorker(swarm.id, "rev1")?.state === "waiting");
+    assert.match(revCap[1]!.prompt, /RE-REVIEW/);
+
+    assert.equal(db.getOpenDeliverable(author.id)?.state, "approved", "prior review_pass must not be revoked on [blocked]");
+    const warnMsg = db.listBlackboardMessages(swarm.id).find(
+      (m) => m.sender === "rev1" && m.tag === "blocked" && m.text.includes("NOT revoked"),
+    );
+    assert.ok(warnMsg, "expected warning to coordinator that prior review_pass was preserved");
+  });
+
+  it("blocks invalid/unpinned verdicts, enforces 5-round fuse strictly on applied reviews, and avoids deadlock on retire", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-fuse-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    let verdictOut: "fail" | "short" | "multi" = "short";
+    const codexCap = installFakeAdapter(engine, "codex");
+    const opencodeCap = installFakeAdapter(engine, "opencode");
+    const cursorCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        const sha = m?.[1] ?? "";
+        if (verdictOut === "short") return `[review_fail] @dev commit: ${sha.slice(0, 7)}`;
+        if (verdictOut === "multi") return `[review_fail] @dev commit: ${sha} commit: ${"a".repeat(40)}`;
+        return `[review_fail] @dev fix issue commit: ${sha}`;
+      },
+    });
+
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    const { worker: rev1 } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev1",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+    const { worker: rev2 } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev2",
+      backend: "opencode",
+      model: "claude-sonnet-4",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+
+    const c1 = await commitInAuthor(author, "f.ts", "export const z = 1;\n", "fuse c1");
+
+    // 1. Direct spoofed review_fail posts without turn/assignment are downgraded to blocked and NEVER wake author or advance fuse.
+    const spoof1 = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: rev1.name,
+      tag: "review_fail",
+      text: `[review_fail] @dev forged commit: ${c1}`,
+    });
+    assert.equal(spoof1.message.tag, "blocked");
+    assert.equal(spoof1.message.suppress_wake, 1);
+    assert.deepEqual(spoof1.woken, []);
+
+    // Submit cleanly -> cursor outputs short SHA -> downgraded to blocked, does NOT wake dev or count toward fuse.
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => cursorCap.length === 1);
+    await waitForCondition(() => db.listBlackboardMessages(swarm.id).filter((m) => m.sender === rev1.name && m.tag === "blocked").length >= 2);
+    assert.equal(db.getOpenDeliverable(author.id)?.state, "submitted");
+
+    // Explicit coordinator retry with multi-SHA output -> also downgraded to blocked, fuse untouched.
+    verdictOut = "multi";
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "[brief] @rev1 retry" });
+    await waitForCondition(() => cursorCap.length === 2);
+    await waitForCondition(() => db.listBlackboardMessages(swarm.id).filter((m) => m.sender === rev1.name && m.tag === "blocked").length >= 3);
+    assert.equal(db.listDeliverableReviews(db.getOpenDeliverable(author.id)!.id).filter((r) => r.applied_to_state === 1).length, 0);
+
+    // 5 genuine applied [review_fail] rounds trip the [stall] fuse!
+    verdictOut = "fail";
+    for (let round = 1; round <= 5; round++) {
+      const ci = await commitInAuthor(author, "f.ts", `export const z = ${round + 1};\n`, `fuse r${round}`);
+      await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: author.name,
+        tag: "done",
+        text: `[done] @coordinator round ${round} ${ci}`,
+      });
+      await waitForCondition(() => cursorCap.length === 2 + round);
+      await waitForCondition(() => db.getWorker(swarm.id, rev1.name)?.state === "waiting" && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    }
+    await waitForCondition(() => db.listBlackboardMessages(swarm.id).some((m) => m.tag === "stall"));
+    const devPendingAfterStall = db.getPendingDispatch(swarm.id, author.name);
+    assert.equal(devPendingAfterStall, null, "author must not be woken once 5-round fuse trips");
+
+    // 2. Retire rev1 while pending_target exists and ensure rev2 promotes cleanly.
+    const cNext = await commitInAuthor(author, "f.ts", "export const z = 99;\n", "cNext");
+    const nextOpen = db.submitDeliverableRevision({
+      worker_id: author.id,
+      swarm_id: swarm.id,
+      source_oid: cNext,
+      submit_seq: 9999,
+      reason: "worker_done",
+    });
+    db.setAppKv(reviewSlotKey(swarm.id, author.name), {
+      version: 1,
+      swarm_id: swarm.id,
+      author_id: author.id,
+      author_name: author.name,
+      active_intent: {
+        intent_id: "revint-held",
+        swarm_id: swarm.id,
+        author_id: author.id,
+        author_name: author.name,
+        reviewer_id: rev1.id,
+        reviewer_name: rev1.name,
+        deliverable_id: nextOpen.id,
+        source_oid: cNext,
+        start_oid: nextOpen.start_oid,
+        review_epoch: nextOpen.review_epoch,
+        trigger_seq: 9999,
+        mode: "auto",
+        status: "queued",
+        assignment_id: null,
+        turn_id: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+      pending_target: {
+        deliverable_id: nextOpen.id,
+        source_oid: cNext,
+        start_oid: nextOpen.start_oid,
+        review_epoch: nextOpen.review_epoch,
+        trigger_seq: 9999,
+        mode: "explicit",
+        requested_reviewer_name: null,
+        updated_at: Date.now(),
+      },
+      updated_at: Date.now(),
+    });
+    await engine.retireWorker(swarm.id, rev1.name, "retired for promotion check");
+    await waitForCondition(() => opencodeCap.length === 1);
+    assert.equal(getAuthorReviewSlot(db, swarm.id, author.name)?.pending_target ?? null, null);
+    assert.equal(rev2.name, "rev2");
+  });
+
+  it("injects author delivery protocol on initial & resumed turns, reconciles crashed intents on restart, and gates mergeWorker", async () => {
+    const repo = await initRepo();
+    const dbPath = path.join(makeTempDir("poly-rev-restart-"), "state.db");
+    const { db, engine } = createTestEngine(dbPath);
+
+    const codexCap = installFakeAdapter(engine, "codex", { sessionId: "codex-sess-1" });
+    installFakeAdapter(engine, "cursor");
+
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+
+    // Author initial turn (no sessionId) + resumed turn (with sessionId) both receive DELIVERY PROTOCOL.
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @${author.name} task 2` });
+    await waitForCondition(() => codexCap.length === 2 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    assert.match(codexCap[0]!.prompt, /DELIVERY PROTOCOL/);
+    assert.match(codexCap[1]!.prompt, /DELIVERY PROTOCOL/);
+    assert.equal(codexCap[1]!.sessionId, "codex-sess-1");
+
+    // Seed an interrupted active review intent with an active orphan assignment & queued pending_target for cFinal, then restart Engine.
+    const cFinal = await commitInAuthor(author, "final.ts", "export const ok = true;\n", "final commit");
+    const { message: finalDone } = db.postBoardMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] @coordinator ${cFinal}`,
+    });
+    const deliv = db.submitDeliverableRevision({
+      worker_id: author.id,
+      swarm_id: swarm.id,
+      source_oid: cFinal,
+      submit_seq: finalDone.seq,
+      reason: "worker_done",
+    });
+    const rev = db.getWorker(swarm.id, "rev")!;
+    const orphanAsg = db.openWorkerAssignment({
+      swarm_id: swarm.id,
+      worker_id: rev.id,
+      target_deliverable_id: deliv.id,
+      trigger_seq: finalDone.seq,
+    });
+    db.setAppKv(reviewSlotKey(swarm.id, author.name), {
+      version: 1,
+      swarm_id: swarm.id,
+      author_id: author.id,
+      author_name: author.name,
+      active_intent: {
+        intent_id: "revint-orphan",
+        swarm_id: swarm.id,
+        author_id: author.id,
+        author_name: author.name,
+        reviewer_id: rev.id,
+        reviewer_name: rev.name,
+        deliverable_id: deliv.id,
+        source_oid: cFinal,
+        start_oid: deliv.start_oid,
+        review_epoch: deliv.review_epoch,
+        trigger_seq: finalDone.seq,
+        mode: "auto",
+        status: "running",
+        assignment_id: orphanAsg.id,
+        turn_id: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+      pending_target: {
+        deliverable_id: deliv.id,
+        source_oid: cFinal,
+        start_oid: deliv.start_oid,
+        review_epoch: deliv.review_epoch,
+        trigger_seq: finalDone.seq,
+        mode: "auto",
+        requested_reviewer_name: null,
+        updated_at: Date.now(),
+      },
+      updated_at: Date.now(),
+    });
+
+    await engine.shutdown();
+    db.close();
+
+    // Restart engine on the same SQLite database.
+    const restarted = createTestEngine(dbPath);
+    dbs.push(restarted.db);
+    engines.push(restarted.engine);
+    installFakeAdapter(restarted.engine, "codex");
+    const revCapAfter = installFakeAdapter(restarted.engine, "cursor", {
+      execute: async (input) => {
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        return `[review_pass] @coordinator verified after restart commit: ${m?.[1] ?? ""}`;
+      },
+    });
+
+    await waitForCondition(() =>
+      revCapAfter.length === 1 &&
+      restarted.db.getOpenDeliverable(author.id)?.state === "approved" &&
+      restarted.db.getWorker(swarm.id, "rev")?.state === "waiting",
+    );
+    const closedOrphan = restarted.db
+      .listSwarmAssignments(swarm.id, { worker_id: rev.id })
+      .find((a) => a.id === orphanAsg.id);
+    assert.equal(closedOrphan?.state, "aborted");
+    assert.equal(closedOrphan?.result_kind, "recovered_orphan");
+
+    // Verify merge succeeds cleanly on approved deliverable.
+    const mergeRes = await restarted.engine.mergeWorker(swarm.id, author.name);
+    assert.equal(mergeRes.ok, true);
+    const merged = restarted.db.getLatestMergedDeliverable(author.id);
+    assert.equal(merged?.source_oid, cFinal);
+    assert.equal(merged?.state, "merged");
+  });
+
+  it("blocks cross-sender [done] @all/@#channel bypasses and missing-intent formal reviews while keeping [update] consultation", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-cross-done-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const rev1Cap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        return m ? `[review_pass] @coordinator Approved commit: ${m[1]}` : "[update] rev1 note";
+      },
+    });
+    const rev2Cap = installFakeAdapter(engine, "opencode", {
+      execute: async (input) => {
+        const m = input.prompt.match(/commit ([a-f0-9]{40})/i);
+        return m ? `[review_pass] @dev Trying to claim commit: ${m[1]}` : "[update] rev2 consultation note";
+      },
+    });
+
+    const { swarm, author: devIso } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, devIso.name)?.state === "waiting");
+
+    const { worker: devInherit } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "dev-inherit",
+      backend: "codex",
+      model: "gpt-5",
+      role: "author",
+      workspace_mode: "inherit",
+      brief: "Inherit helper.",
+    });
+    await waitForCondition(() => codexCap.length === 2 && db.getWorker(swarm.id, devInherit.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev1",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: devIso.name,
+      channels: ["review"],
+      brief: "Primary reviewer.",
+    });
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev2",
+      backend: "opencode",
+      model: "claude-sonnet-4",
+      role: "verifier",
+      review_of: devIso.name,
+      channels: ["review"],
+      brief: "Secondary reviewer.",
+    });
+
+    // Normal cycle approves c1 via rev1.
+    const c1 = await commitInAuthor(devIso, "x1.ts", "export const x = 1;\n", "c1");
+    await engine.postMessage({ swarm_id: swarm.id, sender: devIso.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => rev1Cap.length === 1 && db.getOpenDeliverable(devIso.id)?.state === "approved");
+    assert.equal(rev2Cap.length, 0);
+
+    // Cross-sender [done] @all/@#review/@rev1/@rev2 from coordinator OR inherit author must NOT wake isolated verifiers or re-review c1.
+    const coordDoneAll = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "done",
+      text: "[done] @all @rev1 @rev2 @#review broadcast done",
+    });
+    assert.ok(!coordDoneAll.woken.includes("rev1"));
+    assert.ok(!coordDoneAll.woken.includes("rev2"));
+
+    const inheritDoneAll = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: devInherit.name,
+      tag: "done",
+      text: "[done] @all @rev1 @rev2 @#review inherit done",
+    });
+    assert.ok(!inheritDoneAll.woken.includes("rev1"));
+    assert.ok(!inheritDoneAll.woken.includes("rev2"));
+    assert.equal(rev1Cap.length, 1);
+    assert.equal(rev2Cap.length, 0);
+
+    // Even for a submitted unreviewed commit c2, without an active_intent owned by rev2, a cross-sender [done] cannot run formal review on rev2.
+    const c2 = await commitInAuthor(devIso, "x2.ts", "export const x = 2;\n", "c2");
+    db.submitDeliverableRevision({
+      worker_id: devIso.id,
+      swarm_id: swarm.id,
+      source_oid: c2,
+      submit_seq: null,
+      reason: "head_commit_produced",
+    });
+    const fakeBrief = db.postBoardMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: "[brief] @rev2 unscheduled direct trigger check",
+    }).message;
+    engine.scheduleWorkerRun(swarm.id, "rev2", fakeBrief.seq);
+    await waitForCondition(() =>
+      db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev2" && m.tag === "blocked") &&
+      db.getWorker(swarm.id, "rev2")?.state === "waiting",
+    );
+    assert.equal(rev2Cap.length, 0, "formal review must not invoke model without an active_intent for rev2");
+    assert.equal(db.getOpenDeliverable(devIso.id)?.state, "submitted");
+
+    // Non-formal [update] @rev2 consultation is still preserved cleanly.
+    const consult = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: devInherit.name,
+      tag: "update",
+      text: "[update] @rev2 what do you think of the structure?",
+    });
+    assert.deepEqual(consult.woken, ["rev2"]);
+    await waitForCondition(() => rev2Cap.length === 1 && db.getWorker(swarm.id, "rev2")?.state === "waiting");
+  });
+
+  it("re-injects verifier review protocol and pinned SHA context on permission_denied same-session recovery turns", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-perm-resume-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const revCalls: AdapterRunInput[] = [];
+    let attemptInRound = 0;
+    let round = 1;
+    installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        revCalls.push(input);
+        attemptInRound += 1;
+        const m = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i);
+        const sha = m?.[1] ?? "";
+        if (attemptInRound === 1) {
+          return {
+            ok: false,
+            errorKind: "permission_denied",
+            errorMessage: "Permission denied for bash. Readonly headless run.",
+            sessionId: "perm-sess-1",
+            outputText: "",
+            toolCallsCount: 0,
+            exitCode: 1,
+          };
+        }
+        attemptInRound = 0;
+        if (round === 1) {
+          round = 2;
+          const finalReply = `[review_fail] commit: ${sha}\nP0 issue missing validation`;
+          return { outputText: "我会核查。" + finalReply, finalReply };
+        }
+        return `[review_pass] @coordinator Fixed cleanly commit: ${sha}`;
+      },
+    });
+
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+
+    // Round 1: permission_denied on first attempt -> same-session recovery turn MUST contain FIRST-ROUND REVIEW protocol & pinned SHA.
+    const c1 = await commitInAuthor(author, "p1.ts", "export const p = 1;\n", "p1");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => revCalls.length === 2 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+
+    assert.equal(revCalls[1]!.sessionId, "perm-sess-1");
+    assert.match(revCalls[1]!.prompt, /Previous action .* was blocked|previous action bash was blocked/i);
+    assert.match(revCalls[1]!.prompt, /VERIFIER REVIEW PROTOCOL/);
+    assert.match(revCalls[1]!.prompt, /FIRST-ROUND REVIEW/);
+    assert.match(revCalls[1]!.prompt, new RegExp(`Review the submitted Git object: ${c1}\\.`));
+
+    // Round 2: permission_denied on re-review -> same-session recovery turn MUST contain RE-REVIEW protocol & c2 SHA.
+    const c2 = await commitInAuthor(author, "p2.ts", "export const p = 2;\n", "p2");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}` });
+    await waitForCondition(() => revCalls.length === 4 && db.getOpenDeliverable(author.id)?.state === "approved");
+
+    assert.equal(revCalls[3]!.sessionId, "perm-sess-1");
+    assert.match(revCalls[3]!.prompt, /VERIFIER REVIEW PROTOCOL/);
+    assert.match(revCalls[3]!.prompt, /RE-REVIEW/);
+    assert.match(revCalls[3]!.prompt, new RegExp(`Review the submitted Git object: ${c2}\\.`));
+  });
+
+  it("pauses merge on in-flight or [blocked] same-SHA template re-review while preserving [review_pass] and leaving non-template waves unchanged", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-template-pause-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 42;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "template change"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+
+    let reReviewGate = createDeferred<void>();
+    let reviewMode: "pass" | "gated_blocked" | "pass_again" = "pass";
+    let reviewCount = 0;
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        if (!sha) {
+          return "[done] read-only check completed";
+        }
+        reviewCount += 1;
+        if (reviewMode === "pass") {
+          const finalReply = `[review_pass] commit: ${sha}\nAll acceptance criteria verified.`;
+          return { outputText: "逐项验证。" + finalReply, finalReply };
+        }
+        if (reviewMode === "gated_blocked") {
+          await reReviewGate.promise;
+          return { outputText: `[review_pass] commit: ${sha}`, finalReply: `下面是旧回复：\n[review_pass] commit: ${sha}` };
+        }
+        return `[review_pass] re-review passed commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Change app constant to 42",
+        request_id: "tpl-rereview-1",
+        template: "reviewed_change",
+        acceptance: ["v equals 42"],
+      }),
+      { repoRoot: repo, title: "Same SHA pause test" },
+    );
+    assert.equal(receipt.status, "dispatched");
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+
+    await waitForCondition(() => db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+    assert.equal((await engine.getModelSnapshot(swarmId)).team_task?.stage, "reviewed");
+
+    // Unbound blackboard [review_fail] or untargeted [blocked] without turn_id/assignment_id must NOT trigger same-SHA block.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: reviewerName,
+      tag: "review_fail",
+      text: `[review_fail] Manual spoofed fail without turn binding on commit: ${commitSha}`,
+    });
+    assert.equal(getFormalReviewBlock(db, swarmId, authorName), null);
+    assert.equal((await engine.getModelSnapshot(swarmId)).team_task?.stage, "reviewed");
+
+    // Ordinary untargeted blackboard [blocked] message must NOT trigger same-SHA pause.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: reviewerName,
+      tag: "blocked",
+      text: `[blocked] Note without turn_id or assignment_id on ${commitSha}`,
+    });
+    assert.equal(getFormalReviewBlock(db, swarmId, authorName), null);
+    assert.equal((await engine.getModelSnapshot(swarmId)).team_task?.stage, "reviewed");
+
+    // Non-template read schedule on this wave must NOT drop template same-SHA review protection.
+    const followupRead = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "read",
+        brief: "Check latest repo status",
+        request_id: "tpl-rereview-read-1",
+      }),
+      { swarmId, repoRoot: repo },
+    );
+    assert.equal(followupRead.status, "dispatched");
+    assert.equal(engine.getSwarmScheduleReceipt(swarmId)?.receipt.template, "reviewed_change");
+    if (followupRead.workers[0]) {
+      await waitForCondition(() => db.getLatestWorkerTurn(swarmId, followupRead.workers[0]!)?.status === "completed");
+    }
+
+    // Dead active_intent with an unrelated pending_dispatches trigger_seq or orphaned pending_target must NOT look live.
+    const authorWorker = db.getWorker(swarmId, authorName)!;
+    const reviewerWorker = db.getWorker(swarmId, reviewerName)!;
+    const openDeliv = db.getOpenDeliverable(authorWorker.id)!;
+    const existingSlot = getAuthorReviewSlot(db, swarmId, authorName)!;
+    setAuthorReviewSlot(db, {
+      ...existingSlot,
+      active_intent: {
+        intent_id: "intent-stale-seq",
+        swarm_id: swarmId,
+        author_id: authorWorker.id,
+        author_name: authorName,
+        reviewer_id: reviewerWorker.id,
+        deliverable_id: openDeliv.id,
+        source_oid: commitSha,
+        start_oid: openDeliv.start_oid,
+        review_epoch: openDeliv.review_epoch,
+        reviewer_name: reviewerName,
+        mode: "explicit",
+        status: "queued",
+        trigger_seq: 9991,
+        assignment_id: null,
+        turn_id: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+      pending_target: null,
+      updated_at: Date.now(),
+    });
+    // Enqueue unrelated trigger_seq 9992 for reviewerName -> active_intent #9991 is NOT live!
+    db.enqueuePendingDispatch(swarmId, reviewerName, 9992);
+    const workersList = db.listWorkers(swarmId);
+    const seatMap = new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s]));
+    const hostAccess = (engine as unknown as { reviewSchedulingHost: () => Parameters<typeof evaluateTemplateReviewPause>[0] }).reviewSchedulingHost();
+    assert.equal(
+      inspectReviewIntentLiveness(hostAccess, swarmId, authorWorker, getAuthorReviewSlot(db, swarmId, authorName)?.active_intent, workersList, seatMap).live,
+      false,
+    );
+    assert.equal(
+      evaluateTemplateReviewPause(hostAccess, swarmId, authorWorker, openDeliv, workersList, seatMap).kind,
+      "none",
+    );
+
+    // P1 #2: Orphaned pending_target (#5) with unrelated pending_dispatches (#9992) must NOT look in-flight.
+    setAuthorReviewSlot(db, {
+      ...existingSlot,
+      active_intent: null,
+      pending_target: {
+        deliverable_id: openDeliv.id,
+        source_oid: commitSha,
+        start_oid: openDeliv.start_oid,
+        review_epoch: openDeliv.review_epoch,
+        trigger_seq: 5,
+        requested_reviewer_name: reviewerName,
+        mode: "explicit",
+        updated_at: Date.now(),
+      },
+      updated_at: Date.now(),
+    });
+    assert.equal(
+      evaluatePromotablePendingReviewTarget(
+        hostAccess,
+        swarmId,
+        authorWorker,
+        getAuthorReviewSlot(db, swarmId, authorName),
+        openDeliv,
+        workersList,
+        seatMap,
+      ).valid,
+      false,
+    );
+    assert.equal(
+      evaluateTemplateReviewPause(hostAccess, swarmId, authorWorker, openDeliv, workersList, seatMap).kind,
+      "none",
+    );
+    db.clearPendingDispatch(swarmId, reviewerName);
+
+    // P1 #1: Async verdict window (turn completed while assignment is still active & owner live) keeps review in_flight & pauses merge.
+    const asyncAsg = db.openWorkerAssignment({
+      swarm_id: swarmId,
+      worker_id: reviewerWorker.id,
+      target_deliverable_id: openDeliv.id,
+      trigger_seq: 5,
+    });
+    const asyncTurn = db.createTurn({
+      swarm_id: swarmId,
+      worker_name: reviewerName,
+      backend: reviewerWorker.backend,
+      mode: "readonly",
+      trigger_seq: 5,
+      assignment_id: asyncAsg.id,
+      prompt_preview: "async settle window",
+      owner_instance_id: db.listInstances()[0]!.instance_id,
+    });
+    db.completeTurn(asyncTurn.id, {
+      status: "completed",
+      error_kind: "none",
+      output_text: "[review_pass]",
+      duration_ms: 5,
+      tool_calls_count: 0,
+    });
+    setAuthorReviewSlot(db, {
+      ...existingSlot,
+      active_intent: {
+        intent_id: "intent-async-window",
+        swarm_id: swarmId,
+        author_id: authorWorker.id,
+        author_name: authorName,
+        reviewer_id: reviewerWorker.id,
+        reviewer_name: reviewerName,
+        deliverable_id: openDeliv.id,
+        source_oid: commitSha,
+        start_oid: openDeliv.start_oid,
+        review_epoch: openDeliv.review_epoch,
+        trigger_seq: 5,
+        mode: "explicit",
+        status: "running",
+        assignment_id: asyncAsg.id,
+        turn_id: asyncTurn.id,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+      pending_target: null,
+      updated_at: Date.now(),
+    });
+    assert.deepEqual(
+      inspectReviewIntentLiveness(
+        hostAccess,
+        swarmId,
+        authorWorker,
+        getAuthorReviewSlot(db, swarmId, authorName)?.active_intent,
+        workersList,
+        seatMap,
+      ),
+      { live: true, phase: "running" },
+    );
+    assert.equal(
+      evaluateTemplateReviewPause(hostAccess, swarmId, authorWorker, openDeliv, workersList, seatMap).kind,
+      "in_flight",
+    );
+    const mergeDuringAsyncSettle = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeDuringAsyncSettle.ok, false);
+    assert.match(mergeDuringAsyncSettle.message, /Merge paused/);
+    db.completeWorkerAssignment({ assignment_id: asyncAsg.id, state: "aborted", result_kind: "test_cleanup" });
+
+    // P1 #1: Restart with older failed turn sharing same trigger_seq + re-queued pending dispatch keeps review queued/in_flight.
+    const oldFailTurn = db.createTurn({
+      swarm_id: swarmId,
+      worker_name: reviewerName,
+      backend: reviewerWorker.backend,
+      mode: "readonly",
+      trigger_seq: 9994,
+      prompt_preview: "failed earlier",
+      owner_instance_id: db.listInstances()[0]!.instance_id,
+    });
+    db.completeTurn(oldFailTurn.id, {
+      status: "failed",
+      error_kind: "connection_error",
+      error_message: "transient",
+      output_text: "",
+      duration_ms: 5,
+      tool_calls_count: 0,
+    });
+    db.enqueuePendingDispatch(swarmId, reviewerName, 9994);
+    setAuthorReviewSlot(db, {
+      ...existingSlot,
+      active_intent: {
+        intent_id: "intent-requeued-after-fail",
+        swarm_id: swarmId,
+        author_id: authorWorker.id,
+        author_name: authorName,
+        reviewer_id: reviewerWorker.id,
+        reviewer_name: reviewerName,
+        deliverable_id: openDeliv.id,
+        source_oid: commitSha,
+        start_oid: openDeliv.start_oid,
+        review_epoch: openDeliv.review_epoch,
+        trigger_seq: 9994,
+        mode: "explicit",
+        status: "queued",
+        assignment_id: null,
+        turn_id: null,
+        created_at: Date.now() + 1000,
+        updated_at: Date.now() + 1000,
+      },
+      pending_target: null,
+      updated_at: Date.now() + 1000,
+    });
+    assert.deepEqual(
+      inspectReviewIntentLiveness(
+        hostAccess,
+        swarmId,
+        authorWorker,
+        getAuthorReviewSlot(db, swarmId, authorName)?.active_intent,
+        workersList,
+        seatMap,
+      ),
+      { live: true, phase: "queued" },
+    );
+    assert.equal(
+      evaluateTemplateReviewPause(hostAccess, swarmId, authorWorker, openDeliv, workersList, seatMap).kind,
+      "in_flight",
+    );
+
+    // P1 #2: Unbound ordinary blackboard [blocked] must NOT clear active_intent or delete durable pending_dispatch #9994.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: reviewerName,
+      tag: "blocked",
+      text: "[blocked] unrelated status update",
+    });
+    assert.equal(db.getPendingDispatch(swarmId, reviewerName)?.trigger_seq, 9994);
+    assert.equal(getAuthorReviewSlot(db, swarmId, authorName)?.active_intent?.trigger_seq, 9994);
+    db.clearPendingDispatch(swarmId, reviewerName);
+
+    // Orphaned pending_target with no active_intent and no busy verifier execution must yield kind === "none".
+    setAuthorReviewSlot(db, {
+      ...existingSlot,
+      active_intent: null,
+      pending_target: {
+        deliverable_id: openDeliv.id,
+        source_oid: commitSha,
+        start_oid: openDeliv.start_oid,
+        review_epoch: openDeliv.review_epoch,
+        trigger_seq: 9993,
+        requested_reviewer_name: reviewerName,
+        mode: "explicit",
+        updated_at: Date.now(),
+      },
+      updated_at: Date.now(),
+    });
+    assert.equal(
+      evaluateTemplateReviewPause(hostAccess, swarmId, authorWorker, openDeliv, workersList, seatMap).kind,
+      "none",
+    );
+    setAuthorReviewSlot(db, existingSlot);
+
+    // Trigger explicit same-SHA re-review and verify merge is paused while in-flight.
+    reviewMode = "gated_blocked";
+    reReviewGate = createDeferred<void>();
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewerName} re-check acceptance for ${commitSha}`,
+    });
+    await waitForCondition(() => reviewCount === 2 && getAuthorReviewSlot(db, swarmId, authorName)?.active_intent?.status === "running");
+
+    const inFlightSnap = await engine.getModelSnapshot(swarmId);
+    assert.equal(inFlightSnap.team_task?.stage, "reviewing");
+    assert.equal(inFlightSnap.team_task?.reason, "review_running");
+    const mergeWhileRunning = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeWhileRunning.ok, false);
+    assert.match(mergeWhileRunning.message, /Merge paused: formal re-review/);
+
+    // Complete re-review with [blocked]: historical [review_pass] stays, merge stays paused, projection -> same_sha_rereview_blocked.
+    reReviewGate.resolve();
+    await waitForCondition(() => getFormalReviewBlock(db, swarmId, authorName) !== null && db.getWorker(swarmId, reviewerName)?.state === "waiting");
+
+    const blockedSnap = await engine.getModelSnapshot(swarmId);
+    assert.equal(blockedSnap.team_task?.stage, "needs_attention");
+    assert.equal(blockedSnap.team_task?.reason, "same_sha_rereview_blocked");
+    assert.equal(db.getOpenDeliverable(db.getWorker(swarmId, authorName)!.id)?.state, "approved");
+    const mergeWhileBlocked = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeWhileBlocked.ok, false);
+    assert.match(mergeWhileBlocked.message, /Merge paused: latest formal re-review .* returned \[blocked\]/);
+
+    // Subsequent effective [review_pass] on same SHA clears the block and allows merge -> merged/merge_verified.
+    reviewMode = "pass_again";
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewerName} final verification for ${commitSha}`,
+    });
+    await waitForCondition(() => reviewCount === 3 && getFormalReviewBlock(db, swarmId, authorName) === null && db.getWorker(swarmId, reviewerName)?.state === "waiting");
+
+    const mergedRes = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergedRes.ok, true, mergedRes.message);
+    const mergedSnap = await engine.getModelSnapshot(swarmId);
+    assert.equal(mergedSnap.team_task?.stage, "merged");
+    assert.equal(mergedSnap.team_task?.reason, "merge_verified");
+    assert.equal(mergedSnap.team_task?.evidence?.sha, mergedRes.merge_oid);
+  });
+
+  it("keeps template merge paused when queuedPending waits on another claimed execution (#77 -> #78)", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-queued-pending-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 55;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v55"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_pass] ok commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v55",
+        request_id: "tpl-wait-77-78",
+        template: "reviewed_change",
+        acceptance: ["v equals 55"],
+      }),
+      { repoRoot: repo, title: "Waiting on claimed execution" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+    await waitForCondition(() => db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    const swarm = db.getSwarm(swarmId)!;
+    const author = db.getWorker(swarmId, authorName)!;
+    const openDeliv = db.getOpenDeliverable(author.id)!;
+    const workersList = db.listWorkers(swarmId);
+    const seatMap = new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s]));
+    const hostAccess = (engine as unknown as { reviewSchedulingHost: () => Parameters<typeof scheduleFormalReviewInTx>[0] }).reviewSchedulingHost();
+
+    // Simulate reviewer currently holding claimed execution #77 (e.g., finishing another task).
+    db.enqueuePendingDispatch(swarmId, reviewerName, 77);
+    db.claimPendingDispatch(swarmId, reviewerName, db.listInstances()[0]!.instance_id);
+    const res78 = scheduleFormalReviewInTx(hostAccess, {
+      swarm,
+      author,
+      deliverable: openDeliv,
+      sourceOid: commitSha,
+      triggerSeq: 78,
+      mode: "explicit",
+      explicitReviewerName: reviewerName,
+      workers: workersList,
+      seatMap,
+    });
+    assert.equal(res78.queuedPending, true);
+    const slotAfter78 = getAuthorReviewSlot(db, swarmId, authorName)!;
+    assert.equal(slotAfter78.pending_target?.trigger_seq, 78);
+    assert.equal(slotAfter78.pending_target?.waiting_on_reviewer_name, reviewerName);
+    assert.equal(slotAfter78.pending_target?.waiting_on_trigger_seq, 77);
+
+    // Gate must treat #78 waiting on live claimed #77 as in_flight and pause mergeWorker.
+    const evalWhileWaiting = evaluateTemplateReviewPause(hostAccess, swarmId, author, openDeliv, workersList, seatMap);
+    assert.equal(evalWhileWaiting.kind, "in_flight");
+    const mergeWhileWaiting = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeWhileWaiting.ok, false);
+    assert.match(mergeWhileWaiting.message, /Merge paused/);
+
+    // Once waiter #77 clears without promoting #78, orphaned pending_target returns to none.
+    db.clearPendingDispatch(swarmId, reviewerName);
+    assert.equal(
+      evaluateTemplateReviewPause(hostAccess, swarmId, author, openDeliv, workersList, seatMap).kind,
+      "none",
+    );
+  });
+
+  it("keeps active started formal review in_flight and merge paused even if policy disables reviewer backend mid-turn", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-policy-disable-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    let gate = createDeferred<void>();
+    let reviewCalls = 0;
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 66;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v66"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        reviewCalls += 1;
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        if (reviewCalls === 1) return `[review_pass] initial pass commit: ${sha}`;
+        await gate.promise;
+        return `[review_pass] re-review pass commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v66",
+        request_id: "tpl-policy-disable-midrun",
+        template: "reviewed_change",
+        acceptance: ["v equals 66"],
+      }),
+      { repoRoot: repo, title: "Policy disable mid-review" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+    await waitForCondition(() => db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    // Start explicit re-review and wait until the turn is actively running.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewerName} re-check ${commitSha}`,
+    });
+    await waitForCondition(() => reviewCalls === 2 && db.getLatestWorkerTurn(swarmId, reviewerName)?.status === "running");
+
+    // Disable reviewer backend in session policy while the formal turn is still active.
+    await engine.updateDispatchPolicy({
+      scope: "session",
+      swarm_id: swarmId,
+      patch: { backends: { grok: { enabled: false } } },
+    });
+
+    const author = db.getWorker(swarmId, authorName)!;
+    const openDeliv = db.getOpenDeliverable(author.id)!;
+    const workersList = db.listWorkers(swarmId);
+    const seatMap = new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s]));
+    const hostAccess = (engine as unknown as { reviewSchedulingHost: () => Parameters<typeof evaluateTemplateReviewPause>[0] }).reviewSchedulingHost();
+
+    assert.deepEqual(
+      inspectReviewIntentLiveness(
+        hostAccess,
+        swarmId,
+        author,
+        getAuthorReviewSlot(db, swarmId, authorName)?.active_intent,
+        workersList,
+        seatMap,
+      ),
+      { live: true, phase: "running" },
+    );
+    assert.equal(evaluateTemplateReviewPause(hostAccess, swarmId, author, openDeliv, workersList, seatMap).kind, "in_flight");
+    const mergeDisabled = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeDisabled.ok, false);
+    assert.match(mergeDisabled.message, /Merge paused/);
+
+    gate.resolve();
+    await waitForCondition(() => db.getWorker(swarmId, reviewerName)?.state === "waiting" && !db.getPendingDispatch(swarmId, reviewerName));
+  });
+
+  it("protects queued formal review on manual verifier from being overwritten by ordinary [update]", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-protect-update-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 77;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v77"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_pass] ok commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v77",
+        request_id: "tpl-protect-queued-formal",
+        template: "reviewed_change",
+        acceptance: ["v equals 77"],
+      }),
+      { repoRoot: repo, title: "Protect queued formal verifier" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName] = receipt.workers as [string, string];
+    await waitForCondition(() => db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    const manualRev = (await engine.addWorker({
+      swarm_id: swarmId,
+      name: "manual-verifier",
+      backend: "grok",
+      company_id: "cmp-grok",
+      role: "verifier",
+      workspace_mode: "inherit",
+      review_of: authorName,
+      brief: "Standby replacement",
+    })).worker;
+    await waitForCondition(() => db.getLatestWorkerTurn(swarmId, manualRev.name)?.status === "completed");
+
+    const author = db.getWorker(swarmId, authorName)!;
+    const openDeliv = db.getOpenDeliverable(author.id)!;
+    const formalTriggerMsg = db.postBoardMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      channel: "main",
+      tag: "brief",
+      text: `[brief] @${manualRev.name} formally review ${commitSha}`,
+      suppress_wake: true,
+    }).message;
+    db.enqueuePendingDispatch(swarmId, manualRev.name, formalTriggerMsg.seq);
+    setAuthorReviewSlot(db, {
+      version: 1,
+      swarm_id: swarmId,
+      author_id: author.id,
+      author_name: author.name,
+      active_intent: {
+        intent_id: "intent-manual-queued",
+        swarm_id: swarmId,
+        author_id: author.id,
+        author_name: author.name,
+        reviewer_id: manualRev.id,
+        reviewer_name: manualRev.name,
+        deliverable_id: openDeliv.id,
+        source_oid: commitSha,
+        start_oid: openDeliv.start_oid,
+        review_epoch: openDeliv.review_epoch,
+        trigger_seq: formalTriggerMsg.seq,
+        mode: "explicit",
+        status: "queued",
+        assignment_id: null,
+        turn_id: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+      pending_target: null,
+      updated_at: Date.now(),
+    });
+
+    // Ordinary [update] @manual-verifier must NOT overwrite formal pending_dispatches.trigger_seq.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: authorName,
+      tag: "update",
+      text: `[update] @${manualRev.name} fyi progress note`,
+    });
+    assert.equal(db.getPendingDispatch(swarmId, manualRev.name)?.trigger_seq, formalTriggerMsg.seq);
+    const workersList = db.listWorkers(swarmId);
+    const seatMap = new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s]));
+    const hostAccess = (engine as unknown as { reviewSchedulingHost: () => Parameters<typeof evaluateTemplateReviewPause>[0] }).reviewSchedulingHost();
+    assert.equal(evaluateTemplateReviewPause(hostAccess, swarmId, author, openDeliv, workersList, seatMap).kind, "in_flight");
+    db.clearPendingDispatch(swarmId, manualRev.name);
+  });
+
+  it("records FormalReviewBlockRecord when explicit formal re-review hits pre-turn stale/dirty [blocked]", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-preturn-block-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      maxConcurrency: 1,
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+        cursor: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 88;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v88"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+    let reviewCalls = 0;
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        if (!input.prompt.includes("Standby replacement")) {
+          reviewCalls += 1;
+        }
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_pass] ok commit: ${sha}`;
+      },
+    });
+    const observerStarted = createDeferred<void>();
+    const releaseObserver = createDeferred<void>();
+    installFakeAdapter(engine, "cursor", {
+      actualModel: "gemini-2.5-pro",
+      execute: async (input) => {
+        if (input.prompt.includes("hold concurrency slot")) {
+          observerStarted.resolve();
+          await releaseObserver.promise;
+        }
+        return "[update] observer done";
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v88",
+        request_id: "tpl-preturn-block",
+        template: "reviewed_change",
+        acceptance: ["v equals 88"],
+      }),
+      { repoRoot: repo, title: "Pre-turn block persistence" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName] = receipt.workers as [string, string];
+    await waitForCondition(() => db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    const manualRev = (await engine.addWorker({
+      swarm_id: swarmId,
+      name: "manual-verifier",
+      backend: "grok",
+      company_id: "cmp-grok",
+      role: "verifier",
+      workspace_mode: "inherit",
+      review_of: authorName,
+      brief: "Standby replacement",
+    })).worker;
+    await waitForCondition(
+      () =>
+        db.getLatestWorkerTurn(swarmId, manualRev.name)?.status === "completed" &&
+        db.getWorker(swarmId, manualRev.name)?.state === "waiting",
+    );
+
+    await engine.addWorker({
+      swarm_id: swarmId,
+      name: "observer",
+      backend: "cursor",
+      role: "researcher",
+      workspace_mode: "inherit",
+      brief: "Standby observer",
+    });
+    await waitForCondition(() => db.getWorker(swarmId, "observer")?.state === "waiting");
+
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: "[brief] @observer hold concurrency slot",
+    });
+    await observerStarted.promise;
+
+    const author = db.getWorker(swarmId, authorName)!;
+    // Schedule explicit formal re-review while author worktree is still clean; queue holds it behind observer.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${manualRev.name} re-check acceptance for ${commitSha}`,
+    });
+    assert.equal(getAuthorReviewSlot(db, swarmId, authorName)?.active_intent?.reviewer_name, manualRev.name);
+
+    // Dirty author worktree before manualRev enters executeSingleTurn, then release the concurrency slot.
+    const dirtyFile = path.join(author.workspace_path, "temp-uncommitted.txt");
+    fs.writeFileSync(dirtyFile, "temporary edit\n", "utf8");
+    releaseObserver.resolve();
+
+    await waitForCondition(
+      () =>
+        getFormalReviewBlock(db, swarmId, authorName) !== null &&
+        db.getWorker(swarmId, manualRev.name)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, manualRev.name),
+    );
+    assert.equal(reviewCalls, 1);
+    const recordedBlock = getFormalReviewBlock(db, swarmId, authorName);
+    assert.equal(recordedBlock?.turn_id, null);
+    assert.equal(recordedBlock?.reviewer_name, manualRev.name);
+
+    // Author reverts temporary dirty edit so HEAD matches S again; merge MUST still pause due to FormalReviewBlockRecord.
+    fs.unlinkSync(dirtyFile);
+    const snapAfterClean = await engine.getModelSnapshot(swarmId);
+    assert.equal(snapAfterClean.team_task?.stage, "needs_attention");
+    assert.equal(snapAfterClean.team_task?.reason, "same_sha_rereview_blocked");
+    const mergeAfterClean = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeAfterClean.ok, false);
+    assert.match(mergeAfterClean.message, /Merge paused: latest formal re-review .* returned \[blocked\]/);
+  });
+
+  it("persists FormalReviewBlockRecord when queued pending_target promotion fails on dirty worktree and unblocks only after a new review_pass", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-pending-promo-dirty-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 91;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v91"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+
+    let reviewCalls = 0;
+    const secondStarted = createDeferred<void>();
+    const releaseSecond = createDeferred<void>();
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        reviewCalls += 1;
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        if (reviewCalls === 2) {
+          secondStarted.resolve();
+          await releaseSecond.promise;
+        }
+        return `[review_pass] ok commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v91",
+        request_id: "tpl-pending-promo-dirty",
+        template: "reviewed_change",
+        acceptance: ["v equals 91"],
+      }),
+      { repoRoot: repo, title: "Pending promotion dirty block" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+    await waitForCondition(() => reviewCalls === 1 && db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    // Start explicit re-review #77 and wait until it is running.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewerName} first re-check for ${commitSha}`,
+    });
+    await secondStarted.promise;
+
+    // While #77 is running and worktree is clean, queue explicit re-review #78 into pending_target.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewerName} second re-check for ${commitSha}`,
+    });
+    assert.ok(getAuthorReviewSlot(db, swarmId, authorName)?.pending_target !== null);
+    const mergeWhileQueued = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeWhileQueued.ok, false);
+
+    // Dirty author worktree before releasing #77 so #78 fails promotion preflight.
+    const author = db.getWorker(swarmId, authorName)!;
+    const dirtyFile = path.join(author.workspace_path, "temp-dirty.txt");
+    fs.writeFileSync(dirtyFile, "dirty while promoting\n", "utf8");
+    releaseSecond.resolve();
+
+    await waitForCondition(
+      () =>
+        getAuthorReviewSlot(db, swarmId, authorName)?.pending_target === null &&
+        db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, reviewerName) &&
+        getFormalReviewBlock(db, swarmId, authorName) !== null,
+    );
+    const promoBlock = getFormalReviewBlock(db, swarmId, authorName);
+    assert.equal(promoBlock?.reason, "dirty_worktree");
+
+    // Clean temp edit back to commitSha; merge MUST still stay paused.
+    fs.unlinkSync(dirtyFile);
+    const snapAfterClean = await engine.getModelSnapshot(swarmId);
+    assert.equal(snapAfterClean.team_task?.stage, "needs_attention");
+    assert.equal(snapAfterClean.team_task?.reason, "same_sha_rereview_blocked");
+    const mergeAfterClean = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeAfterClean.ok, false);
+
+    // A genuinely new explicit re-review passes and unblocks merge.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewerName} final re-check for ${commitSha}`,
+    });
+    await waitForCondition(
+      () =>
+        reviewCalls === 3 &&
+        getFormalReviewBlock(db, swarmId, authorName) === null &&
+        db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, reviewerName),
+    );
+    const mergeAfterNewPass = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeAfterNewPass.ok, true);
+  });
+
+  it("keeps merge paused when a reviewed_change formal re-review completes cleanly with [update] and no verdict", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-verdictless-update-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 92;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v92"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+
+    let reviewCalls = 0;
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        reviewCalls += 1;
+        if (reviewCalls === 2) {
+          return "[update] Tests are still running.";
+        }
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] ok commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v92",
+        request_id: "tpl-verdictless-update",
+        template: "reviewed_change",
+        acceptance: ["v equals 92"],
+      }),
+      { repoRoot: repo, title: "Verdictless re-review block" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+    await waitForCondition(() => reviewCalls === 1 && db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewerName} re-check acceptance for ${commitSha}`,
+    });
+    await waitForCondition(
+      () =>
+        reviewCalls === 2 &&
+        db.getLatestWorkerTurn(swarmId, reviewerName)?.status === "completed" &&
+        db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, reviewerName),
+    );
+
+    const latestTurn = db.getLatestWorkerTurn(swarmId, reviewerName)!;
+    const block = getFormalReviewBlock(db, swarmId, authorName);
+    assert.ok(block !== null);
+    assert.equal(block.turn_id, latestTurn.id);
+    assert.match(block.reason ?? "", /without a review_pass or review_fail verdict/i);
+
+    const snap = await engine.getModelSnapshot(swarmId);
+    assert.equal(snap.team_task?.stage, "needs_attention");
+    assert.equal(snap.team_task?.reason, "same_sha_rereview_blocked");
+    const mergeRes = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeRes.ok, false);
+  });
+
+  it("prevents a late verdictless [update] from a replaced verifier turn from blocking a replacement verifier's new review_pass", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-late-stale-update-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+        cursor: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.upsertCompany({ id: "cmp-cursor", backend: "cursor", name: "Cursor" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 95;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v95"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+
+    let reviewCalls = 0;
+    const lateTurnStarted = createDeferred<void>();
+    const releaseLateTurn = createDeferred<void>();
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        reviewCalls += 1;
+        if (reviewCalls === 2) {
+          lateTurnStarted.resolve();
+          await releaseLateTurn.promise;
+          return "[update] late progress note";
+        }
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] ok commit: ${sha}`;
+      },
+    });
+
+    let replacementCalls = 0;
+    installFakeAdapter(engine, "cursor", {
+      actualModel: "gemini-2.5-pro",
+      execute: async (input) => {
+        replacementCalls += 1;
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] replacement verified commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v95",
+        request_id: "tpl-late-stale-update",
+        template: "reviewed_change",
+        acceptance: ["v equals 95"],
+      }),
+      { repoRoot: repo, title: "Late stale verifier update guard" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, rev1Name] = receipt.workers as [string, string];
+    await waitForCondition(() => reviewCalls === 1 && db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    // Start re-review on rev1 and wait until it is executing in-memory.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${rev1Name} re-check acceptance for ${commitSha}`,
+    });
+    await lateTurnStarted.promise;
+    const lateTurn = db.getLatestWorkerTurn(swarmId, rev1Name)!;
+
+    // Simulate cross-instance cancel clearing rev1's DB claim/slot while rev1's in-memory turn is still running.
+    const hostAccess = (engine as unknown as { reviewSchedulingHost: () => Parameters<typeof evaluateTemplateReviewPause>[0] }).reviewSchedulingHost();
+    db.transaction(() => {
+      db.clearPendingDispatch(swarmId, rev1Name);
+      settleVerifierClaimAndPromoteInTx(hostAccess, swarmId, rev1Name);
+    });
+
+    // Add replacement verifier rev2 which produces a fresh valid [review_pass] on the same commit.
+    const rev2 = (await engine.addWorker({
+      swarm_id: swarmId,
+      name: "verifier-2",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      company_id: "cmp-cursor",
+      role: "verifier",
+      workspace_mode: "inherit",
+      review_of: authorName,
+      brief: `Replacement review for ${commitSha}`,
+    })).worker;
+    await waitForCondition(
+      () =>
+        replacementCalls === 1 &&
+        db.getWorker(swarmId, rev2.name)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, rev2.name),
+    );
+
+    const author = db.getWorker(swarmId, authorName)!;
+    const openDeliv = db.getOpenDeliverable(author.id)!;
+    const seatMap = new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s]));
+    assert.equal(
+      evaluateTemplateReviewPause(hostAccess, swarmId, author, openDeliv, db.listWorkers(swarmId), seatMap).kind,
+      "none",
+    );
+
+    // Now let rev1's replaced turn exit cleanly with a verdictless [update].
+    releaseLateTurn.resolve();
+    await waitForCondition(() => db.getTurn(lateTurn.id)?.status === "completed");
+
+    assert.equal(getFormalReviewBlock(db, swarmId, authorName), null);
+    assert.equal(
+      evaluateTemplateReviewPause(
+        hostAccess,
+        swarmId,
+        author,
+        db.getOpenDeliverable(author.id)!,
+        db.listWorkers(swarmId),
+        new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s])),
+      ).kind,
+      "none",
+    );
+    const mergeRes = await engine.mergeWorker(swarmId, authorName);
+    assert.equal(mergeRes.ok, true);
+  });
+
+  it("keeps pending_target merge gate in_flight when session policy disables reviewer backend and transitions atomically to blocked on settlement", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-pending-policy-disable-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 96;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v96"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+
+    let calls = 0;
+    const claimStarted = createDeferred<void>();
+    const releaseClaim = createDeferred<void>();
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        calls += 1;
+        if (input.prompt.includes("hold claim #77")) {
+          claimStarted.resolve();
+          await releaseClaim.promise;
+          return "[update] finished #77";
+        }
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] ok commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v96",
+        request_id: "tpl-pending-policy-disable",
+        template: "reviewed_change",
+        acceptance: ["v equals 96"],
+      }),
+      { repoRoot: repo, title: "Pending policy disable pauses gate" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName] = receipt.workers as [string, string];
+    await waitForCondition(() => calls === 1 && db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    const manualRev = (await engine.addWorker({
+      swarm_id: swarmId,
+      name: "manual-verifier",
+      backend: "grok",
+      company_id: "cmp-grok",
+      role: "verifier",
+      workspace_mode: "inherit",
+      review_of: authorName,
+      brief: "Standby replacement",
+    })).worker;
+    await waitForCondition(
+      () =>
+        calls === 2 &&
+        db.getLatestWorkerTurn(swarmId, manualRev.name)?.status === "completed" &&
+        db.getWorker(swarmId, manualRev.name)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, manualRev.name),
+    );
+
+    // Hold claimed non-formal turn #77 on manualRev via ordinary [update] (no active_intent).
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "update",
+      text: `[update] @${manualRev.name} hold claim #77`,
+    });
+    await claimStarted.promise;
+    assert.equal(db.getPendingDispatch(swarmId, manualRev.name)?.status, "claimed");
+
+    // Queue explicit formal re-review #78 into pending_target while #77 is still active.
+    await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${manualRev.name} re-check #78 for ${commitSha}`,
+    });
+    assert.equal(
+      getAuthorReviewSlot(db, swarmId, authorName)?.pending_target?.waiting_on_reviewer_name,
+      manualRev.name,
+    );
+
+    const hostAccess = (engine as unknown as { reviewSchedulingHost: () => Parameters<typeof evaluateTemplateReviewPause>[0] }).reviewSchedulingHost();
+    const author = db.getWorker(swarmId, authorName)!;
+    const openDeliv = db.getOpenDeliverable(author.id)!;
+    const workersList = db.listWorkers(swarmId);
+    const seatMap = new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s]));
+    assert.equal(evaluateTemplateReviewPause(hostAccess, swarmId, author, openDeliv, workersList, seatMap).kind, "in_flight");
+
+    // Session policy disables grok while #77 still runs: gate MUST stay in_flight (never flash to none).
+    await engine.updateDispatchPolicy({
+      scope: "session",
+      swarm_id: swarmId,
+      patch: { backends: { grok: { enabled: false } } },
+    });
+    assert.equal(evaluateTemplateReviewPause(hostAccess, swarmId, author, openDeliv, workersList, seatMap).kind, "in_flight");
+    assert.equal((await engine.mergeWorker(swarmId, authorName)).ok, false);
+
+    // Re-enabling grok restores promotion eligibility while still remaining in_flight.
+    await engine.updateDispatchPolicy({
+      scope: "session",
+      swarm_id: swarmId,
+      patch: { backends: { grok: { enabled: true } } },
+    });
+    assert.equal(evaluateTemplateReviewPause(hostAccess, swarmId, author, openDeliv, workersList, seatMap).kind, "in_flight");
+
+    // Disable grok again and let #77 settle: pending_target must atomically record FormalReviewBlockRecord.
+    await engine.updateDispatchPolicy({
+      scope: "session",
+      swarm_id: swarmId,
+      patch: { backends: { grok: { enabled: false } } },
+    });
+    releaseClaim.resolve();
+
+    await waitForCondition(
+      () =>
+        getAuthorReviewSlot(db, swarmId, authorName)?.pending_target === null &&
+        !db.getPendingDispatch(swarmId, manualRev.name) &&
+        db.getWorker(swarmId, manualRev.name)?.state === "waiting",
+    );
+
+    const block = getFormalReviewBlock(db, swarmId, authorName);
+    assert.ok(block !== null);
+    assert.equal(block.reason, "requested_reviewer_ineligible");
+    assert.equal(
+      evaluateTemplateReviewPause(
+        hostAccess,
+        swarmId,
+        author,
+        db.getOpenDeliverable(author.id)!,
+        db.listWorkers(swarmId),
+        new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s])),
+      ).kind,
+      "blocked",
+    );
+    const snap = await engine.getModelSnapshot(swarmId);
+    assert.equal(snap.team_task?.stage, "needs_attention");
+    assert.equal(snap.team_task?.reason, "same_sha_rereview_blocked");
+    assert.equal((await engine.mergeWorker(swarmId, authorName)).ok, false);
+  });
+
+  it("prevents a late superseded verifier turn from overwriting a newer claim or superseding its assignment on the same verifier seat", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-same-seat-late-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 97;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v97"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+
+    let reviewCalls = 0;
+    const turn101Started = createDeferred<void>();
+    const release101 = createDeferred<void>();
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        reviewCalls += 1;
+        if (reviewCalls === 2) {
+          turn101Started.resolve();
+          await release101.promise;
+        }
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] ok commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v97",
+        request_id: "tpl-same-seat-late",
+        template: "reviewed_change",
+        acceptance: ["v equals 97"],
+      }),
+      { repoRoot: repo, title: "Same seat stale claim guard" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+    await waitForCondition(() => reviewCalls === 1 && db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    // Seed superseded #100 board message, then dispatch active #101 which holds claim/assignment/intent.
+    const msg100 = db.postBoardMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      channel: "main",
+      tag: "brief",
+      text: `[brief] @${reviewerName} stale #100 for ${commitSha}`,
+      suppress_wake: true,
+    }).message;
+    const msg101Res = await engine.postMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewerName} active #101 for ${commitSha}`,
+    });
+    await turn101Started.promise;
+
+    const reviewerWorker = db.getWorker(swarmId, reviewerName)!;
+    const turn101 = db.getLatestWorkerTurn(swarmId, reviewerName)!;
+    const asg101 = db
+      .listSwarmAssignments(swarmId, { worker_id: reviewerWorker.id })
+      .find((a) => a.id === turn101.assignment_id)!;
+    const intent101 = getAuthorReviewSlot(db, swarmId, authorName)!.active_intent!;
+    assert.equal(asg101.state, "active");
+    assert.equal(intent101.trigger_seq, msg101Res.message.seq);
+    assert.equal(intent101.turn_id, turn101.id);
+
+    // Direct CAS guard check with stale intent/trigger/assignment/turn must return false and preserve intent101.
+    assert.equal(
+      markActiveReviewIntentRunning(db, swarmId, authorName, reviewerName, {
+        expected_intent_id: "revint-stale-100",
+        expected_trigger_seq: msg100.seq,
+        assignment_id: "asg-stale",
+        turn_id: "turn-stale",
+      }),
+      false,
+    );
+    assert.equal(getAuthorReviewSlot(db, swarmId, authorName)?.active_intent?.intent_id, intent101.intent_id);
+
+    // Late in-flight #100 reaching executeSingleTurn on the same seat must cancel silently without superseding asg101 or intent101.
+    const lateRes = await (engine as unknown as {
+      executeSingleTurn: (
+        s: string,
+        w: WorkerRecord,
+        seq: number,
+      ) => Promise<{ ok: boolean; errorKind?: string; handledStaleTarget?: boolean }>;
+    }).executeSingleTurn(swarmId, reviewerWorker, msg100.seq);
+    assert.equal(lateRes.ok, false);
+    assert.equal(lateRes.errorKind, "cancelled");
+    assert.equal(lateRes.handledStaleTarget, true);
+    assert.equal(reviewCalls, 2);
+
+    const asg101After = db
+      .listSwarmAssignments(swarmId, { worker_id: reviewerWorker.id })
+      .find((a) => a.id === asg101.id)!;
+    const intent101After = getAuthorReviewSlot(db, swarmId, authorName)?.active_intent;
+    assert.equal(asg101After.state, "active");
+    assert.equal(intent101After?.intent_id, intent101.intent_id);
+    assert.equal(intent101After?.assignment_id, asg101.id);
+    assert.equal(intent101After?.turn_id, turn101.id);
+    assert.equal(intent101After?.trigger_seq, msg101Res.message.seq);
+    assert.equal(getFormalReviewBlock(db, swarmId, authorName), null);
+
+    // Finish active #101 cleanly and confirm merge succeeds.
+    release101.resolve();
+    await waitForCondition(
+      () =>
+        db.getTurn(turn101.id)?.status === "completed" &&
+        db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, reviewerName),
+    );
+    const asg101Final = db
+      .listSwarmAssignments(swarmId, { worker_id: reviewerWorker.id })
+      .find((a) => a.id === asg101.id)!;
+    assert.equal(asg101Final.state, "completed");
+    assert.equal((await engine.mergeWorker(swarmId, authorName)).ok, true);
+  });
+
+  it("downgrades stale late [review_pass] in postMessage tx and enforces effective deliverable review ledger over applied_to_state=0 rows on merge", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-ledger-applied-guard-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+        cursor: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.upsertCompany({ id: "cmp-cursor", backend: "cursor", name: "Cursor" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let authorCalls = 0;
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        authorCalls += 1;
+        if (authorCalls === 1) {
+          fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 98;\n", "utf8");
+          await runGit(input.cwd, ["add", "app.ts"]);
+          await runGit(input.cwd, ["commit", "-m", "v98"]);
+          commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+          return "[done] ready";
+        }
+        return "[blocked] waiting for fix";
+      },
+    });
+
+    let rev1Calls = 0;
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        rev1Calls += 1;
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] initial ok commit: ${sha}`;
+      },
+    });
+
+    let rev2Calls = 0;
+    installFakeAdapter(engine, "cursor", {
+      actualModel: "gemini-2.5-pro",
+      execute: async (input) => {
+        rev2Calls += 1;
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_fail] @Author needs fix commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v98",
+        request_id: "tpl-ledger-applied-guard",
+        template: "reviewed_change",
+        acceptance: ["v equals 98"],
+      }),
+      { repoRoot: repo, title: "Ledger over unapplied pass guard" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, rev1Name] = receipt.workers as [string, string];
+    await waitForCondition(() => rev1Calls === 1 && db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
+
+    const rev1Worker = db.getWorker(swarmId, rev1Name)!;
+    const rev1OldTurn = db.getLatestWorkerTurn(swarmId, rev1Name)!;
+    const rev1OldAsg = db
+      .listSwarmAssignments(swarmId, { worker_id: rev1Worker.id })
+      .find((a) => a.id === rev1OldTurn.assignment_id)!;
+
+    // Add replacement verifier rev2 which rejects the same commit with an effective [review_fail].
+    const rev2 = (await engine.addWorker({
+      swarm_id: swarmId,
+      name: "verifier-2",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      company_id: "cmp-cursor",
+      role: "verifier",
+      workspace_mode: "inherit",
+      review_of: authorName,
+      brief: `Strict re-check for ${commitSha}`,
+    })).worker;
+    const author = db.getWorker(swarmId, authorName)!;
+    await waitForCondition(
+      () =>
+        rev2Calls === 1 &&
+        authorCalls === 2 &&
+        db.getWorker(swarmId, rev2.name)?.state === "waiting" &&
+        db.getWorker(swarmId, authorName)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, authorName) &&
+        db.getOpenDeliverable(author.id)?.state === "changes_requested",
+    );
+
+    const open = db.getOpenDeliverable(author.id)!;
+    const effectiveFail = db.listDeliverableReviews(open.id).find((r) => r.decision === "fail");
+    assert.equal(effectiveFail?.applied_to_state, 1);
+
+    // 1. Stale late [review_pass] via postMessage must be downgraded to [blocked] inside the tx before board_messages insert.
+    const downgradedPost = await engine.postMessage({
+      swarm_id: swarmId,
+      sender: rev1Name,
+      tag: "review_pass",
+      text: `[review_pass] stale late pass commit: ${commitSha}`,
+      turn_id: rev1OldTurn.id,
+      assignment_id: rev1OldAsg.id,
+    });
+    assert.equal(downgradedPost.message.tag, "blocked");
+    assert.match(downgradedPost.message.text, /Review downgraded to blocked/i);
+
+    // 2. Even if an unapplied (applied_to_state = 0) review_pass board row exists alongside the effective review_fail,
+    // listLatestDeliverableReviews, reviewedMergeSha, assertReviewCurrent, and mergeWorker must keep blocking merge.
+    const latePassBoardMsg = db.postBoardMessage({
+      swarm_id: swarmId,
+      sender: rev1Name,
+      channel: "main",
+      tag: "review_pass",
+      text: `[review_pass] bypassed unapplied pass commit: ${commitSha}`,
+      turn_id: rev1OldTurn.id,
+      suppress_wake: true,
+    }).message;
+    db.db
+      .prepare(
+        `INSERT INTO worker_delivery_reviews (
+          id, swarm_id, deliverable_id, assignment_id, reviewed_oid, review_epoch,
+          decision, reviewer_worker_id, turn_id, board_seq, applied_to_state, verification_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pass', ?, ?, ?, 0, NULL, ?)`,
+      )
+      .run(
+        "rev-unapplied-pass-113",
+        swarmId,
+        open.id,
+        rev1OldAsg.id,
+        commitSha,
+        open.review_epoch,
+        rev1Worker.id,
+        rev1OldTurn.id,
+        latePassBoardMsg.seq,
+        Date.now(),
+      );
+
+    assert.equal(db.listLatestDeliverableReviews(swarmId).find((r) => r.review_of === authorName)?.tag, "review_fail");
+    assert.equal((await engine.mergeWorker(swarmId, authorName)).ok, false);
+    assert.throws(() =>
+      (engine as unknown as { assertReviewCurrent: (s: string, a: string, seq: number) => void }).assertReviewCurrent(
+        swarmId,
+        authorName,
+        latePassBoardMsg.seq,
+      ),
+    );
+  });
+
+  it("clears stale active assignment on startup recovery so a recovered same-SHA formal re-review executes instead of being silently dropped", async () => {
+    const repo = await initRepo();
+    const dbPath = path.join(makeTempDir("poly-rev-startup-clear-asg-"), "state.db");
+    const backendCfg = {
+      ...loadPolySwarmConfig("/nonexistent-path").backends,
+      codex: { enabled: true },
+      grok: { enabled: true },
+    };
+    const { db, engine } = createTestEngine(dbPath, { backends: backendCfg });
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 99;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v99"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] initial pass commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v99",
+        request_id: "tpl-startup-clear-asg",
+        template: "reviewed_change",
+        acceptance: ["v equals 99"],
+      }),
+      { repoRoot: repo, title: "Startup recovery clears stale assignment" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+    await waitForCondition(
+      () =>
+        db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass" &&
+        db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, reviewerName),
+    );
+
+    const author = db.getWorker(swarmId, authorName)!;
+    const reviewerWorker = db.getWorker(swarmId, reviewerName)!;
+    const open = db.getOpenDeliverable(author.id)!;
+
+    await engine.shutdown();
+
+    // Seed crashed formal same-SHA re-review with an active assignment + running intent + dead owner claim.
+    const recheckMsg = db.postBoardMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      channel: "main",
+      tag: "brief",
+      text: `[brief] @${reviewerName} recovered re-check for ${commitSha}`,
+      suppress_wake: true,
+    }).message;
+    const staleAsg = db.openWorkerAssignment({
+      swarm_id: swarmId,
+      worker_id: reviewerWorker.id,
+      target_deliverable_id: open.id,
+      trigger_seq: recheckMsg.seq,
+    });
+    const staleNow = Date.now() - 1000;
+    setAuthorReviewSlot(db, {
+      version: 1,
+      swarm_id: swarmId,
+      author_id: author.id,
+      author_name: authorName,
+      active_intent: {
+        intent_id: "revint-crashed-99",
+        swarm_id: swarmId,
+        author_id: author.id,
+        author_name: authorName,
+        reviewer_id: reviewerWorker.id,
+        reviewer_name: reviewerName,
+        deliverable_id: open.id,
+        source_oid: commitSha,
+        start_oid: open.start_oid,
+        review_epoch: open.review_epoch,
+        trigger_seq: recheckMsg.seq,
+        mode: "explicit",
+        status: "running",
+        assignment_id: staleAsg.id,
+        turn_id: "turn-crashed-99",
+        created_at: staleNow,
+        updated_at: staleNow,
+      },
+      pending_target: null,
+      updated_at: staleNow,
+    });
+    db.enqueuePendingDispatch(swarmId, reviewerName, recheckMsg.seq);
+    db.claimPendingDispatch(swarmId, reviewerName, "dead-inst-crash-99");
+    db.close();
+
+    // Restart engine on the same DB; recovered re-review MUST execute cleanly and pass merge.
+    const restarted = createTestEngine(dbPath, { backends: backendCfg });
+    dbs.push(restarted.db);
+    engines.push(restarted.engine);
+    installFakeAdapter(restarted.engine, "codex", { actualModel: "gpt-6.2-sol" });
+    let recoveredCalls = 0;
+    installFakeAdapter(restarted.engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        recoveredCalls += 1;
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] recovered pass commit: ${sha}`;
+      },
+    });
+
+    await waitForCondition(
+      () =>
+        recoveredCalls === 1 &&
+        restarted.db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+        !restarted.db.getPendingDispatch(swarmId, reviewerName),
+    );
+
+    const assignments = restarted.db.listSwarmAssignments(swarmId, { worker_id: reviewerWorker.id });
+    const closedStaleAsg = assignments.find((a) => a.id === staleAsg.id);
+    assert.equal(closedStaleAsg?.state, "aborted");
+    assert.equal(closedStaleAsg?.result_kind, "recovered_orphan");
+
+    const recoveredAsg = assignments.find((a) => a.id !== staleAsg.id && a.trigger_seq === recheckMsg.seq);
+    assert.equal(recoveredAsg?.state, "completed");
+    assert.equal(recoveredAsg?.result_kind, "pass");
+
+    assert.equal(getFormalReviewBlock(restarted.db, swarmId, authorName), null);
+    assert.equal((await restarted.engine.mergeWorker(swarmId, authorName)).ok, true);
+  });
+
+  it("records FormalReviewBlockRecord when author briefly enters working state before formal review assignment opens", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-author-busy-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 100;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v100"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+    let reviewCalls = 0;
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        reviewCalls += 1;
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] initial pass commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v100",
+        request_id: "tpl-author-busy-block",
+        template: "reviewed_change",
+        acceptance: ["v equals 100"],
+      }),
+      { repoRoot: repo, title: "Author busy persists review block" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+    await waitForCondition(
+      () =>
+        reviewCalls === 1 &&
+        db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass" &&
+        db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, reviewerName),
+    );
+
+    const engineInstanceId = db.listInstances()[0]!.instance_id;
+    const author = db.getWorker(swarmId, authorName)!;
+    const reviewerWorker = db.getWorker(swarmId, reviewerName)!;
+    const open = db.getOpenDeliverable(author.id)!;
+
+    // Switch reviewer to AGY so executeSingleTurn runs async git diff prep before opening assignment,
+    // and transition author to 'working' mid-flight while diff prep is in progress.
+    db.updateWorkerBackend(swarmId, reviewerName, "agy", "gemini-2.5-pro", null);
+    const agyReviewer = db.getWorker(swarmId, reviewerName)!;
+    const recheckMsg = db.postBoardMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      channel: "main",
+      tag: "brief",
+      text: `[brief] @${reviewerName} re-check #100 for ${commitSha}`,
+      suppress_wake: true,
+    }).message;
+    db.enqueuePendingDispatch(swarmId, reviewerName, recheckMsg.seq);
+    db.claimPendingDispatch(swarmId, reviewerName, engineInstanceId);
+    const slotNow = Date.now();
+    setAuthorReviewSlot(db, {
+      version: 1,
+      swarm_id: swarmId,
+      author_id: author.id,
+      author_name: authorName,
+      active_intent: {
+        intent_id: "revint-author-busy-100",
+        swarm_id: swarmId,
+        author_id: author.id,
+        author_name: authorName,
+        reviewer_id: agyReviewer.id,
+        reviewer_name: reviewerName,
+        deliverable_id: open.id,
+        source_oid: commitSha,
+        start_oid: open.start_oid,
+        review_epoch: open.review_epoch,
+        trigger_seq: recheckMsg.seq,
+        mode: "explicit",
+        status: "queued",
+        assignment_id: null,
+        turn_id: null,
+        created_at: slotNow,
+        updated_at: slotNow,
+      },
+      pending_target: null,
+      updated_at: slotNow,
+    });
+
+    const turnPromise = (engine as unknown as {
+      executeSingleTurn: (
+        s: string,
+        w: WorkerRecord,
+        seq: number,
+      ) => Promise<{ ok: boolean; errorKind?: string; handledStaleTarget?: boolean }>;
+    }).executeSingleTurn(swarmId, agyReviewer, recheckMsg.seq);
+    db.updateWorkerState(swarmId, authorName, "working", null, engineInstanceId);
+    const busyRes = await turnPromise;
+    assert.equal(busyRes.ok, false);
+    assert.equal(busyRes.errorKind, "cancelled");
+    assert.equal(busyRes.handledStaleTarget, true);
+    assert.equal(reviewCalls, 1);
+
+    const block = getFormalReviewBlock(db, swarmId, authorName);
+    assert.ok(block !== null);
+    assert.match(block.reason ?? "", /resumed working/i);
+
+    // Settle verifier dispatch and let author finish without a new commit; merge MUST stay blocked.
+    (engine as unknown as {
+      settleWorkerDispatchAndPromote: (s: string, w: string, seq: number) => void;
+    }).settleWorkerDispatchAndPromote(swarmId, reviewerName, recheckMsg.seq);
+    db.updateWorkerState(swarmId, authorName, "waiting", null);
+
+    const hostAccess = (engine as unknown as { reviewSchedulingHost: () => Parameters<typeof evaluateTemplateReviewPause>[0] }).reviewSchedulingHost();
+    assert.equal(
+      evaluateTemplateReviewPause(
+        hostAccess,
+        swarmId,
+        db.getWorker(swarmId, authorName)!,
+        db.getOpenDeliverable(author.id)!,
+        db.listWorkers(swarmId),
+        new Map(db.listSwarmSeatLifecycles(swarmId).map((s) => [s.worker_id, s])),
+      ).kind,
+      "blocked",
+    );
+    const snap = await engine.getModelSnapshot(swarmId);
+    assert.equal(snap.team_task?.stage, "needs_attention");
+    assert.equal(snap.team_task?.reason, "same_sha_rereview_blocked");
+    assert.equal((await engine.mergeWorker(swarmId, authorName)).ok, false);
+  });
+
+  it("prevents an older instance from clearing a newer instance's same-seq claim or formal review intent on settlement", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-owner-instance-settle-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+    db.setAppKv("staff_roster", [
+      { id: "w-1", name: "Author", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v-1", name: "Verifier", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+
+    let commitSha = "";
+    installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 101;\n", "utf8");
+        await runGit(input.cwd, ["add", "app.ts"]);
+        await runGit(input.cwd, ["commit", "-m", "v101"]);
+        commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        return "[done] ready";
+      },
+    });
+    installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+        return `[review_pass] initial pass commit: ${sha}`;
+      },
+    });
+
+    const receipt = await engine.dispatchStaffSchedule(
+      STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write v101",
+        request_id: "tpl-owner-instance-settle",
+        template: "reviewed_change",
+        acceptance: ["v equals 101"],
+      }),
+      { repoRoot: repo, title: "Owner instance claim guard on settlement" },
+    );
+    const swarmId = receipt.swarm_id!;
+    const [authorName, reviewerName] = receipt.workers as [string, string];
+    await waitForCondition(
+      () =>
+        db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass" &&
+        db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+        !db.getPendingDispatch(swarmId, reviewerName),
+    );
+
+    const author = db.getWorker(swarmId, authorName)!;
+    const reviewerWorker = db.getWorker(swarmId, reviewerName)!;
+    const open = db.getOpenDeliverable(author.id)!;
+
+    // Seed same-trigger_seq formal review claimed & owned by new instance "inst-B-new".
+    const recheckMsg = db.postBoardMessage({
+      swarm_id: swarmId,
+      sender: "coordinator",
+      channel: "main",
+      tag: "brief",
+      text: `[brief] @${reviewerName} re-check #101 for ${commitSha}`,
+      suppress_wake: true,
+    }).message;
+    db.enqueuePendingDispatch(swarmId, reviewerName, recheckMsg.seq);
+    db.claimPendingDispatch(swarmId, reviewerName, "inst-B-new");
+    const asgB = db.openWorkerAssignment({
+      swarm_id: swarmId,
+      worker_id: reviewerWorker.id,
+      target_deliverable_id: open.id,
+      trigger_seq: recheckMsg.seq,
+    });
+    const turnB = db.createTurn({
+      swarm_id: swarmId,
+      worker_name: reviewerName,
+      backend: "grok",
+      model: "grok-4.7",
+      mode: "readonly",
+      protocol: "headless_cli",
+      trigger_seq: recheckMsg.seq,
+      prompt_preview: "recheck #101",
+      owner_instance_id: "inst-B-new",
+      assignment_id: asgB.id,
+    });
+    const slotNow = Date.now();
+    setAuthorReviewSlot(db, {
+      version: 1,
+      swarm_id: swarmId,
+      author_id: author.id,
+      author_name: authorName,
+      active_intent: {
+        intent_id: "revint-inst-b-101",
+        swarm_id: swarmId,
+        author_id: author.id,
+        author_name: authorName,
+        reviewer_id: reviewerWorker.id,
+        reviewer_name: reviewerName,
+        deliverable_id: open.id,
+        source_oid: commitSha,
+        start_oid: open.start_oid,
+        review_epoch: open.review_epoch,
+        trigger_seq: recheckMsg.seq,
+        mode: "explicit",
+        status: "running",
+        assignment_id: asgB.id,
+        turn_id: turnB.id,
+        created_at: slotNow,
+        updated_at: slotNow,
+      },
+      pending_target: null,
+      updated_at: slotNow,
+    });
+
+    // 1. Old instance SQL CAS on completePendingDispatch must affect 0 rows.
+    assert.equal(db.completePendingDispatch(swarmId, reviewerName, recheckMsg.seq, "inst-A-old"), 0);
+    assert.equal(db.getPendingDispatch(swarmId, reviewerName)?.owner_instance_id, "inst-B-new");
+
+    // 2. Old engine's settleWorkerDispatchAndPromote must neither delete inst-B-new's claim nor clear active_intent.
+    (engine as unknown as {
+      settleWorkerDispatchAndPromote: (s: string, w: string, seq: number) => void;
+    }).settleWorkerDispatchAndPromote(swarmId, reviewerName, recheckMsg.seq);
+    assert.equal(db.getPendingDispatch(swarmId, reviewerName)?.owner_instance_id, "inst-B-new");
+    assert.equal(getAuthorReviewSlot(db, swarmId, authorName)?.active_intent?.intent_id, "revint-inst-b-101");
+
+    // 3. Even if pending_dispatches was already cleared, bound turn owner mismatch still protects active_intent.
+    db.clearPendingDispatch(swarmId, reviewerName);
+    const hostAccess = (engine as unknown as { reviewSchedulingHost: () => Parameters<typeof settleVerifierClaimAndPromoteInTx>[0] }).reviewSchedulingHost();
+    settleVerifierClaimAndPromoteInTx(hostAccess, swarmId, reviewerName, {
+      onlyIfTriggerSeq: recheckMsg.seq,
+      expectedOwnerInstanceId: "inst-A-old",
+    });
+    assert.equal(getAuthorReviewSlot(db, swarmId, authorName)?.active_intent?.intent_id, "revint-inst-b-101");
+  });
+});

@@ -9,7 +9,8 @@
     "build": "node scripts/build.mjs",
     "test": "node scripts/build.mjs --tests && node --test dist-tests/*.test.mjs",
     "install-plugin": "node scripts/build.mjs && node scripts/install-plugin.mjs",
-    "install-codex-plugin": "node scripts/build.mjs && node scripts/install-codex-plugin.mjs"
+    "install-codex-plugin": "node scripts/build.mjs && node scripts/install-codex-plugin.mjs",
+    "install-workbuddy-plugin": "node scripts/build.mjs && node scripts/install-workbuddy-plugin.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/core": "^2.4.0",

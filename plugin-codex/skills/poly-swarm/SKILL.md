@@ -1,16 +1,29 @@
 ---
 name: poly-swarm
-description: Dispatch local Poly Swarm CLI workers from the current Codex chat, reopen its workbench, or open global Poly Swarm settings. Use for requests such as 派发 agy/Cursor/Grok, 打开本聊天工作台, or 打开 Poly Swarm 总控.
+description: Dispatch local Poly Swarm CLI workers from the current Codex chat, choose staff automatically, reopen its workbench, or open global settings. Use for requests such as 自动分配, 省用量, 最强严谨, 派发 agy/Cursor/Grok, or 打开本聊天工作台.
 ---
 
 # Poly Swarm in Codex
 
+**写给一个工位的任务**：先确定它能独立交付的结果；给出必要的现象、输入或依赖、可验证的完成条件，最后写文件和工具边界。不要把整个团队的待办复制给每个人。未知的信息写未知；不要预先规定审校结论或凑反例数量。
+- 新派单优先用 `brief: {objective, evidence?, deliverable, constraints?}`；短任务兼容字符串。例：`{"objective":"查清为什么有效退回被记成进度。","evidence":"#1317 的最后一条消息是退回，黑板却是 update。","deliverable":"定位丢失消息边界的位置，并说明如何区分真实裁决和引用。","constraints":"工作区只读：list_dir、grep_search、read_file。"}`
+- 返修可用 `poly_board_post` 的结构化 `text`，同样四项并加 `recipient`。引用阻断编号，写清规则、反例和关闭条件。同一规则第二次未通过，先检查遗漏的入口与事件顺序，再派修；审校没看完由原审校员继续同一 SHA，不唤醒作者。
+- 转述审校时，只有原裁决明确复验通过的项目才能写为已关闭。不要把“此轮发现了两处”改写为“只剩最后两处”，或承诺改动行数与下一轮通过。对同类反例，交代需要保持的行为和可能遗漏的入口，由作者选择修法。
+- 额度、认证或环境失败单列。恢复时先核对原简报、当前工作树、最后提交与已完成检查；不重放结果未知的写操作，不擅自切换点名账号。
+
 - **Open global settings / 总控**: call `poly_swarm_hub` with no arguments. This does not select a chat or start workers.
 - **Open this chat / 本聊天工作台**: read the current `CODEX_THREAD_ID` from the Codex terminal (`printenv CODEX_THREAD_ID`; use `rtk proxy printenv CODEX_THREAD_ID` in an RTK workspace). Call `poly_swarm_open` with that exact `conversation_id` and `auto_select: false`. If the user selects a past receipt, use its explicit `swarm_id`. Never guess a chat ID or select a chat's task by repository, title, or recency. If no binding was found, say so and offer the global history.
 - **Dispatch**: call `poly_swarm_dispatch` as an MCP tool in the current chat. Pass the exact current `CODEX_THREAD_ID` as `conversation_id`. For a new task, pass `title`, an absolute `repo_root`, and `workers`. To add members to this chat's task, pass `workers` without a new title. If the user named a CLI, set `backend` explicitly; keep `auto_fallback: false` when the user is comparing named backends. For read-only work use `role: verifier` or `researcher` and `workspace_mode: inherit`. If the current thread ID is unavailable, report that binding is unavailable instead of submitting an unbound task.
+- **Automatically choose staff / 自动选人**: when the user delegates member selection, call `poly_swarm_schedule` with the same actual `conversation_id`, an existing `swarm_id` or a new `title` and absolute `repo_root`, and `schedule: { task: "read" | "write", brief, strategy: "economy" | "rigorous" | "auto", risk: "low" | "normal" | "high", request_id }`. Default to `auto`; set `high` for changes with significant consequences or hard-to-reverse effects. Give each execution a stable `request_id` and reuse it for the same retry. Use `preview: true` for a plan without launching staff. Share the selected employees, reason and workbench link. A dispatched reviewer waits for a clean commit; do not wake it early. Keep named assignments on the manual dispatch path.
 - **Keep a receipt in the chat**: after dispatch, report the returned task ID, worker names and their backends and a Markdown link to `workbench_url`. State that the task was dispatched; only report completion after checking the result. For a status update use `poly_swarm` with `action: status` and the task ID. Existing work keeps running when the chat closes.
 - **Dispatch a named Talent Park employee**: use `poly_swarm(action="staff")` and pass the exact `staff_id`. Leave model/role unset unless requested. To dispatch directly to a named Antigravity company, use `poly_swarm(action="companies")` and pass its exact `company_id` instead of using the legacy `agy` backend alone.
 - **Retain team members at the end**: when finishing a task (or before your final summary in a long chat), call `poly_swarm_recap` with the exact `CODEX_THREAD_ID` as `conversation_id` (`finish: true, summary: "..."` when complete, or `finish: false` for mid-session recap). In your final reply, retain a compact list (or `<details>` summary) of all invoked members and the `[打开本次工作台](workbench_url)` link so the user can reopen or inspect them anytime.
 - **Open a returned URL**: use the Codex host tool `open_in_codex` with `placement: right` and a browser target if available. Always give the user the returned link so they can reopen it later. Use the exact URL the tool returned. Opening the workbench is a read action and never dispatches again.
+
+## 个人 AI 团队（`reviewed_change`）
+
+- 用户说“交给团队做”“分工改并验收”或“自己跑完汇报”时，优先调用 `poly_swarm_schedule`。传入当前 `CODEX_THREAD_ID` 作为 `conversation_id`、明确的 `title` 和绝对 `repo_root`，在 `schedule` 内传 `{ task: "write", template: "reviewed_change", brief, acceptance: ["可验证的验收项"], request_id }`。填写 1–3 项验收标准；该流程创建独立波次，省略 `swarm_id` 和 `team_id`。在 `schedule` 内设 `preview: true` 可先展示分工；已经授权执行时可直接派发。重试同一次请求时复用 `request_id`。
+- 从内联任务卡查看阶段和下一步责任人，在侧栏交付区核对验收清单、消息编号和提交证据。审校通过后等待确认合入。用户明确指定多个后端、席位或分工时，继续走 `poly_swarm_dispatch`。
+- 宿主无法显示或展开工作台时，保留回执中原样的 `workbench_url`，以 Markdown 链接供用户打开；无需再次派发。
 
 Use only the installed MCP tools. Do not launch the provider CLIs directly, create a separate Codex chat, or write to the SQLite database from the shell. Poly Swarm's workers are external CLI members; Codex's native Subagents panel is separate.

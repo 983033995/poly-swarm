@@ -1,15 +1,22 @@
-export type BackendId =
+import type { StaffAvatarId } from "./avatars.js";
+export type { StaffAvatarId };
+
+export type BuiltinRealBackendId =
   | "agy"
+  | "claude-code"
+  | "codex"
   | "cursor"
   | "grok"
   | "opencode"
-  | "codex"
   | "qoder"
   | "codebuddy"
-  | "trae"
-  | "mock";
+  | "trae";
 
-export type RealBackendId = Exclude<BackendId, "mock">;
+export type CustomBackendId = `custom:${string}`;
+
+export type RealBackendId = BuiltinRealBackendId | CustomBackendId;
+
+export type BackendId = RealBackendId | "mock";
 
 export type WorkerRole = "author" | "verifier" | "researcher" | "worker";
 
@@ -22,6 +29,91 @@ export type CapabilityTag =
   | "fanout";
 
 export type WorkerState = "waiting" | "working" | "stopped" | "error" | "killed";
+
+export type ConfiguredProtocol = "headless_cli" | "acp";
+
+export type ApprovalOptionKind = "allow_once" | "allow_always" | "reject_once" | "reject_always" | "unknown";
+
+export type ApprovalDecision = "allow_once" | "reject_once" | "cancelled";
+
+export type ApprovalDecisionSource = "policy" | "user" | "system";
+
+export type ApprovalReasonCode =
+  | "readonly_safe_tool"
+  | "readonly_blocked"
+  | "user_approved"
+  | "user_rejected"
+  | "timeout"
+  | "turn_cancelled"
+  | "owner_lost"
+  | "disconnect"
+  | "shutdown";
+
+export type CodexAppServerDecision = "accept" | "decline" | "cancel";
+
+export interface ApprovalOptionItem {
+  option_id: string;
+  label: string;
+  kind: ApprovalOptionKind;
+}
+
+export interface ToolApprovalRecord {
+  id: string;
+  swarm_id: string;
+  worker_name: string;
+  turn_id: string;
+  owner_instance_id: string | null;
+  backend: BackendId;
+  protocol: "acp" | "app_server";
+  connection_id: string;
+  rpc_id_json: string;
+  session_id: string | null;
+  vendor_turn_id: string | null;
+  tool_call_id: string | null;
+  mode: "readonly" | "write";
+  action_kind: string;
+  title: string;
+  preview: string;
+  action_fingerprint: string;
+  options_json: string;
+  status: "pending" | "resolved";
+  decision: ApprovalDecision | null;
+  decision_source: ApprovalDecisionSource | null;
+  reason_code: ApprovalReasonCode | null;
+  selected_option_id: string | null;
+  created_at: number;
+  expires_at: number;
+  resolved_at: number | null;
+  delivery_status: "pending" | "sent" | "failed" | "unknown";
+}
+
+export interface ToolApprovalSummary {
+  id: string;
+  swarm_id: string;
+  worker_name: string;
+  turn_id: string;
+  backend: BackendId;
+  protocol: "acp" | "app_server";
+  mode: "readonly" | "write";
+  action_kind: string;
+  title: string;
+  preview: string;
+  status: "pending" | "resolved";
+  decision: ApprovalDecision | null;
+  decision_source: ApprovalDecisionSource | null;
+  reason_code: ApprovalReasonCode | null;
+  can_allow_once: boolean;
+  can_reject_once: boolean;
+  created_at: number;
+  expires_at: number;
+  resolved_at: number | null;
+}
+
+export interface TerminalTakeoverInfo {
+  supported: boolean;
+  command: string | null;
+  reason: string | null;
+}
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
@@ -58,7 +150,145 @@ export type MessageTag =
   | "stall"
   | "review_pass"
   | "review_fail"
+  | "merged"
   | "system";
+
+export type SeatLifecycleState = "active" | "retired" | "superseded";
+
+export type DeliverableState =
+  | "draft"
+  | "submitted"
+  | "changes_requested"
+  | "approved"
+  | "merged"
+  | "superseded"
+  | "discarded";
+
+export type AssignmentState = "active" | "completed" | "superseded" | "aborted";
+
+export type WorktreeGcStatus = "none" | "clean" | "pending_manual";
+
+export interface WorkerSeatLifecycleRecord {
+  worker_id: string;
+  swarm_id: string;
+  seat_state: SeatLifecycleState;
+  replaced_by_worker_id: string | null;
+  required_result: number;
+  reason: string | null;
+  actor: string | null;
+  updated_at: number;
+}
+
+export interface WorkerDeliverableRecord {
+  id: string;
+  swarm_id: string;
+  worker_id: string;
+  revision_no: number;
+  state: DeliverableState;
+  start_oid: string | null;
+  source_oid: string | null;
+  target_ref: string | null;
+  submit_seq: number | null;
+  review_epoch: number;
+  origin?: string;
+  created_at: number;
+  updated_at: number;
+  closed_at: number | null;
+  reason: string | null;
+}
+
+export interface WorkerMergeRecord {
+  id: string;
+  swarm_id: string;
+  worker_id: string;
+  deliverable_id: string;
+  repo_key: string;
+  target_ref: string;
+  source_oid: string;
+  target_before_oid: string;
+  merge_oid: string;
+  parent1_oid: string;
+  parent2_oid: string;
+  review_id: string | null;
+  board_seq: number | null;
+  op_id: string | null;
+  origin: string;
+  evidence_quality: "verified" | "reachable_only" | "legacy_inferred";
+  created_at: number;
+}
+
+export interface WorkerAssignmentRecord {
+  id: string;
+  swarm_id: string;
+  worker_id: string;
+  generation: number;
+  target_deliverable_id: string | null;
+  trigger_seq: number | null;
+  state: AssignmentState;
+  result_kind: string | null;
+  result_seq: number | null;
+  result_turn_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorkerDeliveryReviewRecord {
+  id: string;
+  swarm_id: string;
+  deliverable_id: string;
+  assignment_id: string | null;
+  reviewed_oid: string;
+  review_epoch: number;
+  decision: "pass" | "fail";
+  reviewer_worker_id: string;
+  turn_id: string | null;
+  board_seq: number | null;
+  applied_to_state?: number;
+  verification_json: string | null;
+  created_at: number;
+}
+
+export interface WorkerMergeReceiptSummary {
+  merge_oid: string;
+  parent1_oid: string;
+  parent2_oid: string;
+  source_oid: string;
+  target_ref: string;
+  review_seq: number | null;
+  board_seq: number | null;
+  evidence_quality?: "verified" | "reachable_only" | "legacy_inferred";
+  created_at: number;
+}
+
+export interface ActiveRiskItem {
+  id: string;
+  kind: "review_failed" | "worker_blocked" | "backend_cooling" | "close_blocked" | "gc_pending";
+  worker_name?: string | null;
+  backend?: BackendId | null;
+  seq?: number | null;
+  summary: string;
+  deliverable_id?: string | null;
+  assignment_id?: string | null;
+}
+
+export interface FinishBlockItem {
+  worker_name: string;
+  workspace_path: string;
+  branch: string | null;
+  head_sha: string | null;
+  dirty: boolean;
+  reason: string;
+  suggested_actions: string[];
+}
+
+export interface FinishSwarmOptions {
+  discardUnmerged?: Array<{
+    worker_name: string;
+    expected_head?: string | null;
+    reason: string;
+  }>;
+  skipGc?: boolean;
+}
 
 export interface SwarmRecord {
   id: string;
@@ -66,6 +296,10 @@ export interface SwarmRecord {
   repo_root: string;
   base_branch: string | null;
   status: "active" | "done" | "archived";
+  closing_state?: "open" | "closing" | "closed";
+  gc_status?: WorktreeGcStatus;
+  gc_pending_json?: string | null;
+  run_generation?: number;
   plan_json: string | null;
   policy_json?: string | null;
   team_id?: string | null;
@@ -152,9 +386,11 @@ export interface WorkerRecord {
   identity_id?: string | null;
   staff_id?: string | null;
   agy_account_id?: string | null;
+  company_id?: string | null;
   parent_node?: string | null;
   policy_source?: PolicyLayer | null;
   resolved_policy_json?: string | null;
+  session_protocol?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -195,7 +431,9 @@ export interface TurnRecord {
   actual_model?: string | null;
   effort?: string | null;
   mode: "readonly" | "write";
+  protocol?: "headless_cli" | "app_server" | "acp";
   trigger_seq: number | null;
+  assignment_id?: string | null;
   prompt_preview: string;
   status: "running" | "completed" | "failed" | "cancelled";
   error_kind: ErrorKind;
@@ -207,6 +445,7 @@ export interface TurnRecord {
   duration_ms: number | null;
   tool_calls_count: number;
   owner_instance_id?: string | null;
+  company_id?: string | null;
   started_at: number;
   ended_at: number | null;
 }
@@ -224,6 +463,9 @@ export interface WorkerEvent {
   created_at: number;
 }
 
+export type ProviderCreditsScope = "turn" | "session";
+export type ProviderCreditsStatus = "known" | "partial";
+
 export interface UsageRecord {
   id: number;
   turn_id: string;
@@ -239,8 +481,12 @@ export interface UsageRecord {
   cache_write_tokens: number;
   total_tokens: number;
   cost_usd: number | null;
+  provider_credits?: number | null;
+  provider_credits_scope?: ProviderCreditsScope | null;
+  provider_credits_status?: ProviderCreditsStatus | null;
   duration_ms: number;
   tool_calls_count: number;
+  company_id?: string | null;
   created_at: number;
 }
 
@@ -338,11 +584,26 @@ export interface UsageAggregate {
   estimated_turns: number;
 }
 
+/** Usage grouped for a dashboard surface. `company_id` is set when the row is a company aggregate. */
+export interface UsageSummaryRow extends UsageAggregate {
+  company_id?: string | null;
+}
+
 export interface WorkerSummary extends WorkerRecord {
+  display_name?: string | null;
+  staff_avatar?: StaffAvatarId | null;
   channels: string[];
   latest_turn: TurnRecord | null;
   latest_event: WorkerEvent | null;
   usage: UsageAggregate;
+  pending_approval_count?: number;
+  takeover?: TerminalTakeoverInfo;
+  seat_state?: SeatLifecycleState;
+  replaced_by?: string | null;
+  deliverable_state?: DeliverableState | null;
+  merged_count?: number;
+  assignment_state?: AssignmentState | null;
+  assignment_verdict?: "pass" | "fail" | "done" | null;
 }
 
 export type WorkbenchTab =
@@ -493,6 +754,7 @@ export interface WorkerPolicySnapshot {
   review_by: string | null;
   policy_source: PolicyLayer;
   field_sources: Record<string, FieldProvenance>;
+  automatic_dispatch?: { key: string; phase: "primary" | "review" };
 }
 
 export type GraphNodeKind =
@@ -633,13 +895,23 @@ export interface WorkerDeliverableSummary {
   branch: string | null;
   target_branch: string | null;
   head_sha: string | null;
-  dirty: boolean;
+  head_oid?: string | null;
+  git_unverified?: boolean;
+  dirty: boolean | null;
+  dirty_verified?: boolean;
   dirty_files: string[];
   latest_review: BoardMessage | null;
   reviewed_sha: string | null;
   needs_independent_reviewer: boolean;
   sha_matches: boolean;
   stale: boolean;
+  deliverable_id?: string | null;
+  revision_no?: number;
+  lifecycle_state?: DeliverableState;
+  merged_count?: number;
+  merges?: WorkerMergeReceiptSummary[];
+  seat_state?: SeatLifecycleState;
+  worktree_exists?: boolean;
 }
 
 export interface WorkerSwitchRecord {
@@ -735,6 +1007,9 @@ export interface SessionTurnUsageItem {
   cache_hit_rate: number | null;
   cost_usd: number | null;
   estimated_cost_usd: number | null;
+  provider_credits?: number | null;
+  provider_credits_scope?: ProviderCreditsScope | null;
+  provider_credits_status?: ProviderCreditsStatus | null;
   duration_ms: number;
   tool_calls_count: number;
   created_at: number;
@@ -793,8 +1068,6 @@ export interface ConversationArchivesPayload {
   total_unassigned: number;
 }
 
-export type StaffAvatarId = "aria" | "leo" | "theo" | "jules" | "mia";
-
 export interface AgyAccountOption {
   id: string;
   email: string;
@@ -811,6 +1084,82 @@ export interface AgyCompany {
 
 export interface AgyCompanyView extends AgyCompany {
   account_available: boolean;
+  account_hint?: string;
+}
+
+export interface CustomAgentSpec {
+  id: CustomBackendId;
+  label: string;
+  protocol: "acp_stdio";
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  default_model?: string | null;
+  default_effort?: string | null;
+  vendor_family?: string | null;
+  supports_strict_readonly?: boolean;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Redacted custom-agent view. Never includes env values or the full command path. */
+export interface CustomAgentSummary {
+  id: CustomBackendId;
+  label: string;
+  protocol: "acp_stdio";
+  command_basename: string;
+  args_count: number;
+  env_keys: string[];
+  default_model: string | null;
+  default_effort: string | null;
+  vendor_family: string | null;
+  supports_strict_readonly: boolean;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RegisteredCompany {
+  id: string;
+  backend: RealBackendId;
+  name: string;
+  account_id: string | null;
+  account_email: string | null;
+  account_label: string | null;
+  profile_dir: string | null;
+  env_file: string | null;
+  default_model: string | null;
+  default_effort: string | null;
+  vendor_family: string | null;
+  sort_order: number;
+  enabled: boolean;
+  cooldown_until: number | null;
+  cooldown_reason: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RegisteredCompanyView {
+  id: string;
+  backend: RealBackendId;
+  name: string;
+  account_id: string | null;
+  account_email: string | null;
+  account_label: string | null;
+  profile_hint: string | null;
+  has_profile_dir: boolean;
+  has_env_file: boolean;
+  default_model: string | null;
+  default_effort: string | null;
+  vendor_family: string | null;
+  sort_order: number;
+  enabled: boolean;
+  cooldown_until: number | null;
+  cooldown_reason: string | null;
+  status: "ready" | "cooling" | "disabled" | "missing_env";
+  usage_summary?: UsageSummaryRow;
+  account_available?: boolean;
   account_hint?: string;
 }
 
@@ -845,6 +1194,58 @@ export interface StaffRosterMember {
   updated_at: number;
 }
 
+export type TeamTaskTemplate = "reviewed_change";
+
+export type TeamTaskStage =
+  | "assigned"
+  | "implementing"
+  | "reviewing"
+  | "revising"
+  | "needs_attention"
+  | "reviewed"
+  | "merged";
+
+export type TeamTaskNextActor = "author" | "reviewer" | "user" | null;
+
+export type TeamTaskReasonCode =
+  | "preparing"
+  | "preparation_failed"
+  | "preparation_interrupted"
+  | "write_outcome_unknown"
+  | "review_retry_limit"
+  | "repeated_finding"
+  | "review_blocked"
+  | "same_sha_rereview_blocked"
+  | "seat_unavailable"
+  | "git_unverified"
+  | "dirty_worktree"
+  | "wrong_branch"
+  | "stale_submission"
+  | "no_submitted_commit"
+  | "review_queued"
+  | "review_running"
+  | "review_passed"
+  | "changes_requested"
+  | "author_running"
+  | "author_queued"
+  | "review_not_scheduled"
+  | "author_retry_required"
+  | "closed_without_delivery"
+  | "merge_verified";
+
+export interface TeamTaskProjection {
+  template: TeamTaskTemplate;
+  acceptance: string[];
+  stage: TeamTaskStage;
+  next_actor: TeamTaskNextActor;
+  reason: TeamTaskReasonCode;
+  evidence?: {
+    worker_name?: string;
+    seq?: number;
+    sha?: string;
+  };
+}
+
 export interface DashboardSnapshot {
   surface?: "workbench" | "inline" | "global";
   swarm: SwarmRecord | null;
@@ -871,6 +1272,9 @@ export interface DashboardSnapshot {
   global_usage_by_vendor?: Partial<Record<BackendId, VendorUsageSummary>>;
   agy_companies?: AgyCompanyView[];
   agy_company_usage?: UsageAggregate[];
+  companies?: RegisteredCompanyView[];
+  custom_agents?: CustomAgentSummary[];
+  company_usage?: UsageSummaryRow[];
   session_usage_breakdown?: UsageBreakdownSummary;
   session_usage_by_worker?: Record<string, UsageBreakdownSummary>;
   session_turn_usages?: SessionTurnUsageItem[];
@@ -879,6 +1283,9 @@ export interface DashboardSnapshot {
   deliverables?: Record<string, WorkerDeliverableSummary>;
   blackboard_messages?: BoardMessage[];
   read_only_reason?: string | null;
+  pending_approvals?: ToolApprovalSummary[];
+  pending_approval_count?: number;
+  ui_action_token?: string;
   ui_focus: UiFocusState;
   ui_build_id?: string;
   effective_defaults: Partial<Record<BackendId, { model?: string; effort?: string }>>;
@@ -887,10 +1294,13 @@ export interface DashboardSnapshot {
   staff_performance?: StaffPerformance[];
   dispatch_policy?: ResolvedDispatchPolicy | null;
   dispatch_graph?: DispatchGraph | null;
+  active_risks?: ActiveRiskItem[];
+  merge_receipts?: Array<WorkerMergeReceiptSummary & { worker_name: string; revision_no: number }>;
   config_path?: string;
   projected?: boolean;
   inline_mode?: "dispatch" | "recap";
   default_collapsed?: boolean;
+  team_task?: TeamTaskProjection | null;
   generated_at: number;
 }
 
@@ -912,6 +1322,12 @@ export interface WorkspaceDiffResult {
   dirty?: boolean;
   dirty_files?: string[];
   target_branch?: string | null;
+  mode?: "live" | "replayed" | "dual";
+  merged_count?: number;
+  merged_stat?: string;
+  merged_files?: string[];
+  merged_patch_preview?: string;
+  merged_truncated?: boolean;
 }
 
 export interface WorkerDetailPayload {
@@ -921,4 +1337,5 @@ export interface WorkerDetailPayload {
   events_by_turn?: Record<string, WorkerEvent[]>;
   trigger_messages?: Record<number, BoardMessage>;
   diff: WorkspaceDiffResult | null;
+  approvals?: ToolApprovalSummary[];
 }

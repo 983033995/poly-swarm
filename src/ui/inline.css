@@ -408,6 +408,30 @@ a:focus-visible {
   margin: 6px 0;
 }
 
+.task-card {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--info);
+  border-radius: 8px;
+  background: var(--card);
+}
+
+.task-card[data-status="preparing"],
+.task-attention { border-inline-start-color: var(--warn); }
+.task-card[data-status="failed"] { border-inline-start-color: var(--error); }
+.task-card h2 { margin: 0; font-size: 14px; }
+.task-card ul, .task-note { margin: 3px 0 0; }
+.task-card ul { padding-inline-start: 1.5em; }
+.task-note { color: var(--muted); }
+.task-members { margin-block: 7px; }
+.task-members > summary {
+  cursor: pointer;
+  padding: 6px 4px;
+}
+.task-members > summary:focus-visible { outline: 2px solid var(--accent-hi); }
+
 .inline-workbench-url {
   display: block;
   width: 100%;

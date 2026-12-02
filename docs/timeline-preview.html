@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Poly Swarm · 任务时间线 Mesh 遥测预览</title>
+<style>
+  :root {
+    --bg-app: #141519;
+    --bg-canvas: #06070a;
+    --bg-card: #0e1016;
+    --bg-card-elev: #141720;
+    --bd-1: rgba(255, 255, 255, 0.08);
+    --bd-2: rgba(255, 255, 255, 0.16);
+    --tx-1: #f3f4f6;
+    --tx-2: #9ca3af;
+    --tx-3: #6b7280;
+    --accent: #d97745;
+    --cyan: #38bdf8;
+    --ok: #34d399;
+    --warn: #f59e0b;
+    --err: #f87171;
+    --violet: #a78bfa;
+    --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: var(--bg-app);
+    color: var(--tx-1);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+  }
+
+  /* Poly Swarm Topbar */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 16px;
+    background: #18191f;
+    border-bottom: 1px solid var(--bd-1);
+    flex-shrink: 0;
+  }
+  .brand-left { display: flex; align-items: center; gap: 10px; }
+  .brand-logo {
+    width: 22px; height: 22px; border-radius: 6px;
+    background: linear-gradient(135deg, #f59e0b, #d97745);
+    display: grid; place-items: center;
+    font-size: 12px; font-weight: 700; color: #111;
+  }
+  .brand-title { font-size: 14px; font-weight: 600; }
+  .swarm-pill {
+    font-size: 11.5px; padding: 3px 10px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    color: #93c5fd;
+  }
+  .top-tabs { display: flex; gap: 6px; }
+  .top-tab {
+    font-size: 12px; padding: 5px 14px; border-radius: 6px;
+    color: var(--tx-2); background: transparent; border: 1px solid transparent;
+    cursor: pointer;
+  }
+  .top-tab.active {
+    color: var(--tx-1);
+    background: rgba(217, 119, 69, 0.14);
+    border-bottom: 2px solid var(--accent);
+  }
+  .sub-nav {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 18px;
+    background: #121318;
+    border-bottom: 1px solid var(--bd-1);
+    flex-shrink: 0;
+  }
+  .sub-pills {
+    display: inline-flex; gap: 4px; padding: 3px; border-radius: 999px;
+    background: rgba(255,255,255,0.03); border: 1px solid var(--bd-1);
+  }
+  .sub-pill {
+    font-size: 12px; padding: 4px 14px; border-radius: 999px;
+    color: var(--tx-2); background: transparent; border: none; cursor: pointer;
+  }
+  .sub-pill.active {
+    color: #f3b089;
+    background: rgba(217, 119, 69, 0.16);
+    border: 1px solid rgba(217, 119, 69, 0.4);
+  }
+  .readonly-chip {
+    font-family: var(--mono); font-size: 11px; color: #f59e0b;
+    padding: 3px 10px; border-radius: 999px;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.25);
+  }
+
+  /* Telemetry Header (Mesh Unified Language) */
+  .tl-header {
+    padding: 12px 20px 10px;
+    background: #0b0c10;
+    border-bottom: 1px solid var(--bd-1);
+    flex-shrink: 0;
+  }
+  .tl-header-top {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 14px; flex-wrap: wrap;
+  }
+  .tl-eyebrow {
+    font-family: var(--mono); font-size: 10px; color: var(--tx-3);
+    letter-spacing: 0.1em; text-transform: uppercase; display: block; margin-bottom: 2px;
+  }
+  .tl-title-row {
+    display: flex; align-items: center; gap: 12px;
+  }
+  .tl-title-row h1 { font-size: 16px; font-weight: 600; }
+
+  .tl-kpis {
+    display: flex; align-items: center; gap: 18px;
+  }
+  .kpi { display: flex; flex-direction: column; align-items: flex-end; }
+  .kpi-val {
+    font-family: var(--mono); font-size: 17px; font-weight: 700;
+    line-height: 1.05; font-variant-numeric: tabular-nums;
+  }
+  .kpi-lbl {
+    font-family: var(--mono); font-size: 9.5px; color: var(--tx-3);
+    letter-spacing: 0.08em; margin-top: 2px;
+  }
+  .kpi.is-ok .kpi-val { color: var(--ok); }
+  .kpi.is-err .kpi-val { color: var(--err); }
+  .kpi.is-warn .kpi-val { color: var(--warn); }
+  .kpi.is-cyan .kpi-val { color: var(--cyan); }
+
+  /* Pulse Density Bar */
+  .density-strip {
+    margin-top: 10px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: #07080c;
+    border: 1px solid var(--bd-1);
+    display: flex; align-items: center; gap: 12px;
+  }
+  .density-label {
+    font-family: var(--mono); font-size: 10px; color: var(--tx-3);
+    white-space: nowrap; letter-spacing: 0.06em;
+  }
+  .density-bars {
+    flex: 1;
+    height: 24px;
+    display: flex; align-items: flex-end; gap: 3px;
+  }
+  .d-bar {
+    flex: 1;
+    border-radius: 2px 2px 0 0;
+    cursor: pointer;
+    transition: transform 0.15s, opacity 0.2s, filter 0.2s;
+    position: relative;
+    min-width: 6px;
+  }
+  .d-bar:hover { transform: scaleY(1.18); filter: brightness(1.3); }
+  .d-bar.is-dim { opacity: 0.2; }
+  .density-time-span {
+    font-family: var(--mono); font-size: 10px; color: var(--tx-2);
+    white-space: nowrap;
+  }
+
+  /* Filter Toolbar */
+  .tl-toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .filter-group {
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  }
+  .f-pill {
+    font-size: 11.5px; font-family: var(--sans);
+    padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--bd-1);
+    background: rgba(255,255,255,0.03); color: var(--tx-2);
+    cursor: pointer; transition: all 0.18s;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .f-pill:hover { color: var(--tx-1); border-color: var(--bd-2); }
+  .f-pill.active {
+    background: #ffffff; color: #090a0d; border-color: #ffffff; font-weight: 600;
+  }
+  .f-pill .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+  }
+  .f-pill.active .dot { box-shadow: 0 0 0 1px rgba(0,0,0,0.2); }
+
+  .toolbar-right {
+    display: flex; align-items: center; gap: 8px;
+  }
+  .toggle-btn {
+    font-family: var(--mono); font-size: 11px;
+    padding: 4px 10px; border-radius: 6px;
+    border: 1px solid var(--bd-1);
+    background: rgba(255,255,255,0.03); color: var(--tx-2);
+    cursor: pointer; transition: all 0.18s;
+  }
+  .toggle-btn:hover { color: var(--tx-1); border-color: var(--bd-2); }
+  .toggle-btn.active {
+    color: var(--ok);
+    border-color: rgba(52, 211, 153, 0.45);
+    background: rgba(52, 211, 153, 0.1);
+  }
+  .replay-btn {
+    font-family: var(--mono); font-size: 11px;
+    padding: 4px 11px; border-radius: 6px;
+    border: 1px solid var(--bd-2);
+    background: rgba(255,255,255,0.07); color: var(--tx-1);
+    cursor: pointer; transition: all 0.18s;
+  }
+  .replay-btn:hover { background: rgba(255,255,255,0.14); }
+  .replay-btn.is-playing {
+    background: #fff; color: #090a0d; font-weight: 600;
+  }
+
+  /* Main Timeline Canvas */
+  .tl-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 18px 24px 48px;
+    background:
+      radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px),
+      var(--bg-canvas);
+    background-size: 24px 24px, 100% 100%;
+  }
+  .tl-scroll::-webkit-scrollbar { width: 6px; }
+  .tl-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 99px; }
+
+  .tl-stream {
+    position: relative;
+    max-width: 1120px;
+    margin: 0 auto;
+    padding-left: 84px; /* space for timestamp + vertical rail */
+  }
+
+  /* Vertical Rail */
+  .tl-rail {
+    position: absolute;
+    left: 72px;
+    top: 12px;
+    bottom: 12px;
+    width: 1.5px;
+    background: linear-gradient(180deg,
+      rgba(52, 211, 153, 0.55) 0%,
+      rgba(255, 255, 255, 0.14) 22%,
+      rgba(248, 113, 113, 0.35) 52%,
+      rgba(245, 158, 11, 0.35) 75%,
+      rgba(255, 255, 255, 0.08) 100%);
+  }
+
+  /* Time Gap Separator */
+  .tl-gap {
+    position: relative;
+    display: flex; align-items: center; gap: 10px;
+    margin: 14px 0 14px 14px;
+    font-family: var(--mono); font-size: 10.5px; color: var(--tx-3);
+  }
+  .tl-gap::before {
+    content: "";
+    position: absolute;
+    left: -30px; top: 50%; transform: translateY(-50%);
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: var(--bg-canvas);
+    border: 1px dashed rgba(255,255,255,0.25);
+  }
+  .tl-gap-pill {
+    padding: 2px 8px; border-radius: 999px;
+    background: rgba(255,255,255,0.03);
+    border: 1px dashed rgba(255,255,255,0.14);
+    color: var(--tx-2);
+  }
+  .tl-gap-line {
+    flex: 1; height: 1px;
+    background: repeating-linear-gradient(90deg, rgba(255,255,255,0.1) 0 4px, transparent 4px 9px);
+  }
+
+  /* Event Item */
+  .tl-item {
+    position: relative;
+    margin-bottom: 8px;
+    padding-left: 14px;
+    opacity: 1;
+    transform: translateY(0);
+    transition: opacity 0.28s, transform 0.28s;
+  }
+  .tl-item.is-hidden-replay {
+    opacity: 0.12;
+    filter: grayscale(0.8);
+  }
+  .tl-item.is-active-replay .tl-card {
+    border-color: rgba(255,255,255,0.65) !important;
+    box-shadow: 0 0 24px rgba(255,255,255,0.14);
+  }
+
+  /* Left Timestamp */
+  .tl-time {
+    position: absolute;
+    left: -84px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 60px;
+    text-align: right;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--tx-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Node Dot on Rail */
+  .tl-node {
+    position: absolute;
+    left: -17px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 11px; height: 11px;
+    border-radius: 50%;
+    background: var(--bg-canvas);
+    border: 2px solid var(--tx-3);
+    z-index: 2;
+    transition: transform 0.2s, box-shadow 0.2s;
+  }
+  .tl-item:hover .tl-node { transform: translateY(-50%) scale(1.25); }
+
+  .tl-item.kind-merge .tl-node {
+    background: var(--ok); border-color: #a7f3d0;
+    box-shadow: 0 0 12px rgba(52, 211, 153, 0.75);
+  }
+  .tl-item.kind-pass .tl-node {
+    background: #0d2b20; border-color: var(--ok);
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.35);
+  }
+  .tl-item.kind-fail .tl-node {
+    background: var(--err); border-color: #fecaca;
+    border-radius: 3px; transform: translateY(-50%) rotate(45deg);
+    box-shadow: 0 0 12px rgba(248, 113, 113, 0.75);
+  }
+  .tl-item.kind-fallback .tl-node {
+    background: var(--warn); border-color: #fde68a;
+    border-radius: 3px; transform: translateY(-50%) rotate(45deg);
+    box-shadow: 0 0 12px rgba(245, 158, 11, 0.7);
+  }
+  .tl-item.kind-dispatch .tl-node {
+    background: #0c2233; border-color: var(--cyan);
+  }
+  .tl-item.kind-review .tl-node {
+    background: #271f0c; border-color: var(--warn);
+  }
+
+  /* Card Styles (Visual Hierarchy: Milestones vs Routine Handoffs!) */
+  .tl-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 14px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--bd-1);
+    transition: border-color 0.2s, background 0.2s, transform 0.15s;
+    position: relative;
+    overflow: hidden;
+  }
+  .tl-card:hover {
+    background: var(--bg-card-elev);
+    border-color: var(--bd-2);
+  }
+
+  /* Milestone cards stand out clearly */
+  .tl-item.kind-merge .tl-card {
+    background: linear-gradient(90deg, rgba(16, 185, 129, 0.12) 0%, rgba(14, 16, 22, 0.96) 36%);
+    border-color: rgba(52, 211, 153, 0.32);
+    padding: 12px 15px;
+  }
+  .tl-item.kind-merge .tl-card::before,
+  .tl-item.kind-fail .tl-card::before,
+  .tl-item.kind-fallback .tl-card::before {
+    content: "";
+    position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+  }
+  .tl-item.kind-merge .tl-card::before { background: var(--ok); }
+
+  .tl-item.kind-fail .tl-card {
+    background: linear-gradient(90deg, rgba(248, 113, 113, 0.13) 0%, rgba(14, 16, 22, 0.96) 38%);
+    border-color: rgba(248, 113, 113, 0.35);
+    padding: 12px 15px;
+  }
+  .tl-item.kind-fail .tl-card::before { background: var(--err); }
+
+  .tl-item.kind-fallback .tl-card {
+    background: linear-gradient(90deg, rgba(245, 158, 11, 0.13) 0%, rgba(14, 16, 22, 0.96) 40%);
+    border-color: rgba(245, 158, 11, 0.35);
+    padding: 12px 15px;
+  }
+  .tl-item.kind-fallback .tl-card::before { background: var(--warn); }
+
+  /* Routine handoffs are compact & quiet */
+  .tl-item.kind-handoff .tl-card {
+    background: rgba(13, 15, 20, 0.62);
+    border-color: rgba(255,255,255,0.055);
+    padding: 6.5px 13px;
+  }
+
+  .tl-left {
+    display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap;
+  }
+
+  .kind-badge {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+    padding: 2.5px 8px; border-radius: 5px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .kind-badge.b-merge { background: rgba(52,211,153,0.16); color: #6ee7b7; border-color: rgba(52,211,153,0.35); }
+  .kind-badge.b-pass { background: rgba(52,211,153,0.09); color: var(--ok); border-color: rgba(52,211,153,0.22); }
+  .kind-badge.b-fail { background: rgba(248,113,113,0.16); color: #fca5a5; border-color: rgba(248,113,113,0.38); }
+  .kind-badge.b-fallback { background: rgba(245,158,11,0.16); color: #fcd34d; border-color: rgba(245,158,11,0.38); }
+  .kind-badge.b-review { background: rgba(245,158,11,0.09); color: var(--warn); border-color: rgba(245,158,11,0.24); }
+  .kind-badge.b-dispatch { background: rgba(56,189,248,0.12); color: #7dd3fc; border-color: rgba(56,189,248,0.28); }
+  .kind-badge.b-handoff { background: rgba(255,255,255,0.05); color: var(--tx-2); border-color: rgba(255,255,255,0.09); }
+
+  /* Structured Route Chips */
+  .route-chain {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 11.5px;
+  }
+  .actor-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 7px; border-radius: 999px;
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.08);
+    color: var(--tx-1);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .actor-chip:hover {
+    border-color: rgba(255,255,255,0.35);
+    background: rgba(255,255,255,0.1);
+  }
+  .actor-chip.is-active-filter {
+    border-color: var(--cyan);
+    background: rgba(56,189,248,0.14);
+  }
+  .actor-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .route-arrow { color: var(--tx-3); font-size: 11px; }
+
+  .tl-detail {
+    font-size: 12px; color: var(--tx-2);
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .commit-chip {
+    font-family: var(--mono); font-size: 10.5px;
+    padding: 1.5px 6px; border-radius: 4px;
+    background: rgba(52,211,153,0.14); color: #a7f3d0;
+    border: 1px solid rgba(52,211,153,0.3);
+  }
+  .alert-chip {
+    font-family: var(--mono); font-size: 10.5px;
+    padding: 1.5px 6px; border-radius: 4px;
+    background: rgba(245,158,11,0.14); color: #fde68a;
+    border: 1px solid rgba(245,158,11,0.3);
+  }
+
+  .tl-right {
+    display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  }
+  .seq-btn {
+    font-family: var(--mono); font-size: 11px;
+    color: var(--cyan);
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    padding: 2px 7px; border-radius: 5px;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .seq-btn:hover {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: var(--cyan);
+  }
+
+  .active-actor-banner {
+    display: none;
+    align-items: center; justify-content: space-between;
+    max-width: 1120px; margin: 0 auto 12px;
+    padding: 7px 12px; border-radius: 8px;
+    background: rgba(56, 189, 248, 0.09);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    font-family: var(--mono); font-size: 11.5px; color: #bae6fd;
+  }
+  .active-actor-banner.is-visible { display: flex; }
+  .clear-actor-btn {
+    background: transparent; border: 1px solid rgba(255,255,255,0.2);
+    color: #fff; padding: 2px 8px; border-radius: 5px; cursor: pointer;
+    font-size: 11px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand-left">
+      <div class="brand-logo">P</div>
+      <span class="brand-title">Poly Swarm</span>
+      <span class="swarm-pill">竞品权限与工具调用机制调研</span>
+    </div>
+    <nav class="top-tabs">
+      <button class="top-tab">工作台</button>
+      <button class="top-tab active">流程</button>
+      <button class="top-tab">群聊</button>
+      <button class="top-tab">人力</button>
+    </nav>
+    <div style="font-size:11px;color:var(--tx-2);font-family:var(--mono);">只读回看 · sw-aa1b0f88</div>
+  </header>
+
+  <div class="sub-nav">
+    <div class="sub-pills">
+      <button class="sub-pill">协同脉络</button>
+      <button class="sub-pill active">任务时间线</button>
+      <button class="sub-pill">交付物验收</button>
+    </div>
+    <span class="readonly-chip">Mesh Telemetry Style · 交互原型</span>
+  </div>
+
+  <section class="tl-header">
+    <div class="tl-header-top">
+      <div>
+        <span class="tl-eyebrow">EXECUTION TELEMETRY STREAM · 任务调度轨迹</span>
+        <div class="tl-title-row">
+          <h1>任务时间线</h1>
+        </div>
+      </div>
+
+      <div class="tl-kpis">
+        <div class="kpi">
+          <span class="kpi-val" id="kpi-total">18</span>
+          <span class="kpi-lbl">EVENTS</span>
+        </div>
+        <div class="kpi is-ok">
+          <span class="kpi-val">2</span>
+          <span class="kpi-lbl">合并 MERGE</span>
+        </div>
+        <div class="kpi is-ok">
+          <span class="kpi-val">3</span>
+          <span class="kpi-lbl">审校通过</span>
+        </div>
+        <div class="kpi is-err">
+          <span class="kpi-val">1</span>
+          <span class="kpi-lbl">审校打回</span>
+        </div>
+        <div class="kpi is-warn">
+          <span class="kpi-val">1</span>
+          <span class="kpi-lbl">容灾切换</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="density-strip">
+      <span class="density-label">EVENT PULSE</span>
+      <div class="density-bars" id="density-bars"></div>
+      <span class="density-time-span">02:18:48 → 03:03:15 (44m 27s)</span>
+    </div>
+
+    <div class="tl-toolbar">
+      <div class="filter-group" id="filter-group">
+        <button class="f-pill active" data-filter="all">全部 18</button>
+        <button class="f-pill" data-filter="merge"><i class="dot" style="background:var(--ok)"></i>合并 2</button>
+        <button class="f-pill" data-filter="pass"><i class="dot" style="background:#6ee7b7"></i>审校通过 3</button>
+        <button class="f-pill" data-filter="alert"><i class="dot" style="background:var(--err)"></i>打回 / 容灾 2</button>
+        <button class="f-pill" data-filter="dispatch"><i class="dot" style="background:var(--cyan)"></i>派发 / 审校 2</button>
+        <button class="f-pill" data-filter="handoff"><i class="dot" style="background:var(--tx-3)"></i>交接 9</button>
+      </div>
+      <div class="toolbar-right">
+        <button class="toggle-btn" id="btn-milestones">仅看关键里程碑</button>
+        <button class="replay-btn" id="btn-replay">▷ 回放时间线</button>
+      </div>
+    </div>
+  </section>
+
+  <main class="tl-scroll" id="tl-scroll">
+    <div class="active-actor-banner" id="actor-banner">
+      <span id="actor-banner-text">仅看 @lc-engine-cb 相关轨迹</span>
+      <button class="clear-actor-btn" id="btn-clear-actor">清除成员筛选 ×</button>
+    </div>
+    <div class="tl-stream" id="tl-stream">
+      <div class="tl-rail"></div>
+    </div>
+  </main>
+</div>
+
+<script>
+(() => {
+  const ACTOR_COLORS = {
+    "lc-ui-cb": "#38bdf8",
+    "lc-engine-cb": "#34d399",
+    "lc-engine-agy-v": "#a78bfa",
+    "lc-engine-cb-v": "#60a5fa",
+    "lc-ui-codex-v": "#fb923c",
+    "coordinator": "#f59e0b",
+    "repo": "#10b981",
+  };
+
+  // Real events from the user's screenshot (newest first)
+  const EVENTS = [
+    { id: 1, seq: 806, time: "03:03:15", kind: "merge", label: "合并", from: "lc-ui-cb", to: "repo", commit: "0de153f", detail: "合并主干分支", milestone: true },
+    { id: 2, seq: 805, time: "03:03:01", kind: "merge", label: "合并", from: "lc-engine-cb", to: "repo", commit: "e315d9a", detail: "合并主干分支", milestone: true },
+    { id: 3, seq: 804, time: "03:02:24", kind: "handoff", label: "交接", from: "lc-engine-agy-v", to: "coordinator", detail: "[review_pass]" },
+    { id: 4, seq: 804, time: "03:02:24", kind: "pass", label: "审校通过", from: "lc-engine-agy-v", to: "lc-engine-cb", detail: "独立审校通过", milestone: true },
+    { id: 5, seq: 803, time: "03:01:13", kind: "handoff", label: "交接", from: "coordinator", to: "lc-engine-agy-v", detail: "同步最新提交" },
+    { id: 6, seq: 802, time: "03:00:02", kind: "handoff", label: "交接", from: "lc-engine-cb", to: "coordinator", detail: "修复完成汇报" },
+    { id: 7, seq: 801, time: "02:56:34", kind: "fail", label: "审校打回", from: "lc-engine-agy-v", to: "lc-engine-cb", detail: "发现边界问题，打回返工", milestone: true, gapAfter: "+12m 03s · 等待审校与修复" },
+    { id: 8, seq: null, time: "02:44:31", kind: "review", label: "审校", from: "lc-engine-agy-v", to: "lc-engine-cb", detail: "只读审校启动" },
+    { id: 9, seq: 799, time: "02:44:31", kind: "dispatch", label: "派发", from: "coordinator", to: "lc-engine-agy-v", detail: "verifier (agy/gemini-4-hydrogen-xhigh)", milestone: true },
+    { id: 10, seq: 797, time: "02:44:05", kind: "handoff", label: "交接", from: "coordinator", to: "lc-engine-cb-v", detail: "上下文交接" },
+    { id: 11, seq: 796, time: "02:42:48", kind: "handoff", label: "交接", from: "lc-engine-cb", to: "coordinator", detail: "阶段汇报", gapAfter: "+16m 33s · 容灾后重跑执行" },
+    { id: 12, seq: 795, time: "02:26:15", kind: "fallback", label: "容灾切换", from: "lc-engine-cb", to: "lc-engine-cb", alert: "codebuddy → codex (quota_exhausted)", detail: "自动降级接管", milestone: true, gapAfter: "+7m 06s" },
+    { id: 13, seq: 794, time: "02:19:09", kind: "handoff", label: "交接", from: "lc-ui-codex-v", to: "coordinator", detail: "[review_pass]" },
+    { id: 14, seq: 794, time: "02:19:09", kind: "pass", label: "审校通过", from: "lc-ui-codex-v", to: "lc-ui-cb", detail: "独立审校通过", milestone: true },
+    { id: 15, seq: 793, time: "02:18:49", kind: "handoff", label: "交接", from: "coordinator", to: "lc-ui-codex-v", detail: "触发复审" },
+    { id: 16, seq: 792, time: "02:18:48", kind: "handoff", label: "交接", from: "lc-ui-codex-v", to: "coordinator", detail: "[review_pass]" },
+    { id: 17, seq: 792, time: "02:18:48", kind: "pass", label: "审校通过", from: "lc-ui-codex-v", to: "lc-ui-cb", detail: "独立审校通过", milestone: true },
+    { id: 18, seq: 791, time: "02:18:48", kind: "handoff", label: "交接", from: "lc-ui-codex-v", to: "coordinator", detail: "[review_pass]" },
+  ];
+
+  let filterKind = "all";
+  let milestonesOnly = false;
+  let actorFilter = null;
+  let replayTimer = null;
+  let replayIndex = null; // chronological index from oldest to newest
+
+  const streamEl = document.getElementById("tl-stream");
+  const densityEl = document.getElementById("density-bars");
+  const actorBanner = document.getElementById("actor-banner");
+  const actorBannerText = document.getElementById("actor-banner-text");
+  const btnMilestones = document.getElementById("btn-milestones");
+  const btnReplay = document.getElementById("btn-replay");
+  const kpiTotal = document.getElementById("kpi-total");
+
+  function colorForKind(kind) {
+    if (kind === "merge" || kind === "pass") return "#34d399";
+    if (kind === "fail") return "#f87171";
+    if (kind === "fallback" || kind === "review") return "#f59e0b";
+    if (kind === "dispatch") return "#38bdf8";
+    return "#4b5563";
+  }
+
+  function badgeClass(kind) {
+    return `b-${kind}`;
+  }
+
+  function matchesFilter(ev) {
+    if (milestonesOnly && !ev.milestone) return false;
+    if (actorFilter && ev.from !== actorFilter && ev.to !== actorFilter) return false;
+    if (filterKind === "all") return true;
+    if (filterKind === "alert") return ev.kind === "fail" || ev.kind === "fallback";
+    if (filterKind === "dispatch") return ev.kind === "dispatch" || ev.kind === "review";
+    return ev.kind === filterKind;
+  }
+
+  function renderDensity() {
+    // Chronological left -> right
+    const chrono = [...EVENTS].reverse();
+    densityEl.innerHTML = chrono.map((ev) => {
+      const h = ev.kind === "merge" || ev.kind === "fail" || ev.kind === "fallback" ? 22
+        : ev.kind === "pass" || ev.kind === "dispatch" ? 16 : 9;
+      const active = matchesFilter(ev);
+      return `<div class="d-bar ${active ? "" : "is-dim"}" data-jump-id="${ev.id}" style="height:${h}px;background:${colorForKind(ev.kind)}" title="${ev.time} · ${ev.label} · ${ev.from} → ${ev.to}"></div>`;
+    }).join("");
+
+    densityEl.querySelectorAll(".d-bar").forEach((bar) => {
+      bar.addEventListener("click", () => {
+        const id = Number(bar.dataset.jumpId);
+        const target = streamEl.querySelector(`.tl-item[data-id="${id}"]`);
+        if (target) {
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+          target.classList.add("is-active-replay");
+          setTimeout(() => target.classList.remove("is-active-replay"), 1200);
+        }
+      });
+    });
+  }
+
+  function renderTimeline() {
+    const visible = EVENTS.filter(matchesFilter);
+    kpiTotal.textContent = String(visible.length);
+    actorBanner.classList.toggle("is-visible", Boolean(actorFilter));
+    if (actorFilter) actorBannerText.textContent = `当前聚焦成员：${actorFilter}（共 ${visible.length} 条相关记录）`;
+
+    const chronoIds = [...visible].reverse().map((e) => e.id);
+    const revealedSet = replayIndex === null
+      ? null
+      : new Set(chronoIds.slice(0, replayIndex));
+    const currentReplayId = replayIndex !== null && replayIndex > 0 ? chronoIds[replayIndex - 1] : null;
+
+    let html = `<div class="tl-rail"></div>`;
+    visible.forEach((ev) => {
+      const hidden = revealedSet && !revealedSet.has(ev.id);
+      const activeReplay = currentReplayId === ev.id;
+      const fromColor = ACTOR_COLORS[ev.from] || "#9ca3af";
+      const toColor = ACTOR_COLORS[ev.to] || "#9ca3af";
+
+      html += `
+        <article class="tl-item kind-${ev.kind} ${hidden ? "is-hidden-replay" : ""} ${activeReplay ? "is-active-replay" : ""}" data-id="${ev.id}">
+          <time class="tl-time">${ev.time}</time>
+          <span class="tl-node" aria-hidden="true"></span>
+          <div class="tl-card">
+            <div class="tl-left">
+              <span class="kind-badge ${badgeClass(ev.kind)}">${ev.label}</span>
+              <span class="route-chain">
+                <button type="button" class="actor-chip ${actorFilter === ev.from ? "is-active-filter" : ""}" data-actor="${ev.from}">
+                  <i class="actor-dot" style="background:${fromColor}"></i>${ev.from}
+                </button>
+                <span class="route-arrow">→</span>
+                <button type="button" class="actor-chip ${actorFilter === ev.to ? "is-active-filter" : ""}" data-actor="${ev.to}">
+                  <i class="actor-dot" style="background:${toColor}"></i>${ev.to}
+                </button>
+              </span>
+              <span class="tl-detail">
+                ${ev.commit ? `<span class="commit-chip">${ev.commit}</span>` : ""}
+                ${ev.alert ? `<span class="alert-chip">${ev.alert}</span>` : ""}
+                <span>${ev.detail}</span>
+              </span>
+            </div>
+            <div class="tl-right">
+              ${ev.seq ? `<button type="button" class="seq-btn" title="定位到群聊 #${ev.seq}">#${ev.seq} ↗</button>` : ""}
+            </div>
+          </div>
+        </article>
+      `;
+
+      if (ev.gapAfter && !milestonesOnly && filterKind === "all" && !actorFilter) {
+        html += `
+          <div class="tl-gap">
+            <span class="tl-gap-pill">${ev.gapAfter}</span>
+            <span class="tl-gap-line"></span>
+          </div>
+        `;
+      }
+    });
+
+    streamEl.innerHTML = html;
+    streamEl.querySelectorAll("[data-actor]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const a = btn.dataset.actor;
+        actorFilter = actorFilter === a ? null : a;
+        stopReplay();
+        renderAll();
+      });
+    });
+
+    if (currentReplayId) {
+      streamEl.querySelector(`.tl-item[data-id="${currentReplayId}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  function stopReplay() {
+    if (replayTimer) clearInterval(replayTimer);
+    replayTimer = null;
+    replayIndex = null;
+    btnReplay.classList.remove("is-playing");
+    btnReplay.textContent = "▷ 回放时间线";
+  }
+
+  btnReplay.addEventListener("click", () => {
+    if (replayTimer) {
+      stopReplay();
+      renderTimeline();
+      return;
+    }
+    const total = EVENTS.filter(matchesFilter).length;
+    if (!total) return;
+    replayIndex = 1;
+    btnReplay.classList.add("is-playing");
+    btnReplay.textContent = "Ⅱ 停止回放";
+    renderTimeline();
+    replayTimer = setInterval(() => {
+      replayIndex++;
+      if (replayIndex > total) {
+        stopReplay();
+      }
+      renderTimeline();
+    }, 520);
+  });
+
+  document.getElementById("filter-group").addEventListener("click", (e) => {
+    const btn = e.target.closest(".f-pill");
+    if (!btn) return;
+    filterKind = btn.dataset.filter;
+    document.querySelectorAll(".f-pill").forEach((b) => b.classList.toggle("active", b === btn));
+    stopReplay();
+    renderAll();
+  });
+
+  btnMilestones.addEventListener("click", () => {
+    milestonesOnly = !milestonesOnly;
+    btnMilestones.classList.toggle("active", milestonesOnly);
+    stopReplay();
+    renderAll();
+  });
+
+  document.getElementById("btn-clear-actor").addEventListener("click", () => {
+    actorFilter = null;
+    stopReplay();
+    renderAll();
+  });
+
+  function renderAll() {
+    renderDensity();
+    renderTimeline();
+  }
+
+  renderAll();
+})();
+</script>
+</body>
+</html>

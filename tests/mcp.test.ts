@@ -15,7 +15,9 @@ import { PolySwarmEngine } from "../src/core/engine.js";
 import { fetchHostConversationMeta } from "../src/core/host_conversations.js";
 import { runGit, WorkspaceManager } from "../src/core/worktree.js";
 import { startDashboardHttpServer } from "../src/server/http.js";
-import type { AgyCompanyView, BackendModelOption, BoardMessage, CandidateEvaluation, DashboardSnapshot, StaffRosterMember, TeamAttachResult, TeamSummary, UiPreferencesRecord } from "../src/shared/types.js";
+import { createPolySwarmMcpServer, INLINE_APP_URI } from "../src/server/mcp.js";
+import { STAFF_SCHEDULE_SCHEMA, staffScheduleFingerprint, staffScheduleKey, type StaffScheduleReceipt } from "../src/core/staff_scheduler.js";
+import type { AgyCompanyView, BackendModelOption, BoardMessage, CandidateEvaluation, DashboardSnapshot, StaffRosterMember, TeamAttachResult, TeamSummary, ToolApprovalRecord, UiPreferencesRecord } from "../src/shared/types.js";
 
 const tmpDirs: string[] = [];
 
@@ -247,6 +249,9 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     assert.equal(expanded.structuredContent?.swarm?.id, aId);
     assert.equal(expanded.structuredContent?.surface, "workbench");
     assert.equal((await call("poly_swarm_dispatch", { conversation_id: "chat-b", swarm_id: aId })).isError, true);
+    const schedule = { task: "read", strategy: "economy", brief: "Review the local fixture", preview: true };
+    assert.equal((await call("poly_swarm_schedule", { conversation_id: "chat-b", swarm_id: aId, schedule })).isError, true);
+    assert.equal((await call("poly_swarm_schedule", { conversation_id: "chat-b", swarm_id: bId, schedule })).isError, undefined);
     assert.equal((await call("poly_swarm_open", { conversation_id: "chat-b", swarm_id: aId })).structuredContent?.swarm?.id, aId);
     assert.equal((await call("poly_swarm_open", { conversation_id: "chat-b" })).structuredContent?.swarm?.id, bId);
     assert.equal((await call("poly_swarm_open", { conversation_id: "other", repo_root: repo, auto_select: true })).structuredContent?.swarm, null);
@@ -428,6 +433,15 @@ if (process.argv[2] === "app-server") {
       assert.equal(dispatchMeta?.["com.google.antigravity/ui"], undefined);
       assert.equal(dispatchMeta?.["openai/ui"]?.preferredModelDisplayMode, "inline");
 
+      const scheduleMeta = byName.get("poly_swarm_schedule")?._meta as
+        | {
+            ui?: { resourceUri?: string };
+            "openai/ui"?: { preferredModelDisplayMode?: string };
+          }
+        | undefined;
+      assert.equal(scheduleMeta?.ui?.resourceUri, INLINE_APP_URI);
+      assert.equal(scheduleMeta?.["openai/ui"]?.preferredModelDisplayMode, "inline");
+
       const swarmControlMeta = byName.get("poly_swarm")?._meta as
         | { ui?: { resourceUri?: string } }
         | undefined;
@@ -435,6 +449,7 @@ if (process.argv[2] === "app-server") {
 
       for (const appTool of [
         "app_get_dashboard",
+        "app_respond_approval",
         "app_team_action",
         "app_preferences",
         "app_focus_worker",
@@ -502,7 +517,7 @@ if (process.argv[2] === "app-server") {
         `Expected disabled wording in:\n${backendsText}`,
       );
       const health = backendsCall.structuredContent?.backends ?? [];
-      assert.equal(health.length, 8);
+      assert.equal(health.length, REAL_BACKEND_IDS.length);
       const installedIds = health.filter((b) => b.installed === 1).map((b) => b.backend);
       for (const expectedInstalled of ["agy", "cursor", "grok", "opencode", "trae"]) {
         assert.ok(
@@ -529,7 +544,7 @@ if (process.argv[2] === "app-server") {
       };
       assert.notEqual(openEmptyRes.isError, true);
       assert.equal(openEmptyRes.structuredContent?.swarm, null);
-      assert.equal(openEmptyRes.structuredContent?.backends?.length, 8);
+      assert.equal(openEmptyRes.structuredContent?.backends?.length, REAL_BACKEND_IDS.length);
       assert.equal(openEmptyRes.structuredContent?.ui_focus?.tab, "detail");
 
       // The SDK exposes the JSON-RPC request's _meta in the tool callback.
@@ -769,7 +784,7 @@ if (process.argv[2] === "app-server") {
               role: "author",
               backend: "mock",
               workspace_mode: "inherit",
-              brief: '[MOCK:{"text":"hi"}]',
+              brief: { objective: "Locate the broken receipt", evidence: "Observed update", deliverable: '[MOCK:{"text":"hi"}]', constraints: "Read fixture only" },
             },
           ],
         },
@@ -791,6 +806,23 @@ if (process.argv[2] === "app-server") {
       if (wSlim.latest_turn) {
         assert.equal(wSlim.latest_turn.output_text, null);
       }
+
+      const board = await client.request("tools/call", {
+        name: "poly_board_read", arguments: { swarm_id: swId, limit: 200 },
+      }) as { structuredContent?: { messages?: Array<{ text: string }> } };
+      assert.ok(board.structuredContent?.messages?.some(m =>
+        m.text.startsWith("@w-slim Locate the broken receipt\n\n依据：Observed update") && m.text.endsWith("范围与权限：Read fixture only")));
+
+      const followUp = (await client.request("tools/call", { name: "poly_board_post", arguments: {
+        swarm_id: swId, text: { recipient: "w-slim", objective: "Check the same receipt", deliverable: "Report the evidence" },
+      } })) as { isError?: boolean; structuredContent?: { message: { tag: string; text: string }; woken: string[] } };
+      assert.notEqual(followUp.isError, true);
+      assert.equal(followUp.structuredContent?.message.tag, "brief");
+      assert.match(followUp.structuredContent!.message.text, /^@w-slim Check the same receipt/);
+      const ambiguous = (await client.request("tools/call", { name: "poly_board_post", arguments: {
+        swarm_id: swId, text: { recipient: "w-slim", objective: "Ask @all to review", deliverable: "Report" },
+      } })) as {isError?:boolean};
+      assert.equal(ambiguous.isError, true);
 
       const appDashRes = (await client.request("tools/call", {
         name: "app_get_dashboard",
@@ -1471,4 +1503,767 @@ if (process.argv[2] === "app-server") {
       db.close();
     }
   });
+
+  it("requires the UI action token and this server's Origin port to approve a tool call", async () => {
+    const dataDir = makeTempDir("poly-http-approval-");
+    const configPath = path.join(dataDir, "backends.json");
+    fs.writeFileSync(configPath, JSON.stringify({
+      backends: Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
+    }));
+    const db = new PolySwarmDB(dataDir);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(configPath) });
+    const server = startDashboardHttpServer(engine, 0);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("listening", resolve);
+        server.once("error", reject);
+      });
+      const port = (server.address() as AddressInfo).port;
+      const swarm = await engine.createSwarm({ title: "HTTP approval", repo_root: dataDir });
+      const turn = db.createTurn({
+        swarm_id: swarm.id,
+        worker_name: "dev",
+        backend: "mock",
+        mode: "write",
+        prompt_preview: "await approval",
+        owner_instance_id: engine.instanceId,
+      });
+      const pending = engine.approvals.requestApproval({
+        swarmId: swarm.id,
+        workerName: "dev",
+        turnId: turn.id,
+        ownerInstanceId: engine.instanceId,
+        backend: "mock",
+        protocol: "app_server",
+        connectionId: "http-conn",
+        mode: "write",
+        workspacePath: dataDir,
+        sessionId: null,
+        remainingTurnMs: 60_000,
+      }, {
+        rpcId: 7,
+        connectionId: "http-conn",
+        actionKind: "write",
+        title: "Edit app.ts",
+        preview: "patch",
+        options: [
+          { option_id: "allow-once", label: "Allow once", kind: "allow_once" },
+          { option_id: "reject-once", label: "Reject", kind: "reject_once" },
+        ],
+      });
+      await new Promise<void>((resolve, reject) => {
+        const start = Date.now();
+        const tick = () => {
+          if (db.listSwarmApprovals(swarm.id, { status: "pending" }).length === 1) resolve();
+          else if (Date.now() - start > 2000) reject(new Error("approval was not pending"));
+          else setTimeout(tick, 15);
+        };
+        tick();
+      });
+      const approvalId = db.listSwarmApprovals(swarm.id, { status: "pending" })[0]!.id;
+      const send = (headers: Record<string, string>, body: Record<string, unknown>) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port,
+          method: "POST",
+          path: "/api/approvals/respond",
+          headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json", ...headers },
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify(body));
+      });
+      const baseBody = { swarm_id: swarm.id, approval_id: approvalId, decision: "allow_once" };
+      const token = engine.getUiActionToken();
+      const sameOrigin = { Origin: `http://127.0.0.1:${port}` };
+      assert.equal((await send(sameOrigin, { swarm_id: swarm.id, approval_id: approvalId, decision: "always", action_token: token })).status, 400);
+      const missingOrigin = await send({}, { ...baseBody, action_token: token });
+      assert.equal(missingOrigin.status, 403);
+      assert.match(missingOrigin.body, /origin/i);
+      assert.equal(db.getToolApproval(approvalId)?.status, "pending");
+      const expiredId = "appr-expired";
+      db.insertToolApproval({
+        id: expiredId,
+        swarm_id: swarm.id,
+        worker_name: "dev",
+        turn_id: turn.id,
+        owner_instance_id: engine.instanceId,
+        backend: "mock",
+        protocol: "app_server",
+        connection_id: "http-conn",
+        rpc_id_json: "9",
+        session_id: null,
+        vendor_turn_id: null,
+        tool_call_id: null,
+        mode: "write",
+        action_kind: "write",
+        title: "Expired edit",
+        preview: "stale",
+        action_fingerprint: "expired",
+        options_json: JSON.stringify([
+          { option_id: "allow-once", label: "Allow once", kind: "allow_once" },
+          { option_id: "reject-once", label: "Reject", kind: "reject_once" },
+        ]),
+        status: "pending",
+        decision: null,
+        decision_source: null,
+        reason_code: null,
+        selected_option_id: null,
+        created_at: Date.now() - 10_000,
+        expires_at: Date.now() - 1000,
+        resolved_at: null,
+        delivery_status: "pending",
+      } satisfies ToolApprovalRecord);
+      const expired = await send(
+        { Origin: `http://127.0.0.1:${port}` },
+        { swarm_id: swarm.id, approval_id: expiredId, decision: "allow_once", action_token: token },
+      );
+      assert.equal(expired.status, 409);
+      assert.match(expired.body, /expired/i);
+      assert.equal((await send({}, baseBody)).status, 403);
+      assert.equal((await send(sameOrigin, { ...baseBody, action_token: "wrong-token" })).status, 403);
+      assert.equal((await send(
+        { Origin: "http://127.0.0.1:9999" },
+        { ...baseBody, action_token: engine.getUiActionToken() },
+      )).status, 403);
+      const localhostToken = await send(
+        { Origin: `http://localhost:${port}` },
+        { ...baseBody, action_token: "wrong-token" },
+      );
+      assert.equal(localhostToken.status, 403);
+      assert.doesNotMatch(localhostToken.body, /origin/i);
+      const httpsOrigin = await send(
+        { Origin: `https://127.0.0.1:${port}` },
+        { ...baseBody, action_token: token },
+      );
+      assert.equal(httpsOrigin.status, 403);
+      assert.match(httpsOrigin.body, /origin/i);
+      assert.equal(db.getToolApproval(approvalId)?.status, "pending");
+      const ok = await send(
+        { Origin: `http://127.0.0.1:${port}` },
+        { ...baseBody, action_token: engine.getUiActionToken() },
+      );
+      assert.equal(ok.status, 200);
+      const payload = JSON.parse(ok.body) as { ok: boolean; approval: { decision: string; id: string } };
+      assert.equal(payload.ok, true);
+      assert.equal(payload.approval.id, approvalId);
+      assert.equal(payload.approval.decision, "allow_once");
+      const resolution = await pending;
+      assert.equal(resolution.decision, "allow_once");
+      assert.equal(resolution.selectedOptionId, "allow-once");
+      const conflict = await send(
+        { Origin: `http://127.0.0.1:${port}` },
+        { swarm_id: swarm.id, approval_id: approvalId, decision: "reject_once", action_token: token },
+      );
+      assert.equal(conflict.status, 409);
+      assert.match(conflict.body, /already resolved/i);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("hides approval text, action tokens, and takeover commands from model tools", async () => {
+    const dataDir = makeTempDir("poly-mcp-redact-");
+    const repo = makeTempDir("poly-mcp-repo-");
+    await runGit(repo, ["init", "-b", "main"]);
+    await runGit(repo, ["config", "user.name", "Poly Test"]);
+    await runGit(repo, ["config", "user.email", "poly@example.com"]);
+    fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+    await runGit(repo, ["add", "-A"]);
+    await runGit(repo, ["commit", "-m", "init"]);
+    const configPath = path.join(dataDir, "backends.json");
+    fs.writeFileSync(configPath, JSON.stringify({
+      backends: Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
+    }));
+    const client = new StdioMcpClient(path.resolve("dist/server.mjs"), dataDir, configPath);
+    try {
+      await client.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      });
+      client.notify("notifications/initialized");
+      const call = async (name: string, args: Record<string, unknown>) => client.request("tools/call", {
+        name,
+        arguments: args,
+      }) as Promise<{ isError?: boolean; structuredContent?: Record<string, unknown> }>;
+      const created = await call("poly_swarm", { action: "create", title: "Redacted", repo_root: repo });
+      assert.notEqual(created.isError, true);
+      const swarmId = (created.structuredContent?.swarm as { id?: string } | undefined)?.id;
+      assert.ok(swarmId);
+      assert.equal(JSON.stringify(created.structuredContent).includes("ui_action_token"), false);
+      const added = await call("poly_swarm", {
+        action: "add",
+        swarm_id: swarmId,
+        name: "dev",
+        backend: "mock",
+        role: "author",
+        brief: '[MOCK:{"text":"hello","sessionId":"ses-redact"}]',
+      });
+      assert.notEqual(added.isError, true);
+      const status = await call("poly_swarm", { action: "status", swarm_id: swarmId });
+      assert.notEqual(status.isError, true);
+      const statusJson = JSON.stringify(status.structuredContent);
+      assert.equal(statusJson.includes("ui_action_token"), false);
+      assert.equal(statusJson.includes("pending_approvals"), false);
+      assert.equal(statusJson.includes("takeover"), false);
+      assert.equal(Object.hasOwn(status.structuredContent ?? {}, "ui_action_token"), false);
+      const workers = status.structuredContent?.workers as Array<{ name?: string; takeover?: unknown }> | undefined;
+      assert.equal(workers?.find((worker) => worker.name === "dev")?.takeover, undefined);
+      const inspect = await call("poly_worker_inspect", { swarm_id: swarmId, name: "dev", include: "summary" });
+      assert.notEqual(inspect.isError, true);
+      const inspected = inspect.structuredContent?.worker as { takeover?: unknown; name?: string } | undefined;
+      assert.equal(inspected?.name, "dev");
+      assert.equal(inspected?.takeover, undefined);
+      assert.equal(JSON.stringify(inspect.structuredContent).includes("takeover"), false);
+      const app = await call("app_get_dashboard", { swarm_id: swarmId });
+      assert.equal(typeof app.structuredContent?.ui_action_token, "string");
+      assert.ok(Array.isArray(app.structuredContent?.pending_approvals));
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("hides nested workbench fields from model team actions", async () => {
+    const dataDir = makeTempDir("poly-mcp-team-redact-");
+    const repo = makeTempDir("poly-mcp-team-repo-");
+    await runGit(repo, ["init", "-b", "main"]);
+    await runGit(repo, ["config", "user.name", "Poly Test"]);
+    await runGit(repo, ["config", "user.email", "poly@example.com"]);
+    fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+    await runGit(repo, ["add", "-A"]);
+    await runGit(repo, ["commit", "-m", "init"]);
+    const configPath = path.join(dataDir, "backends.json");
+    fs.writeFileSync(configPath, JSON.stringify({
+      backends: Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
+    }));
+    const client = new StdioMcpClient(path.resolve("dist/server.mjs"), dataDir, configPath);
+    try {
+      await client.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      });
+      client.notify("notifications/initialized");
+      const call = async (name: string, args: Record<string, unknown>) => client.request("tools/call", {
+        name,
+        arguments: args,
+      }) as Promise<{ isError?: boolean; structuredContent?: Record<string, unknown> }>;
+      const created = await call("poly_swarm", { action: "create", title: "Team redact", repo_root: repo });
+      assert.notEqual(created.isError, true);
+      const swarmId = (created.structuredContent?.swarm as { id?: string } | undefined)?.id;
+      const teamId = (created.structuredContent?.team as { id?: string } | undefined)?.id;
+      assert.ok(swarmId);
+      assert.ok(teamId);
+      const added = await call("poly_swarm", {
+        action: "add",
+        swarm_id: swarmId,
+        name: "dev",
+        backend: "mock",
+        role: "author",
+        brief: '[MOCK:{"text":"hello","sessionId":"ses-team"}]',
+      });
+      assert.notEqual(added.isError, true);
+      const appAttach = await call("app_team_action", { action: "attach", team_id: teamId, swarm_id: swarmId });
+      assert.notEqual(appAttach.isError, true);
+      const appSnapshot = appAttach.structuredContent?.snapshot as {
+        ui_action_token?: unknown;
+        pending_approvals?: unknown;
+        workers?: Array<{ name?: string; takeover?: unknown }>;
+      } | undefined;
+      const appWorker = appSnapshot?.workers?.find((worker) => worker.name === "dev");
+      assert.equal(typeof appSnapshot?.ui_action_token, "string");
+      assert.ok(Array.isArray(appSnapshot?.pending_approvals));
+      assert.equal(typeof appWorker?.takeover, "object");
+      const leaked = (value: unknown) => {
+        const json = JSON.stringify(value);
+        return json.includes("ui_action_token") || json.includes("pending_approvals") || json.includes("takeover");
+      };
+      for (const args of [
+        { action: "attach", team_id: teamId, swarm_id: swarmId },
+        { action: "reopen", swarm_id: swarmId },
+        { action: "new_wave", team_id: teamId, title: "Next wave" },
+      ]) {
+        const result = await call("poly_swarm", args);
+        assert.notEqual(result.isError, true, args.action);
+        const snapshot = result.structuredContent?.snapshot as {
+          workers?: Array<{ name?: string; takeover?: unknown }>;
+        } | undefined;
+        assert.ok(snapshot, args.action);
+        assert.equal(leaked(result.structuredContent), false, args.action);
+        assert.equal(snapshot.workers?.some((worker) => Object.hasOwn(worker, "takeover")), false);
+        if (args.action !== "new_wave") {
+          assert.equal(snapshot.workers?.some((worker) => worker.name === "dev"), true, args.action);
+        }
+      }
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+it("keeps company and custom-agent paths, tokens, and env values out of model-visible tools", async () => {
+  const dataDir = makeTempDir("poly-mcp-companies-");
+  const config = path.join(dataDir, "backends.json");
+  fs.writeFileSync(config, JSON.stringify({}), "utf8");
+  const profileDir = path.join(dataDir, "profile-x");
+  fs.mkdirSync(profileDir);
+  const envFile = path.join(dataDir, "company.env");
+  fs.writeFileSync(envFile, "API_KEY=secret-value\n", { mode: 0o600 });
+  fs.chmodSync(envFile, 0o600);
+  const client = new StdioMcpClient(path.resolve("dist/server.mjs"), dataDir, config);
+  try {
+    await client.request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "companies-test", version: "1" },
+    });
+    client.notify("notifications/initialized");
+    const call = async (name: string, args: Record<string, unknown> = {}) =>
+      await client.request("tools/call", { name, arguments: args }) as {
+        isError?: boolean;
+        content: { text?: string }[];
+        structuredContent?: {
+          companies?: Array<Record<string, unknown>>;
+          custom_agents?: Array<{
+            id: string;
+            label: string;
+            command_basename: string;
+            args_count: number;
+            env_keys: string[];
+          }>;
+          ui_action_token?: unknown;
+        };
+      };
+
+    const upsert = await call("app_companies", {
+      op: "upsert",
+      company: {
+        id: "mcp-company", backend: "claude-code", name: "MCP Co",
+        profile_dir: profileDir, env_file: envFile,
+      },
+    });
+    assert.notEqual(upsert.isError, true, upsert.content[0]?.text);
+    const company = upsert.structuredContent?.companies?.[0];
+    assert.equal(company?.profile_hint, "profile-x");
+    assert.equal(Object.hasOwn(company ?? {}, "profile_dir"), false);
+    assert.equal(Object.hasOwn(company ?? {}, "env_file"), false);
+    assert.equal(JSON.stringify(upsert).includes(profileDir), false);
+    assert.equal(JSON.stringify(upsert).includes("secret-value"), false);
+
+    // Renaming through the app tool must keep the stored isolation paths.
+    const renamed = await call("app_companies", {
+      op: "update", id: "mcp-company", config: { name: "MCP Co Renamed" },
+    });
+    assert.notEqual(renamed.isError, true, renamed.content[0]?.text);
+    const renamedCompany = renamed.structuredContent?.companies?.[0];
+    assert.equal(renamedCompany?.name, "MCP Co Renamed");
+    assert.equal(renamedCompany?.has_profile_dir, true);
+    assert.equal(renamedCompany?.has_env_file, true);
+
+    const agent = await call("app_custom_agents", {
+      op: "upsert",
+      agent: {
+        id: "custom:secret-agent", label: "Secret Agent",
+        command: "/usr/local/bin/secret-agent", args: ["--stdio"], env: { AGENT_KEY: "agent-secret" },
+      },
+    });
+    assert.notEqual(agent.isError, true, agent.content[0]?.text);
+    assert.deepEqual(agent.structuredContent?.custom_agents?.[0]?.env_keys, ["AGENT_KEY"]);
+    assert.equal(JSON.stringify(agent).includes("agent-secret"), false);
+
+    // A label-only update must not drop the absolute command, args, or env keys.
+    const relabeled = await call("app_custom_agents", {
+      op: "update", id: "custom:secret-agent", agent: { label: "Renamed Agent" },
+    });
+    assert.notEqual(relabeled.isError, true, relabeled.content[0]?.text);
+    const agentSummary = relabeled.structuredContent?.custom_agents?.[0];
+    assert.equal(agentSummary?.label, "Renamed Agent");
+    assert.equal(agentSummary?.command_basename, "secret-agent");
+    assert.equal(agentSummary?.args_count, 1);
+    assert.deepEqual(agentSummary?.env_keys, ["AGENT_KEY"]);
+    assert.equal(JSON.stringify(relabeled).includes("agent-secret"), false);
+    assert.equal(JSON.stringify(relabeled).includes("/usr/local/bin"), false);
+
+    const listed = await call("poly_swarm", { action: "companies" });
+    assert.notEqual(listed.isError, true, listed.content[0]?.text);
+    assert.deepEqual(Object.keys(listed.structuredContent?.companies?.[0] ?? {}).sort(), [
+      "backend", "default_effort", "default_model", "id", "name", "status",
+    ]);
+    const modelJson = JSON.stringify(listed);
+    assert.equal(modelJson.includes(profileDir), false);
+    assert.equal(modelJson.includes("secret-value"), false);
+    assert.equal(modelJson.includes("ui_action_token"), false);
+    assert.equal(modelJson.includes("pending_approvals"), false);
+
+    const dash = await call("app_get_dashboard", { surface: "global", auto_select: false });
+    assert.equal(dash.structuredContent?.companies?.length, 1);
+    assert.deepEqual(dash.structuredContent?.custom_agents?.[0]?.env_keys, ["AGENT_KEY"]);
+    assert.equal(typeof dash.structuredContent?.ui_action_token, "string");
+  } finally {
+    await client.close();
+  }
+});
+
+it("includes staff employee display names in WorkerSummary and MCP receipts while keeping seat aliases", async () => {
+  const dataDir = makeTempDir("poly-mcp-staff-display-");
+  const repo = makeTempDir("poly-mcp-staff-repo-");
+  await runGit(repo, ["init", "-b", "main"]);
+  await runGit(repo, ["config", "user.name", "Poly Test"]);
+  await runGit(repo, ["config", "user.email", "poly@example.com"]);
+  fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+  await runGit(repo, ["add", "-A"]);
+  await runGit(repo, ["commit", "-m", "init"]);
+  const fakeCli = path.join(dataDir, "fake-cli");
+  fs.writeFileSync(fakeCli, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const configPath = path.join(dataDir, "backends.json");
+  fs.writeFileSync(configPath, JSON.stringify({
+    backends: {
+      ...Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
+      codex: { enabled: true, command: fakeCli, defaultModel: "gpt-6.2-sol" },
+    },
+  }));
+  const client = new StdioMcpClient(path.resolve("dist/server.mjs"), dataDir, configPath);
+  try {
+    await client.request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "staff-display-test", version: "1" },
+    });
+    client.notify("notifications/initialized");
+    const call = async (name: string, args: Record<string, unknown> = {}) =>
+      await client.request("tools/call", { name, arguments: args }) as {
+        isError?: boolean;
+        content: { text?: string }[];
+        structuredContent?: Record<string, unknown>;
+      };
+
+    const upserted = await call("app_staff_roster", {
+      op: "upsert",
+      member: {
+        id: "staff-lin",
+        name: "林晓晓",
+        title: "全栈开发",
+        avatar: "mia",
+        backend: "codex",
+        role: "author",
+        capability: "author",
+      },
+    });
+    assert.notEqual(upserted.isError, true, upserted.content[0]?.text);
+
+    const created = await call("poly_swarm", { action: "create", title: "Staff display test", repo_root: repo });
+    assert.notEqual(created.isError, true, created.content[0]?.text);
+    const swarmId = (created.structuredContent?.swarm as { id?: string } | undefined)?.id;
+    assert.ok(swarmId);
+
+    const dispatched = await call("poly_swarm_dispatch", {
+      swarm_id: swarmId,
+      workers: [
+        {
+          name: "coder",
+          staff_id: "staff-lin",
+          role: "author",
+          brief: "Implement feature",
+        },
+      ],
+    });
+    assert.notEqual(dispatched.isError, true, dispatched.content[0]?.text);
+    assert.match(dispatched.content[0]?.text ?? "", /林晓晓 \(@coder\)/);
+    assert.deepEqual(dispatched.structuredContent?.dispatched_workers, ["coder"]);
+
+    const status = await call("poly_swarm", { action: "status", swarm_id: swarmId });
+    assert.notEqual(status.isError, true, status.content[0]?.text);
+    assert.match(status.content[0]?.text ?? "", /林晓晓 \(@coder\)/);
+    const workers = status.structuredContent?.workers as Array<{
+      name?: string;
+      staff_id?: string | null;
+      display_name?: string | null;
+      staff_avatar?: string | null;
+    }> | undefined;
+    const coder = workers?.find((w) => w.name === "coder");
+    assert.equal(coder?.staff_id, "staff-lin");
+    assert.equal(coder?.display_name, "林晓晓");
+    assert.equal(coder?.staff_avatar, "mia");
+
+    const recap = await call("poly_swarm_recap", { swarm_id: swarmId });
+    assert.notEqual(recap.isError, true, recap.content[0]?.text);
+    assert.match(recap.content[0]?.text ?? "", /林晓晓 \(@coder\)/);
+  } finally {
+    await client.close();
+  }
+});
+
+it("enforces poly_swarm_schedule pre-fallback validation, pre-branch idempotency, and dual-mode inline receipts", async () => {
+  const dataDir = makeTempDir("poly-mcp-schedule-dual-");
+  const repo = fs.realpathSync(makeTempDir("poly-mcp-schedule-repo-"));
+  await runGit(repo, ["init", "-b", "main"]);
+  await runGit(repo, ["config", "user.name", "Poly Test"]);
+  await runGit(repo, ["config", "user.email", "poly@example.com"]);
+  fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+  await runGit(repo, ["add", "-A"]);
+  await runGit(repo, ["commit", "-m", "init"]);
+
+  const db = new PolySwarmDB(dataDir);
+  const cfgPath = path.join(dataDir, "backends.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    backends: {
+      ...Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
+      codex: { enabled: true },
+      grok: { enabled: true },
+    },
+  }));
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(cfgPath) });
+  // Install fake codex + grok adapters and seed roster.
+  const registry = (engine as unknown as { registry: { adapters: Map<string, unknown> } }).registry;
+  const makeFakeAdapter = (id: "codex" | "grok") => ({
+    id,
+    capabilities: {
+      supportsAcp: false,
+      cliSupportsAcp: false,
+      activeProtocol: "headless_cli",
+      supportsHeadless: true,
+      supportsResume: true,
+      supportsExactUsage: true,
+      supportsStrictReadonly: true,
+      defaultBinaryCandidates: ["fake-cli"],
+      versionArgs: ["--version"],
+    },
+    buildCommand: () => ({ args: [] }),
+    checkHealth: async () => ({
+      backend: id, installed: 1, binary_path: "/bin/fake", version: "1.0",
+      supports_acp: 0, cli_supports_acp: 0, active_protocol: "headless_cli",
+      supports_headless: 1, supports_resume: 1, supports_exact_usage: 1,
+      supports_strict_readonly: 1, last_checked_at: Date.now(),
+    }),
+    runTurn: async () => ({
+      ok: true, outputText: "[update] ok", sessionId: `s-${id}`, actualModel: `${id}-m`,
+      errorKind: "none", usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: null },
+      durationMs: 5, toolCallsCount: 0, exitCode: 0,
+    }),
+  });
+  registry.adapters.set("codex", makeFakeAdapter("codex"));
+  registry.adapters.set("grok", makeFakeAdapter("grok"));
+  db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+  db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+  db.setAppKv("staff_roster", [
+    { id: "w1", name: "Writer", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+    { id: "v1", name: "Reviewer", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+  ]);
+
+  const server = createPolySwarmMcpServer(engine, (id) => `http://127.0.0.1:4100/?swarm_id=${id ?? ""}`, false);
+  const toolsMap = (server as unknown as {
+    _registeredTools: Record<string, { handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ isError?: boolean; content: Array<{ text?: string }>; structuredContent?: Record<string, unknown> }> }>;
+  })._registeredTools;
+  const scheduleTool = toolsMap.poly_swarm_schedule!;
+  const callSchedule = (args: Record<string, unknown>, metaExtra?: Record<string, unknown>) =>
+    scheduleTool.handler(
+      {
+        ...args,
+        schedule: STAFF_SCHEDULE_SCHEMA.parse(args.schedule),
+      },
+      metaExtra ?? { _meta: { workspacePath: repo, conversationId: "host-chat-1" } },
+    );
+
+  try {
+    // 1. Pre-fallback validation for template='reviewed_change' (must reject even when host _meta provides workspacePath).
+    const existingSwarm = await engine.createSwarm({ title: "Existing", repo_root: repo });
+    assert.equal((await callSchedule({
+      swarm_id: existingSwarm.id,
+      title: "Bad",
+      repo_root: repo,
+      schedule: { task: "write", brief: "Fix", request_id: "bad-1", template: "reviewed_change", acceptance: ["a"] },
+    })).isError, true);
+    assert.equal((await callSchedule({
+      swarm_id: "   ",
+      title: "Bad blank swarm_id",
+      repo_root: repo,
+      schedule: { task: "write", brief: "Fix", request_id: "bad-1b", template: "reviewed_change", acceptance: ["a"] },
+    })).isError, true);
+    assert.equal((await callSchedule({
+      team_id: existingSwarm.team_id,
+      title: "Bad",
+      repo_root: repo,
+      schedule: { task: "write", brief: "Fix", request_id: "bad-2", template: "reviewed_change", acceptance: ["a"] },
+    })).isError, true);
+    assert.equal((await callSchedule({
+      team_id: "   ",
+      title: "Bad blank team_id",
+      repo_root: repo,
+      schedule: { task: "write", brief: "Fix", request_id: "bad-2b", template: "reviewed_change", acceptance: ["a"] },
+    })).isError, true);
+    assert.equal((await callSchedule({
+      repo_root: repo,
+      schedule: { task: "write", brief: "Fix", request_id: "bad-3", template: "reviewed_change", acceptance: ["a"] },
+    })).isError, true);
+    assert.equal((await callSchedule({
+      title: "Missing repo",
+      schedule: { task: "write", brief: "Fix", request_id: "bad-4", template: "reviewed_change", acceptance: ["a"] },
+    })).isError, true);
+    assert.equal((await callSchedule({
+      title: "Relative repo",
+      repo_root: "./relative-dir",
+      schedule: { task: "write", brief: "Fix", request_id: "bad-5", template: "reviewed_change", acceptance: ["a"] },
+    })).isError, true);
+
+    // 2. Preview dual-mode receipt.
+    const previewRes = await callSchedule({
+      title: "Preview Wave",
+      repo_root: repo,
+      schedule: { task: "write", brief: "Fix", preview: true, template: "reviewed_change", acceptance: ["Pass tests"] },
+    });
+    assert.notEqual(previewRes.isError, true);
+    assert.equal(previewRes.structuredContent?.inline_mode, "schedule");
+    assert.equal(previewRes.structuredContent?.no_hydrate, true);
+    assert.equal(previewRes.structuredContent?.status, "preview");
+    assert.equal(previewRes.structuredContent?.template, "reviewed_change");
+    assert.deepEqual(previewRes.structuredContent?.acceptance, ["Pass tests"]);
+
+    // 3. Preparing static receipt (no_hydrate: true).
+    const prepKey = staffScheduleKey(repo, "prep-req-1");
+    db.setAppKv<StaffScheduleReceipt>(prepKey, {
+      status: "preparing",
+      fingerprint: staffScheduleFingerprint({ task: "write", strategy: "auto", risk: "normal", brief: "Preparing task", template: "reviewed_change", acceptance: ["Done"] }),
+      swarm_id: null,
+      plan: { strategy: "auto", effective_strategy: "balanced", risk: "normal", task: "write", primary: null, reviewer: null, reasons: [], excluded: [] },
+      workers: [],
+      owner_instance_id: engine.instanceId,
+      conversation_id: "host-chat-1",
+      request_title: "Preparing Wave",
+      template: "reviewed_change",
+      acceptance: ["Done"],
+    });
+    const prepRes = await callSchedule({
+      title: "Preparing Wave",
+      repo_root: repo,
+      schedule: { task: "write", brief: "Preparing task", request_id: "prep-req-1", template: "reviewed_change", acceptance: ["Done"] },
+    });
+    assert.notEqual(prepRes.isError, true);
+    assert.equal(prepRes.structuredContent?.inline_mode, "schedule");
+    assert.equal(prepRes.structuredContent?.no_hydrate, true);
+    assert.equal(prepRes.structuredContent?.status, "preparing");
+
+    // 4. Dispatched dual-mode receipt + pre-branch-check request_id idempotency across branch switch.
+    const dispatchArgs = {
+      title: "Template Wave",
+      repo_root: repo,
+      schedule: { task: "write", brief: "Implement feature", request_id: "disp-req-1", template: "reviewed_change", acceptance: ["Typecheck passes"] },
+    };
+    const dispRes = await callSchedule(dispatchArgs);
+    assert.notEqual(dispRes.isError, true, dispRes.content[0]?.text);
+    const dispSc = dispRes.structuredContent as {
+      inline_mode?: string;
+      no_hydrate?: boolean;
+      status?: string;
+      swarm_id?: string;
+      workers?: unknown[];
+      template?: string;
+      acceptance?: string[];
+      snapshot?: DashboardSnapshot;
+    };
+    assert.equal(dispSc.inline_mode, "schedule");
+    assert.equal(dispSc.no_hydrate, false);
+    assert.equal(dispSc.status, "dispatched");
+    assert.ok(dispSc.swarm_id);
+    assert.equal(dispSc.workers?.every((w) => typeof w === "string"), true);
+    assert.equal(dispSc.snapshot?.swarm?.id, dispSc.swarm_id);
+    assert.equal(dispSc.snapshot?.workers.every((w) => typeof w === "object" && w !== null), true);
+    assert.equal(dispSc.snapshot?.team_task?.template, "reviewed_change");
+
+    // Switch repo branch (or detach HEAD) and retry same request_id -> must still return original dispatched wave cleanly.
+    await runGit(repo, ["checkout", "-b", "other-branch"]);
+    const retryAfterSwitch = await callSchedule(dispatchArgs);
+    assert.notEqual(retryAfterSwitch.isError, true, retryAfterSwitch.content[0]?.text);
+    assert.equal(retryAfterSwitch.structuredContent?.swarm_id, dispSc.swarm_id);
+    // Conflicting acceptance on same request_id -> rejected.
+    const conflictRetry = await callSchedule({
+      ...dispatchArgs,
+      schedule: { ...dispatchArgs.schedule, acceptance: ["Different acceptance"] },
+    });
+    assert.equal(conflictRetry.isError, true);
+
+    // 4b. Schedule receipt snapshots must redact worker latest_event text/tool_call content and titles.
+    const dispAuthorName = dispSc.workers?.[0] as string;
+    const toolTurn = db.createTurn({
+      swarm_id: dispSc.swarm_id!,
+      worker_name: dispAuthorName,
+      backend: "codex",
+      trigger_seq: 1,
+      mode: "write",
+      prompt_preview: "secret",
+    });
+    db.completeTurn(toolTurn.id, {
+      status: "failed",
+      error_kind: "connection_error",
+      error_message: "RAW_STDERR_TURN_SECRET",
+      output_text: "",
+      duration_ms: 10,
+      tool_calls_count: 0,
+    });
+    db.updateWorkerState(dispSc.swarm_id!, dispAuthorName, "error", "RAW_STDERR_WORKER_SECRET");
+    db.insertEvent({
+      swarm_id: dispSc.swarm_id!,
+      worker_name: dispAuthorName,
+      turn_id: toolTurn.id,
+      seq_in_turn: 1,
+      kind: "tool_call",
+      title: "SECRET_TITLE_TOKEN",
+      content: "TOP_SECRET_CREDENTIAL_STRING",
+    });
+    const unredactedModelSnap = await engine.getModelSnapshot(dispSc.swarm_id!, {
+      surface: "inline",
+      bind: false,
+    });
+    assert.equal(
+      unredactedModelSnap.workers.find((w) => w.name === dispAuthorName)?.latest_event?.content,
+      "",
+    );
+    const redactedScheduleRes = await callSchedule(dispatchArgs);
+    assert.notEqual(redactedScheduleRes.isError, true);
+    const serializedReceipt = JSON.stringify(redactedScheduleRes);
+    assert.equal(serializedReceipt.includes("TOP_SECRET_CREDENTIAL_STRING"), false);
+    assert.equal(serializedReceipt.includes("SECRET_TITLE_TOKEN"), false);
+    assert.equal(serializedReceipt.includes("RAW_STDERR_TURN_SECRET"), false);
+    assert.equal(serializedReceipt.includes("RAW_STDERR_WORKER_SECRET"), false);
+    const redactedAuthor = (redactedScheduleRes.structuredContent?.snapshot as DashboardSnapshot | undefined)?.workers.find(
+      (w) => w.name === dispAuthorName,
+    );
+    assert.equal(redactedAuthor?.latest_event?.content, "");
+    assert.equal(redactedAuthor?.latest_event?.title, "");
+    assert.equal(redactedAuthor?.last_error, null);
+    assert.equal(redactedAuthor?.latest_turn?.error_kind, "connection_error");
+    assert.equal(redactedAuthor?.latest_turn?.error_message, null);
+
+    // 5. Snapshot fetch failure after successful dispatch must NOT turn dispatched into an error.
+    const origGetModelSnapshot = engine.getModelSnapshot.bind(engine);
+    engine.getModelSnapshot = async () => {
+      throw new Error("transient snapshot failure");
+    };
+    const resilientRes = await callSchedule(dispatchArgs);
+    engine.getModelSnapshot = origGetModelSnapshot;
+    assert.notEqual(resilientRes.isError, true);
+    assert.equal(resilientRes.structuredContent?.status, "dispatched");
+    assert.equal(resilientRes.structuredContent?.swarm_id, dispSc.swarm_id);
+
+    // 6. Failed dual-mode receipt (no_hydrate: true, isError: true).
+    db.setCompanyCooldown("cmp-grok", Date.now() + 60_000);
+    const failedRes = await callSchedule({
+      title: "Blocked Wave",
+      repo_root: repo,
+      schedule: { task: "write", brief: "Blocked", request_id: "fail-req-1", template: "reviewed_change", acceptance: ["Done"] },
+    });
+    assert.equal(failedRes.isError, true);
+    assert.equal(failedRes.structuredContent?.inline_mode, "schedule");
+    assert.equal(failedRes.structuredContent?.no_hydrate, true);
+    assert.equal(failedRes.structuredContent?.status, "failed");
+  } finally {
+    await server.close();
+    engine.shutdown();
+    db.close();
+  }
 });

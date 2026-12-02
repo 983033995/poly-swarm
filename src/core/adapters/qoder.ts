@@ -3,9 +3,12 @@ import type { BackendOverrideConfig } from "../config.js";
 import {
   BaseCliAdapter,
   findBinaryInPath,
+  safeJsonParse,
+  strVal,
   type AdapterCapabilities,
   type AdapterRunInput,
   type NormalizedEvent,
+  type ProviderCreditsSnapshot,
   type StreamTurnTracker,
 } from "./base.js";
 import { handleGenericJsonLine } from "./json_helpers.js";
@@ -15,6 +18,26 @@ import {
   parseQoderModelsOutput,
   runCliListCmd,
 } from "./models.js";
+
+/**
+ * Extract Qoder CLI session-cumulative credits strictly from terminal `result.total_credits`.
+ * Assistant message usage credits and account quota fields are never mixed in.
+ */
+export function extractQoderResultCredits(
+  obj: Record<string, unknown>,
+): ProviderCreditsSnapshot | null {
+  const type = (strVal(obj.type) ?? strVal(obj.event) ?? "").toLowerCase();
+  if (type !== "result") return null;
+  const totalCredits = obj.total_credits;
+  if (typeof totalCredits !== "number" || !Number.isFinite(totalCredits) || totalCredits < 0) {
+    return null;
+  }
+  return {
+    credits: totalCredits,
+    scope: "session",
+    status: "known",
+  };
+}
 
 export class QoderAdapter extends BaseCliAdapter {
   readonly id = "qoder" as const;
@@ -70,9 +93,22 @@ export class QoderAdapter extends BaseCliAdapter {
     tracker: StreamTurnTracker,
     emit: (ev: NormalizedEvent) => void,
   ): void {
+    const obj = safeJsonParse(line);
+    if (!obj) tracker.finalReply = null;
+    const credits = obj ? extractQoderResultCredits(obj) : null;
+    if (credits) tracker.providerCredits = credits;
     if (!handleGenericJsonLine(line, tracker, emit)) {
       tracker.textParts.push(line);
       emit({ kind: "text", content: line });
+      return;
+    }
+    if (credits && tracker.usage) {
+      tracker.usage = {
+        ...tracker.usage,
+        provider_credits: credits.credits,
+        provider_credits_scope: credits.scope,
+        provider_credits_status: credits.status,
+      };
     }
   }
 }

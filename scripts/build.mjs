@@ -11,6 +11,12 @@ const BUILD_ID = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
 const NODE_ESM_BANNER = `import { createRequire as __createRequire } from "node:module";
 const require = __createRequire(import.meta.url);`;
 
+async function readInlineCss(file) {
+  const source = fs.readFileSync(path.join(ROOT, "src", "ui", file), "utf8");
+  const { code } = await esbuild.transform(source, { loader: "css", minifyWhitespace: true, legalComments: "none" });
+  return code;
+}
+
 async function buildSingleFileHtml(entryTs, cssFile, htmlTemplate, outName, withWorkbench = false) {
   const uiResult = await esbuild.build({
     entryPoints: [path.join(ROOT, "src", "ui", entryTs)],
@@ -23,6 +29,7 @@ async function buildSingleFileHtml(entryTs, cssFile, htmlTemplate, outName, with
     charset: "utf8",
     minify: true,
     legalComments: "none",
+    pure: ["console.debug"],
     define: {
       __POLY_SWARM_BUILD_ID__: JSON.stringify(BUILD_ID),
       __POLY_SWARM_EMBED_WORKBENCH__: JSON.stringify(withWorkbench),
@@ -30,13 +37,14 @@ async function buildSingleFileHtml(entryTs, cssFile, htmlTemplate, outName, with
   });
 
   const jsCode = uiResult.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
-  const cssCode = fs.readFileSync(path.join(ROOT, "src", "ui", cssFile), "utf8");
+  const cssCode = await readInlineCss(cssFile);
+  const workbenchCss = withWorkbench ? await readInlineCss("styles.css") : "";
   const template = fs.readFileSync(path.join(ROOT, "src", "ui", htmlTemplate), "utf8");
 
   const finalHtml = template
     .replace("/*__INLINE_CSS__*/", () => cssCode)
     .replace("<!--__WORKBENCH_STYLE__-->", () => withWorkbench
-      ? `<style id="workbench-style" media="not all">${fs.readFileSync(path.join(ROOT, "src", "ui", "styles.css"), "utf8")}</style>` : "")
+      ? `<style id="workbench-style" media="not all">${workbenchCss}</style>` : "")
     .replace("<!--__WORKBENCH_ROOT__-->", withWorkbench ? `<div id="inline-workbench" hidden>
       <div class="app-shell"><div class="panel-card">Loading Poly Swarm...</div></div>
     </div>` : "")

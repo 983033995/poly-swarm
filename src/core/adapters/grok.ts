@@ -13,6 +13,11 @@ import {
 } from "./base.js";
 import { accumulateUsage, extractSessionIdFromObj, extractUsageFromObj } from "./json_helpers.js";
 import { getStaticFallbackModels } from "./models.js";
+import {
+  READONLY_GROK_DENY_RULES,
+  decodeByteArrayOutput,
+  extractBlockedAction,
+} from "./permissions.js";
 
 export class GrokAdapter extends BaseCliAdapter {
   readonly id = "grok" as const;
@@ -46,7 +51,10 @@ export class GrokAdapter extends BaseCliAdapter {
       args.push("-r", input.sessionId);
     }
     if (input.mode === "readonly") {
-      args.push("--permission-mode", "plan");
+      args.push("--permission-mode", "dontAsk", "--sandbox", "read-only");
+      for (const rule of READONLY_GROK_DENY_RULES) {
+        args.push("--deny", rule);
+      }
     } else {
       args.push("--permission-mode", "bypassPermissions");
     }
@@ -62,26 +70,77 @@ export class GrokAdapter extends BaseCliAdapter {
 
   override async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
     let permissionDenied = false;
+    let blockedAction: string | null = null;
     let stopCancelled = false;
-    const result = await super.runTurn({
-      ...input,
-      onEvent: (ev) => {
-        if (ev.kind === "raw" && ev.title === "stderr" && /permission required:.*headless run cannot ask for approval/i.test(ev.content)) {
-          permissionDenied = true;
-        }
-        if (ev.kind === "system" && ev.title === "end" && /\bstopReason=cancelled\b/i.test(ev.content)) {
-          stopCancelled = true;
-        }
-        input.onEvent(ev);
-      },
-    });
+    let sandboxFailed = false;
+    let sandboxResumeConflict = false;
+    const localController = new AbortController();
+    const onExternalAbort = () => localController.abort();
+    if (input.signal) {
+      if (input.signal.aborted) localController.abort();
+      else input.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    let result: AdapterRunResult;
+    try {
+      result = await super.runTurn({
+        ...input,
+        signal: localController.signal,
+        onEvent: (ev) => {
+          if (ev.kind === "raw" && ev.title === "stderr") {
+            if (input.mode === "readonly" && /sandbox could not be applied/i.test(ev.content)) {
+              sandboxFailed = true;
+              localController.abort();
+            }
+            if (
+              input.mode === "readonly" &&
+              input.sessionId &&
+              /sandbox/i.test(ev.content) &&
+              /(resum|saved|chang|refus|differ)/i.test(ev.content)
+            ) {
+              sandboxResumeConflict = true;
+            }
+            if (/permission required:.*headless run cannot ask for approval/i.test(ev.content)) {
+              permissionDenied = true;
+              blockedAction = extractBlockedAction(ev.content) ?? blockedAction;
+            }
+          }
+          if (ev.kind === "system" && ev.title === "end" && /\bstopReason=cancelled\b/i.test(ev.content)) {
+            stopCancelled = true;
+          }
+          input.onEvent(ev);
+        },
+      });
+    } finally {
+      input.signal?.removeEventListener("abort", onExternalAbort);
+    }
+
+    if (sandboxFailed) {
+      return {
+        ...result,
+        ok: false,
+        errorKind: "config_error",
+        errorMessage: "Grok read-only sandbox could not be applied; readonly turn aborted (fail-closed).",
+      };
+    }
+    if (sandboxResumeConflict && !result.ok) {
+      return {
+        ...result,
+        ok: false,
+        errorKind: "config_error",
+        errorMessage:
+          "Existing Grok session was saved with a different sandbox profile; it cannot be resumed under --sandbox read-only. Start a fresh session (switch/reset the worker).",
+      };
+    }
     if (stopCancelled && (result.ok || result.errorKind === "none" || result.errorKind === "unknown" || result.errorKind === "permission_denied")) {
+      const actionLabel = blockedAction ?? "a tool";
+      const modeLabel = input.mode === "readonly" ? "readonly " : "";
+      const workerLabel = input.mode === "readonly" ? "Readonly workers" : "Headless workers";
       return {
         ...result,
         ok: false,
         errorKind: permissionDenied ? "permission_denied" : "cancelled",
         errorMessage: permissionDenied
-          ? "Grok headless run cancelled because a tool required approval (use built-in read-only tools instead of external MCP tools)."
+          ? `Grok headless ${modeLabel}run was cancelled: tool approval required for ${actionLabel}. ${workerLabel} have no approval channel; the action was not executed.`
           : result.errorMessage || "Grok turn stopped with stopReason=cancelled.",
       };
     }
@@ -95,6 +154,9 @@ export class GrokAdapter extends BaseCliAdapter {
   ): void {
     const obj = safeJsonParse(line);
     if (!obj) {
+      tracker.replyStart = undefined;
+      tracker.finalReply = null;
+      tracker.pendingResultReply = null;
       tracker.textParts.push(line);
       emit({ kind: "text", content: line });
       return;
@@ -105,6 +167,13 @@ export class GrokAdapter extends BaseCliAdapter {
 
     const type = (strVal(obj.type) ?? "").toLowerCase();
 
+    // Token deltas form one reply across usage/metadata, never across model steps,
+    // reasoning or tool activity. Keep the complete stream separately for trace/usage.
+    if (!["text", "usage", "available_commands", "step_finish", "end", "result"].includes(type)) {
+      tracker.replyStart = undefined;
+      tracker.finalReply = null;
+      tracker.pendingResultReply = null;
+    }
     if (type === "available_commands") {
       const tools = Array.isArray(obj.tools) ? obj.tools.length : 0;
       const cmds = Array.isArray(obj.commands) ? obj.commands.length : 0;
@@ -131,6 +200,9 @@ export class GrokAdapter extends BaseCliAdapter {
         });
       }
       const stopReason = strVal(obj.stopReason) ?? "end_turn";
+      tracker.finalReply = obj.stopReason === "end_turn"
+        ? tracker.pendingResultReply ?? (tracker.replyStart == null ? null : tracker.textParts.slice(tracker.replyStart).join(""))
+        : null;
       emit({ kind: "system", title: "end", content: `stopReason=${stopReason}` });
       return;
     }
@@ -180,8 +252,21 @@ export class GrokAdapter extends BaseCliAdapter {
       const rawOut = obj.rawOutput as Record<string, unknown> | undefined;
       const toolTitle = strVal(rawOut?.type) ?? strVal(obj.title) ?? strVal(obj.toolCallId) ?? "tool";
       if (status === "completed" || status === "failed" || rawOut || (Array.isArray(obj.content) && obj.content.length > 0)) {
-        const out = extractTextContent(obj.content) || (rawOut ? JSON.stringify(rawOut) : JSON.stringify(obj));
-        emit({ kind: "tool_result", title: toolTitle, content: out.slice(0, 2000) });
+        const outputForPrompt = strVal(rawOut?.output_for_prompt);
+        const decodedByteOut = decodeByteArrayOutput(rawOut?.output);
+        const preferredRawOut =
+          outputForPrompt && outputForPrompt.trim().length > 0
+            ? outputForPrompt
+            : decodedByteOut !== null
+              ? decodedByteOut
+              : null;
+        const fallbackText =
+          extractTextContent(obj.content) || (rawOut ? JSON.stringify(rawOut) : JSON.stringify(obj));
+        const out =
+          preferredRawOut !== null && (preferredRawOut.length > 0 || !fallbackText)
+            ? preferredRawOut
+            : fallbackText;
+        emit({ kind: "tool_result", title: toolTitle, content: Array.from(out).slice(0, 2000).join("") });
       } else {
         const loc = Array.isArray(obj.locations) ? JSON.stringify(obj.locations) : "";
         emit({ kind: "system", title: `tool_update:${toolTitle}`, content: loc || strVal(obj.toolCallId) || "running" });
@@ -205,6 +290,9 @@ export class GrokAdapter extends BaseCliAdapter {
       const m = strVal(obj.model);
       if (m) tracker.actualModel = m;
       const resText = extractTextContent(obj.result ?? obj.text ?? obj.output);
+      tracker.pendingResultReply = resText || null;
+      tracker.replyStart = undefined;
+      tracker.finalReply = null;
       if (resText) tracker.lastResultText = resText;
       if (obj.structured_output !== undefined) {
         tracker.structuredJson = JSON.stringify(obj.structured_output);
@@ -214,6 +302,9 @@ export class GrokAdapter extends BaseCliAdapter {
     if (type === "text") {
       const text = extractTextContent(obj.data ?? obj.text ?? obj.delta ?? obj.content);
       if (text) {
+        tracker.finalReply = null;
+        tracker.pendingResultReply = null;
+        tracker.replyStart ??= tracker.textParts.length;
         tracker.textParts.push(text);
         emit({ kind: "text", content: text });
       }

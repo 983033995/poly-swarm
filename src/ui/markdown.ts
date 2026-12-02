@@ -13,7 +13,11 @@ export function esc(value: unknown): string {
     .replace(/'/g, "&#39;");
 }
 
-function renderInline(raw: string): string {
+export interface MarkdownRenderOptions {
+  mentionLabels?: ReadonlyMap<string, string>;
+}
+
+function renderInline(raw: string, opts?: MarkdownRenderOptions): string {
   const codeTokens: string[] = [];
   // Step 1: Escape raw HTML first, then extract inline code spans from the escaped string?
   // Wait: backticks are unaffected by esc(), whereas content inside `...` MUST be escaped
@@ -35,8 +39,16 @@ function renderInline(raw: string): string {
       '<span class="md-tag md-tag-$1">[$1]</span>',
     )
     .replace(
-      /(^|[^a-zA-Z0-9._-])(@[a-zA-Z0-9#_-]{2,32})/g,
-      '$1<span class="md-mention">$2</span>',
+      /(^|[^a-zA-Z0-9._-])(@([a-zA-Z0-9#_-]{1,31}))/g,
+      (_m, pre: string, full: string, bare: string) => {
+        const mapped = !bare.startsWith("#") && bare !== "all" && bare !== "coordinator" && bare !== "user"
+          ? opts?.mentionLabels?.get(bare)
+          : undefined;
+        if (mapped) {
+          return `${pre}<span class="md-mention" title="@${bare}">@${esc(mapped)}</span>`;
+        }
+        return bare.length >= 1 ? `${pre}<span class="md-mention">${full}</span>` : `${pre}${full}`;
+      },
     )
     .replace(
       /(^|[^a-zA-Z0-9._@&-])#(\d{1,7})\b/g,
@@ -58,7 +70,7 @@ function splitTableRow(line: string): string[] {
   return trimmed.split("|").map((c) => c.trim());
 }
 
-function renderBlocksFromLines(text: string): string {
+function renderBlocksFromLines(text: string, opts?: MarkdownRenderOptions): string {
   const lines = text.split(/\r?\n/);
   const html: string[] = [];
   let i = 0;
@@ -84,7 +96,7 @@ function renderBlocksFromLines(text: string): string {
     const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1]!.length;
-      html.push(`<div class="md-h md-h-${level}">${renderInline(headingMatch[2]!)}</div>`);
+      html.push(`<div class="md-h md-h-${level}">${renderInline(headingMatch[2]!, opts)}</div>`);
       i += 1;
       continue;
     }
@@ -97,7 +109,7 @@ function renderBlocksFromLines(text: string): string {
         i += 1;
       }
       html.push(
-        `<blockquote class="md-quote">${quoteLines.map((l) => renderInline(l)).join("<br />")}</blockquote>`,
+        `<blockquote class="md-quote">${quoteLines.map((l) => renderInline(l, opts)).join("<br />")}</blockquote>`,
       );
       continue;
     }
@@ -113,11 +125,11 @@ function renderBlocksFromLines(text: string): string {
         rows.push(splitTableRow(rowLine));
         i += 1;
       }
-      const ths = headers.map((h) => `<th>${renderInline(h)}</th>`).join("");
+      const ths = headers.map((h) => `<th>${renderInline(h, opts)}</th>`).join("");
       const trs = rows
         .map(
           (cells) =>
-            `<tr>${headers.map((_h, colIdx) => `<td>${renderInline(cells[colIdx] ?? "")}</td>`).join("")}</tr>`,
+            `<tr>${headers.map((_h, colIdx) => `<td>${renderInline(cells[colIdx] ?? "", opts)}</td>`).join("")}</tr>`,
         )
         .join("");
       html.push(
@@ -134,7 +146,7 @@ function renderBlocksFromLines(text: string): string {
         i += 1;
       }
       html.push(
-        `<ul class="md-list">${items.map((item) => `<li>${renderInline(item)}</li>`).join("")}</ul>`,
+        `<ul class="md-list">${items.map((item) => `<li>${renderInline(item, opts)}</li>`).join("")}</ul>`,
       );
       continue;
     }
@@ -147,7 +159,7 @@ function renderBlocksFromLines(text: string): string {
         i += 1;
       }
       html.push(
-        `<ol class="md-list">${items.map((item) => `<li>${renderInline(item)}</li>`).join("")}</ol>`,
+        `<ol class="md-list">${items.map((item) => `<li>${renderInline(item, opts)}</li>`).join("")}</ol>`,
       );
       continue;
     }
@@ -172,7 +184,7 @@ function renderBlocksFromLines(text: string): string {
       i += 1;
     }
     if (paraLines.length > 0) {
-      html.push(`<p class="md-p">${paraLines.map((l) => renderInline(l)).join("<br />")}</p>`);
+      html.push(`<p class="md-p">${paraLines.map((l) => renderInline(l, opts)).join("<br />")}</p>`);
     }
   }
 
@@ -182,7 +194,7 @@ function renderBlocksFromLines(text: string): string {
 /**
  * Renders Markdown text to safe HTML without exposing raw HTML tags.
  */
-export function renderMarkdown(source: string): string {
+export function renderMarkdown(source: string, opts?: MarkdownRenderOptions): string {
   const input = (source ?? "").replace(/[\uE000\uE001]/g, "");
   if (!input.trim()) return "";
 
@@ -200,7 +212,7 @@ export function renderMarkdown(source: string): string {
     },
   );
 
-  const rendered = renderBlocksFromLines(withFenceHolders);
+  const rendered = renderBlocksFromLines(withFenceHolders, opts);
   return rendered.replace(/\uE000FENCE(\d+)\uE001/g, (_m, idxStr: string) => {
     return fenceBlocks[Number(idxStr)] ?? "";
   });

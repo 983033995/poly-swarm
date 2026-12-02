@@ -1,0 +1,26 @@
+name: Feature Request
+description: 提出新能力建议、交互优化或架构改进设想
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的真实痛点
+      description: 描述你在多 CLI 协作、审核把关或额度复用中遇到的具体阻碍。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案与影响范围
+      description: 涉及宿主插件、调度策略、UI 展示还是审校门禁？是否有明确边界与非目标？
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 对齐检查
+      options:
+        - label: 我已阅读 docs/next-iteration-plan.md 并确认不在现有 Non-Goals 冲突范围内
+          required: false

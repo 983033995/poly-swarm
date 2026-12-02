@@ -74,6 +74,9 @@ async function main(): Promise<void> {
     legacyFiles: [
       path.join(codexHome, "poly-swarm", "data", "poly-swarm.db"),
       path.join(home, ".gemini", "antigravity", "plugin_data", "poly-swarm", "poly-swarm.db"),
+      // WorkBuddy 宿主独立 data-dir 里的花名册也纳入导入，避免三端名单不一致。
+      // openSharedTalent 内部对路径去重，且 staff_roster 只在初次导入时合并（见 db.ts）。
+      path.join(home, ".poly-swarm", "workbuddy", "data", "poly-swarm.db"),
     ],
   } : undefined);
   const engine = new PolySwarmEngine({ db, config });

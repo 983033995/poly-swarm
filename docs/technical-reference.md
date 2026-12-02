@@ -8,16 +8,18 @@ Heterogeneous CLI multi-agent orchestrator and Antigravity MCP App (`v0.5.0`).
 
 - `codex` (OpenAI Codex CLI — prompt delivered via `stdin`, strict readonly `sandbox_mode="read-only"` on new & resumed turns)
 - `cursor` (`cursor-agent` — `--trust --workspace`, readonly `--mode ask`)
-- `grok` (Grok Build CLI — readonly `--permission-mode plan`)
+- `grok` (Grok Build CLI — readonly `--permission-mode dontAsk` and `--sandbox read-only`)
 - `opencode` (OpenCode CLI — write/fanout usage; blocked from strict readonly `verifier`/`researcher` roles)
-- `codebuddy` (CodeBuddy / WorkBuddy CLI — readonly `--permission-mode plan`)
+- `codebuddy` (CodeBuddy / WorkBuddy CLI — headless readonly `dontAsk` with disallowed write tools and strict MCP configuration; ACP uses the approval bridge)
 - `agy` (Antigravity CLI — readonly `--mode plan`)
 - `qoder` (`qodercli` — readonly `--permission-mode dont_ask` + disallowed write tools)
 - `trae` (Trae CLI — strict readonly enforcement `supportsStrictReadonly=true`; eligible for `verifier`/`researcher`)
+- `claude-code` is registered but not eligible for strict readonly seats. Custom `custom:<slug>` ACP backends require an explicitly configured capability; registration itself does not certify readonly enforcement.
 
 ## Key Capabilities
 
-- **Minimalist Dispatch, Team Dock & End-of-Session Recap**: `poly_swarm_dispatch` and `poly_swarm_recap` render a compact inline team pill (`inline-nodes.html`) that collapses to a single row (`N 位团队成员 ⌄`), while `poly_swarm_open` binds strictly by `swarm_id` to the 4-tab Chinese side workbench (**工作台 / 群聊 / 用量 / 配置**) with a persistent floating bottom team dock (`.floating-team-dock`). An optional zero-token `PostInvocation` hook (`plugin/hooks.json`) acts as a fallback if a turn ends without calling `poly_swarm_recap`.
+- **Dispatch, Workbench & Recap**: Manual dispatch and recap can render inline or link to the workbench. To open an exact task pass its `swarm_id`. The session workbench has **工作台 / 流程 / 群聊 / 人力**; the workbench links directly to delivery evidence, and the global hub holds account, employee and history settings.
+- **Automatic Assignment**: [`poly_swarm_schedule`](staff-scheduling.md) supports a preview without starting workers and requires eligible employees with explicit company bindings. A completed CLI turn does not imply an accepted delivery.
 - **Lean Model Payloads**: `poly_swarm_open`, `poly_swarm_dispatch`, and `poly_swarm_recap` return projected summaries (`projected: true`) to keep main coordinator context lean; UI views hydrate full snapshots via app-only `app_get_dashboard`.
 - **Readonly History Browsing & Hard Isolation**: Inspecting past sessions enforces UI write-locks across board posting, follow-ups, worker actions, global settings, and chat handoff. `WorkflowRunner` runs all steps through the global concurrency pool with sibling abort on failure and restricts steps to readonly mode in `v0.5`.
 - **Local HTTP Dashboard Security**: Optional `--http-port` mode binds strictly to `127.0.0.1` and enforces `Host` / `Origin` / `Sec-Fetch-Site` checks, mandatory `application/json` on all `POST` requests (including chunked), and strict backend enum validation.

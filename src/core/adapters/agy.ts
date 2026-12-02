@@ -26,6 +26,12 @@ import {
   runCliListCmd,
 } from "./models.js";
 
+const HEADLESS_READONLY_INSTRUCTIONS = [
+  "AGY headless read-only: use only the built-in list_dir, grep_search and read_file tools within the assigned workspace, plus evidence supplied in this prompt. External paths and binary media are out of scope.",
+  "Do not use run_command, shell commands, or any tool that requests approval, even for reading, listing, searching, Git, or tests. This session cannot request approval.",
+  "If a tool is denied, leave that action and its target alone; do not retry via another tool or wrapper. Report findings from permitted evidence, or report [blocked] with what is missing if you cannot answer.",
+].join("\n");
+
 function agyModelOwnsEffort(model?: string | null): boolean {
   const id = model?.trim() ?? "";
   // The AGY catalog lists reasoning variants as distinct IDs. Orchestrator
@@ -77,7 +83,8 @@ export class AgyAdapter extends BaseCliAdapter {
   }
 
   buildCommand(input: AdapterRunInput): { args: string[] } {
-    const args: string[] = ["-p", input.prompt, "--output-format", "stream-json"];
+    const prompt = input.mode === "readonly" ? `${HEADLESS_READONLY_INSTRUCTIONS}\n\n${input.prompt}` : input.prompt;
+    const args: string[] = ["-p", prompt, "--output-format", "stream-json"];
     if (input.sessionId) {
       args.push("--conversation", input.sessionId);
     }
@@ -99,21 +106,25 @@ export class AgyAdapter extends BaseCliAdapter {
   override async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
     if (input.mode !== "readonly") return super.runTurn(input);
     let permissionDeniedWithoutReply = false;
+    let deniedTool: string | null = null;
     const result = await super.runTurn({
       ...input,
       onEvent: (ev) => {
-        if (ev.kind === "text" && ev.content.trim()) permissionDeniedWithoutReply = false;
-        if (
-          (ev.kind === "error" && /permission check failed for|user denied permission/i.test(ev.content)) ||
-          (ev.kind === "raw" && ev.title === "stderr" && /no output produced.*required.*permission.*auto-denied/i.test(ev.content))
-        ) permissionDeniedWithoutReply = true;
+        if (ev.meta?.agySubstantiveReply === true) permissionDeniedWithoutReply = false;
+        if (ev.kind === "error" && /permission check failed for|user denied permission/i.test(ev.content)) {
+          permissionDeniedWithoutReply = true;
+          deniedTool = /^[a-z][a-z0-9_]{0,63}$/i.test(ev.title ?? "") ? ev.title! : null;
+        } else if (ev.kind === "raw" && ev.title === "stderr" && /no output produced.*required.*permission.*auto-denied/i.test(ev.content)) {
+          permissionDeniedWithoutReply = true;
+          deniedTool ??= /required the "([a-z][a-z0-9_]{0,63})" permission/i.exec(ev.content)?.[1] ?? null;
+        }
         input.onEvent(ev);
       },
     });
     if (permissionDeniedWithoutReply && (result.ok || result.errorKind === "unknown" || result.errorKind === "permission_denied")) {
       return {
         ...result, ok: false, errorKind: "permission_denied",
-        errorMessage: "AGY denied a tool in read-only mode and returned no follow-up answer. Narrow the task to permitted workspace inputs.",
+        errorMessage: `AGY headless tool approval required for ${deniedTool ?? "a tool"}. Readonly workers have no approval channel; AGY returned no follow-up answer. Narrow the task to permitted workspace inputs.`,
       };
     }
     return result;
@@ -126,6 +137,7 @@ export class AgyAdapter extends BaseCliAdapter {
   ): void {
     const obj = safeJsonParse(line);
     if (!obj) {
+      tracker.finalReply = null;
       tracker.textParts.push(line);
       emit({ kind: "text", content: line });
       return;
@@ -135,8 +147,11 @@ export class AgyAdapter extends BaseCliAdapter {
     if (topSid) tracker.sessionId = topSid;
 
     const evName = (strVal(obj.event) ?? "").toLowerCase();
+    if (evName !== "result") tracker.finalReply = null;
     if (evName === "init") {
       const initObj = (obj.init ?? {}) as Record<string, unknown>;
+      const nestedSid = extractSessionIdFromObj(initObj);
+      if (nestedSid) tracker.sessionId = nestedSid;
       const initModel = strVal(initObj.model) ?? strVal(obj.model);
       if (initModel) tracker.actualModel = initModel;
       const toolCount = Array.isArray(initObj.tools) ? initObj.tools.length : 0;
@@ -153,6 +168,7 @@ export class AgyAdapter extends BaseCliAdapter {
 
     if (evName === "result" && obj.result && typeof obj.result === "object") {
       const result = obj.result as Record<string, unknown>;
+      tracker.finalReply = null;
       const sessionId = extractSessionIdFromObj(result);
       if (sessionId) tracker.sessionId = sessionId;
       const status = strVal(result.status)?.toLowerCase();
@@ -165,13 +181,19 @@ export class AgyAdapter extends BaseCliAdapter {
         return;
       }
       const response = strVal(result.response);
-      if (response?.trim()) {
+      const successful = status === "success";
+      if (successful && response?.trim()) {
         tracker.lastResultText = response;
-        if (response.trim() !== tracker.textParts.join("").trim()) {
-          emit({ kind: "text", title: "Result", content: response });
+        tracker.finalReply = response;
+        const duplicate = response.trim() === tracker.textParts.join("").trim();
+        if (!duplicate) {
+          emit({ kind: "text", title: "Result", content: response, meta: { agySubstantiveReply: true } });
+        } else {
+          emit({ kind: "system", title: "agy_reply", content: "", meta: { agySubstantiveReply: true } });
         }
         return;
       }
+      tracker.finalReply = null;
     }
 
     if (evName === "step_update" && obj.step_update && typeof obj.step_update === "object") {
@@ -201,7 +223,10 @@ export class AgyAdapter extends BaseCliAdapter {
         }
 
         const delta = strVal(su.text_delta) ?? strVal(su.delta) ?? strVal(su.text);
-        if (delta) {
+        if (delta?.trim()) {
+          tracker.textParts.push(delta);
+          emit({ kind: "text", content: delta, meta: { agySubstantiveReply: true } });
+        } else if (delta) {
           tracker.textParts.push(delta);
           emit({ kind: "text", content: delta });
         }

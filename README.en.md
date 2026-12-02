@@ -1,27 +1,45 @@
 # Poly Swarm
 
-**Turn the AI coding tools you already use into a team that can split the work and review each other's changes.**
+**Coordinate multiple local coding CLIs from your existing chat: isolated git worktree execution, cross-vendor strict-readonly review, and full-SHA merge gates.**
 
-Start in Antigravity or Codex desktop. Dispatch local CLI agents for research, implementation, and review. Follow their work, handoffs, and results in one workbench.
+[![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22%20(recommended%2026)-46a768.svg)](package.json)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20(primary)-5ba4c9.svg)](docs/technical-reference.md)
+[![MCP Apps](https://img.shields.io/badge/MCP-Apps%20%2B%20ACP-c86432.svg)](docs/technical-reference.md)
 
-[简体中文](README.md) · [Technical reference](docs/technical-reference.md)
+[简体中文](README.md) · [Get started](#get-started) · [Supported CLIs](#cli-adapters--strict-readonly-matrix) · [Roadmap (v0.6)](#roadmap-v06) · [Contributing](CONTRIBUTING.md)
 
 ![Poly Swarm workbench with member seats, progress, and activity](docs/media/workbench.png)
 
 *The real workbench displaying an anonymized release review.*
 
-- **Coordinate from one chat.** Dispatch members and inspect their progress, activity, messages, and diffs in the workbench.
-- **Get a second opinion.** An author can write in a separate Git worktree. Assign review to a backend that supports strict read-only execution. Built-in verifier roles require a different vendor by default.
-- **Pick the model tier for the task.** Reuse one CLI with different supported models or reasoning levels. See usage by member and backend. Figures can come from the CLI, a hook, or an estimate.
-- **Keep a roster.** Save roles and dispatch preferences, see how members handed work off, and reopen past runs.
+---
 
-In one real project release review, the final wave involved **five CLI backends, nine members, and 17 turns**. The workbench recorded implementation, independent review, and follow-up. These figures describe the run; they are not performance benchmarks.
+## Why Poly Swarm
 
-Poly Swarm coordinates the CLI tools you install and sign into. Each CLI retains its own authentication, supported models, tools, permissions, and quotas.
+1. **Task-level orchestration over protocol proxies**: Model API gateways strip away native agent toolchains, local sandboxes, prompt caching, and official billing/compliance boundaries. Poly Swarm dispatches official local CLIs so every backend keeps its own sign-in, model catalog, permissions, and quota.
+2. **Let strong models direct free or subscription CLIs**: Keep your primary conversation model focused on architecture, task decomposition, and verification while delegating implementation or exploration to cost-effective local CLIs.
+3. **Collaborative project room with human intervention**: Follow progress, `#seq` handoffs, unified diffs, and timing breakdowns in one workbench, and chime in at any time as the project owner.
+4. **Prevent single-model self-confirmation**: Authors commit clean work inside isolated git worktrees; a strict-readonly verifier from a different vendor reviews the exact commit and cumulative diff; the server re-checks provenance, vendor independence, and the full 40/64-char SHA before merging.
 
-## Get started
+---
 
-Use macOS with Node.js 26, pnpm, Git, and at least one supported CLI. Try two vendors for an independent review.
+## Core Capabilities
+
+| Area | How Poly Swarm works |
+| :--- | :--- |
+| **In-chat workbench & lean context** | Integrates via MCP Apps (Antigravity), local plugins (Codex desktop, WorkBuddy), or a loopback HTTP workbench while keeping main chat tokens minimal via `projected: true` summaries. |
+| **Git worktree isolation & SHA merge gate** | Write workers operate on isolated `share` / `branch` worktrees. Server-side merge enforcement requires a clean committed `HEAD`, a completed strict-readonly cross-vendor turn, and `[review_pass] commit: <full SHA>`. |
+| **Policy scheduling & isolated accounts** | Supports `economy`, `rigorous`, and `auto` strategies with zero-cost `preview: true`, multi-account Antigravity company isolation, and custom `acp_stdio` agents (`custom:<slug>`). |
+| **Cross-host sharing & diagnostics** | `--share-talent` synchronizes employee profiles and registered companies in `~/.poly-swarm/talent.db`, alongside read-only timing and review-diagnosis tooling (`scripts/task-timing-report.mjs`). |
+
+> **Real-world case study**: In one project release review, the final wave involved five CLI backends (AGY, CodeBuddy, Codex, Cursor, Grok), nine members, and 17 turns—recording implementation, independent review, and handoff evidence in the workbench. Figures illustrate workflow scale, not performance benchmarks.
+
+---
+
+## Get Started
+
+Requires **macOS (primary), Node.js >= 22 (26 recommended), `pnpm`, Git**, and at least two signed-in CLI tools from different vendors to unlock cross-vendor independent reviews.
 
 ```bash
 git clone https://github.com/983033995/poly-swarm.git
@@ -29,14 +47,67 @@ cd poly-swarm
 pnpm install --frozen-lockfile
 ```
 
-| Host | Install and open |
-| --- | --- |
-| Antigravity | Run `pnpm run install-plugin`, reopen Antigravity, and ask Poly Swarm to check backends and open the workbench. |
-| Codex desktop (macOS) | Run `pnpm run install-codex-plugin`, enable **Poly Swarm** from **Poly Swarm Local**, and use `@Poly Swarm` in a new chat. |
-| Local browser dashboard | Run `pnpm run build` and `node dist/server.mjs --data-dir ~/.poly-swarm/data --http-port 8799`, then open `http://127.0.0.1:8799`. |
+| Host / Surface | Install | How to open |
+| :--- | :--- | :--- |
+| **Antigravity (MCP App)** | `pnpm run install-plugin` | Reopen Antigravity and ask Poly Swarm to inspect backends or open the workbench (inline chat cards + side/global workbench). |
+| **Codex desktop (macOS)** | `pnpm run install-codex-plugin` | Installs the per-user LaunchAgent and **Poly Swarm Local** marketplace plugin; invoke `@Poly Swarm` in a new chat. |
+| **WorkBuddy (macOS)** | `pnpm run install-workbuddy-plugin` | Shares employee/account rosters via `--share-talent` and exposes a dedicated local workbench port. |
+| **Local browser dashboard** | `pnpm run build` | Run `node dist/server.mjs --data-dir ~/.poly-swarm/data --http-port 8799`, then visit `http://127.0.0.1:8799` (loopback only). |
 
-Adapters: **Antigravity, Codex, Cursor, Grok, CodeBuddy, OpenCode, Qoder, and TRAE**. Capabilities differ by CLI; OpenCode does not qualify for strict read-only roles. See the [technical reference](docs/technical-reference.md).
+### Zero-cost preview prompt
 
-Try: “Ask one member to implement this small fix in its own worktree. Then ask a read-only reviewer from another vendor to check the change, edge cases, and test evidence.”
+```text
+Use Poly Swarm to preview automatic assignment for a small fix in this repository.
+Can you pair an isolated writer with a read-only reviewer from another vendor?
+Explain the next steps and do not start any workers.
+```
 
-Share a use case or compatibility report in [Issues](https://github.com/983033995/poly-swarm/issues). The project's original code is under the [MIT License](LICENSE). Third-party marks belong to their owners; see [logo sources](src/ui/assets/agent-logos/README.md).
+Further reading:
+- [Technical reference](docs/technical-reference.md)
+- [Automatic staff scheduling](docs/staff-scheduling.md)
+- [Dispatch & timing diagnostics](docs/task-timing-diagnostics.md)
+
+---
+
+## CLI Adapters & Strict-Readonly Matrix
+
+> Each CLI retains its own authentication, terms, and quota limits. Backends without strict-readonly guarantees are blocked server-side from acting as `verifier`, `researcher`, or `poly_workflow` steps.
+
+| Backend ID | Protocol | Strict Readonly (`supportsStrictReadonly`) | Session Resume |
+| :--- | :--- | :---: | :--- |
+| `codex` | `headless_cli` (`stdin` prompt) | **Yes** (`-s read-only`) | `exec resume` |
+| `agy` | `headless_cli` (`stream-json`) | **Yes** (`--mode plan`) | `--conversation` |
+| `cursor` | `headless_cli` (`stream-json`) | **Yes** (`--mode ask --sandbox enabled`) | `--resume` |
+| `grok` | `headless_cli` (`streaming-json`) | **Yes** (`--permission-mode plan`) | `-r` |
+| `codebuddy` | `headless_cli` / ACP | **Yes** (`--permission-mode plan` / bridge) | `-r` |
+| `qoder` | `headless_cli` (`stream-json`) | **Yes** (`--permission-mode dont_ask` + disallowed tools) | `-r` |
+| `trae` | `headless_cli` (`stdin` prompt) | **Yes** (`-s read-only`) | `exec resume` |
+| `claude-code` | `headless_cli` (`stream-json`) | **No** (blocked from readonly/verifier) | `--resume` |
+| `opencode` | `headless_cli` (`run --format json`) | **No** (blocked from readonly/verifier) | `-s` |
+| `custom:<slug>` | `acp` (`acp_stdio`) | **Opt-in** (defaults to `false`) | ACP resume |
+
+---
+
+## Roadmap (v0.6)
+
+> Planned for the next milestone ([docs/next-iteration-plan.md](docs/next-iteration-plan.md)); the v0.5 baseline above is available on `main`.
+
+![Poly Swarm v0.6 Team Flow Architecture Preview](docs/media/talent-orgflow-redesign.png)
+
+- **Drag-and-drop Team Flow Canvas**: Consolidate the current HR employee gallery and dispatch sandbox into an editable 3-stage pipeline (**`Council → Implement → Independent Review → Merge`**), letting users drag their CLI badges directly into primary/fallback slots while retaining the existing dark charcoal & 3D avatar identity.
+- **Host-aware Council Deduplication**: Share `talent.db` across hosts while automatically assigning the active chat host to the left Council slot and skipping same-vendor candidates on the right slot.
+- **Group-chat Intervention & Bundle Slimming**: Add queued/interrupt controls for mid-turn `@` interventions, inline image rendering on the board, and bundle reduction to keep `dist/dashboard.html` well under the 2 MiB MCP resource ceiling.
+
+---
+
+## Development, Testing & Contributing
+
+```bash
+pnpm run typecheck
+pnpm run build
+pnpm test
+```
+
+All automated tests run strictly against `MockAdapter`, temporary Git repositories, and isolated local fixtures—never calling live paid inference endpoints. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch conventions, PR checklists, and sanitization rules, or open an issue on [GitHub Issues](https://github.com/983033995/poly-swarm/issues).
+
+[MIT License](LICENSE) covers original repository code. Third-party marks belong to their respective owners; see [logo sources](src/ui/assets/agent-logos/README.md).

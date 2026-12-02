@@ -153,6 +153,8 @@ describe("Trace Model (coalesceEvents, buildConversationBlocks, extractTurnPromp
 
     const fromPreview = extractTurnPrompt(turn, null);
     assert.equal(fromPreview.body, "Read package.json");
+    const recovered = extractTurnPrompt({ ...turn, trigger_seq: 77, prompt_preview: turn.prompt_preview + "\nCurrent Trigger Message (#77):\n#77 [main] coordinator (brief): @w1 Check receipt" });
+    assert.equal(recovered.body, "Check receipt");
     assert.ok(fromPreview.fullRaw.includes("You are worker '@w1'"));
   });
 

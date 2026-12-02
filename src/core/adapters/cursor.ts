@@ -10,6 +10,7 @@ import {
   strVal,
   type AdapterCapabilities,
   type AdapterRunInput,
+  type AdapterRunResult,
   type NormalizedEvent,
   type StreamTurnTracker,
   type UsageSummary,
@@ -21,6 +22,16 @@ import {
   parseCursorModelsOutput,
   runCliListCmd,
 } from "./models.js";
+
+function cursorReadonlyExtraArgsConflict(extraArgs: string[] | undefined): boolean {
+  const args = extraArgs ?? [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "-f" || arg === "--force" || arg === "--yolo" || arg === "--sandbox=disabled") return true;
+    if (arg === "--sandbox" && args[index + 1] === "disabled") return true;
+  }
+  return false;
+}
 
 export class CursorAdapter extends BaseCliAdapter {
   readonly id = "cursor" as const;
@@ -59,7 +70,7 @@ export class CursorAdapter extends BaseCliAdapter {
       args.push("--resume", input.sessionId);
     }
     if (input.mode === "readonly") {
-      args.push("--mode", "ask", "--trust", "--workspace", input.cwd);
+      args.push("--mode", "ask", "--sandbox", "enabled", "--trust", "--workspace", input.cwd);
     } else {
       args.push("-f", "--trust", "--workspace", input.cwd);
     }
@@ -85,6 +96,25 @@ export class CursorAdapter extends BaseCliAdapter {
     return { args };
   }
 
+  override async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+    if (input.mode === "readonly" && cursorReadonlyExtraArgsConflict(input.override?.extraArgs)) {
+      const errorMessage = "Conflicting extraArgs are not permitted in Cursor readonly mode.";
+      input.onEvent({ kind: "error", title: "Config", content: errorMessage });
+      return {
+        ok: false,
+        outputText: "",
+        actualModel: null,
+        errorKind: "config_error",
+        errorMessage,
+        usage: buildEstimatedUsage(input.prompt, ""),
+        durationMs: 0,
+        toolCallsCount: 0,
+        exitCode: null,
+      };
+    }
+    return super.runTurn(input);
+  }
+
   protected handleStdoutLine(
     line: string,
     tracker: StreamTurnTracker,
@@ -92,6 +122,7 @@ export class CursorAdapter extends BaseCliAdapter {
   ): void {
     const obj = safeJsonParse(line);
     if (!obj) {
+      tracker.finalReply = null;
       tracker.textParts.push(line);
       emit({ kind: "text", content: line });
       return;
@@ -107,6 +138,7 @@ export class CursorAdapter extends BaseCliAdapter {
 
     const type = (strVal(obj.type) ?? "").toLowerCase();
     const subtype = (strVal(obj.subtype) ?? "").toLowerCase();
+    if (type !== "result") tracker.finalReply = null;
 
     if (type === "system") {
       const model = strVal(obj.model);
@@ -174,6 +206,7 @@ export class CursorAdapter extends BaseCliAdapter {
     }
 
     if (type === "result") {
+      tracker.finalReply = null;
       if (obj.is_error === true) {
         const errText = strVal(obj.result) ?? strVal(obj.error) ?? JSON.stringify(obj);
         tracker.lastErrorText = errText;
@@ -182,7 +215,10 @@ export class CursorAdapter extends BaseCliAdapter {
         return;
       }
       const resText = strVal(obj.result);
-      if (resText) tracker.lastResultText = resText;
+      if (resText) {
+        tracker.lastResultText = resText;
+        tracker.finalReply = resText;
+      }
       return;
     }
 

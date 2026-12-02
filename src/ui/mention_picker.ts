@@ -1,4 +1,5 @@
-import type { BackendId, ChannelRecord, WorkerSummary } from "../shared/types.js";
+import type { BackendId, ChannelRecord, StaffRosterMember, WorkerSummary } from "../shared/types.js";
+import { duplicateWorkerDisplayNames, workerDisplayName, workerHasCustomDisplayName, workerHeadingLabel } from "./swarm_view_model.js";
 
 export interface MentionCandidate {
   kind: "all" | "worker" | "channel";
@@ -24,7 +25,7 @@ export interface MentionTrigger {
 export function detectMentionTrigger(value: string, cursorPos: number): MentionTrigger | null {
   const clamped = Math.max(0, Math.min(cursorPos, value.length));
   const before = value.slice(0, clamped);
-  const match = before.match(/(?:^|[^a-zA-Z0-9._-])(@([a-zA-Z0-9#_-]*))$/);
+  const match = before.match(/(?:^|[^a-zA-Z0-9._-])(@([a-zA-Z0-9#_\-\u4e00-\u9fff]*))$/);
   if (!match) return null;
   const fullToken = match[1]!;
   const query = match[2] ?? "";
@@ -38,11 +39,13 @@ export function detectMentionTrigger(value: string, cursorPos: number): MentionT
 export function buildMentionCandidates(params: {
   workers: WorkerSummary[];
   channels: ChannelRecord[];
+  staffRoster?: readonly StaffRosterMember[] | null;
   effectiveDefaults?: Partial<Record<BackendId, { model?: string; effort?: string }>>;
   avatarFor: (backend: string) => { letter: string; bg: string };
   stateLabel: (st: string) => string;
 }): MentionCandidate[] {
   const activeWorkers = params.workers.filter((w) => w.state !== "killed");
+  const dups = duplicateWorkerDisplayNames(activeWorkers, params.staffRoster);
   const out: MentionCandidate[] = [
     {
       kind: "all",
@@ -58,14 +61,19 @@ export function buildMentionCandidates(params: {
   for (const w of activeWorkers) {
     const model = w.model || params.effectiveDefaults?.[w.backend]?.model || "CLI 默认";
     const av = params.avatarFor(w.backend);
+    const hasCustom = workerHasCustomDisplayName(w, params.staffRoster);
+    const disp = workerDisplayName(w, params.staffRoster);
+    const label = hasCustom ? workerHeadingLabel(w, params.staffRoster, dups) : `@${w.name}`;
     out.push({
       kind: "worker",
       insertText: `@${w.name}`,
-      label: `@${w.name}`,
-      sublabel: `${w.backend} · ${model} · ${params.stateLabel(w.state)}`,
-      avatarLetter: av.letter,
+      label,
+      sublabel: hasCustom
+        ? `@${w.name} · ${w.backend} · ${model} · ${params.stateLabel(w.state)}`
+        : `${w.backend} · ${model} · ${params.stateLabel(w.state)}`,
+      avatarLetter: hasCustom ? disp.slice(0, 1).toUpperCase() : av.letter,
       avatarBg: av.bg,
-      searchText: `${w.name} ${w.backend} ${model} ${w.role}`.toLowerCase(),
+      searchText: `${hasCustom ? `${disp} ` : ""}${w.name} ${w.backend} ${model} ${w.role}`.toLowerCase(),
     });
   }
 
@@ -110,11 +118,14 @@ export function filterMentionCandidates(
     (c) => c.label.toLowerCase().includes(q) || c.searchText.includes(q),
   );
   return matched.sort((a, b) => {
-    const aName = a.label.slice(1).toLowerCase();
-    const bName = b.label.slice(1).toLowerCase();
-    const aRank = aName === q ? 0 : aName.startsWith(q) ? 1 : 2;
-    const bRank = bName === q ? 0 : bName.startsWith(q) ? 1 : 2;
-    return aRank - bRank;
+    const rank = (c: MentionCandidate) => {
+      const labelName = c.label.replace(/^@/, "").toLowerCase();
+      const seatName = c.insertText.slice(1).toLowerCase();
+      if (labelName === q || seatName === q) return 0;
+      if (labelName.startsWith(q) || seatName.startsWith(q)) return 1;
+      return 2;
+    };
+    return rank(a) - rank(b);
   });
 }
 
