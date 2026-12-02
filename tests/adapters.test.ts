@@ -13,14 +13,15 @@ import {
   parseTraeModelsOutput,
 } from "../src/core/adapters/models.js";
 import { AgyAdapter } from "../src/core/adapters/agy.js";
-import { BaseCliAdapter, classifyError, createTurnTracker, spawnStreamingCli } from "../src/core/adapters/base.js";
-import { CodeBuddyAdapter } from "../src/core/adapters/codebuddy.js";
+import { BaseCliAdapter, classifyError, createTurnTracker, spawnStreamingCli, type AdapterTurnApprovalBridge } from "../src/core/adapters/base.js";
+import { CodeBuddyAdapter, extractCodeBuddyTurnCredits } from "../src/core/adapters/codebuddy.js";
 import { CodexAdapter } from "../src/core/adapters/codex.js";
 import { CursorAdapter } from "../src/core/adapters/cursor.js";
 import { GrokAdapter } from "../src/core/adapters/grok.js";
 import { MockAdapter } from "../src/core/adapters/mock.js";
 import { OpenCodeAdapter } from "../src/core/adapters/opencode.js";
-import { QoderAdapter } from "../src/core/adapters/qoder.js";
+import { decodeByteArrayOutput, extractBlockedAction } from "../src/core/adapters/permissions.js";
+import { extractQoderResultCredits, QoderAdapter } from "../src/core/adapters/qoder.js";
 import { TraeAdapter } from "../src/core/adapters/trae.js";
 
 const tmpDirs: string[] = [];
@@ -96,6 +97,7 @@ if (prompt === "fail") {
     assert.equal(ok.sessionId, "tr-thread");
     assert.equal(ok.actualModel, "doubao-seed-code");
     assert.equal(ok.outputText, "Fixture complete");
+    assert.equal(ok.finalReply, "Fixture complete");
     assert.equal(ok.toolCallsCount, 1);
     assert.equal(ok.usage.accuracy, "exact");
     assert.equal(ok.usage.cache_read_tokens, 200);
@@ -158,7 +160,11 @@ assert.equal(args[args.indexOf("--mode") + 1], "plan");
 assert.ok(!args.includes("--dangerously-skip-permissions"));
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 const step = (step_update) => send({ event: "step_update", step_update });
-const prompt = args[args.indexOf("-p") + 1];
+const [instructions, prompt] = args[args.indexOf("-p") + 1].split("\\n\\n");
+assert.match(instructions, /list_dir, grep_search and read_file/);
+assert.match(instructions, /Do not use run_command/);
+assert.match(instructions, /do not retry via another tool/);
+if (prompt === "resume-recover") assert.equal(args[args.indexOf("--conversation") + 1], "previous-session");
 if (prompt === "readonly-file") {
   step({ step_type: "tool", tool_name: "read_file", state: "error",
     tool_info: { error: { message: "permission check failed for read_file: user denied permission" } } });
@@ -168,32 +174,43 @@ if (prompt === "readonly-file") {
 step({ step_type: "agent_response", text_delta: "I will inspect the workspace." });
 step({ step_type: "tool", tool_name: "run_command", state: "error",
   tool_info: { error: { message: "permission check failed for unsandboxed command" } } });
-if (prompt === "recover") {
+if (prompt === "recover" || prompt === "resume-recover") {
   step({ step_type: "tool", tool_name: "read_file", state: "done", result: "source read" });
   send({ event: "result", result: { status: "SUCCESS", response: "[done] Verified using read_file.", conversation_id: "agy-test" } });
+} else if (prompt === "duplicate-reply") {
+  send({ event: "result", result: { status: "SUCCESS", response: "I will inspect the workspace." } });
 } else if (prompt === "terminal-error") {
   send({ event: "result", result: { status: "ERROR", error: "invalid model selection" } });
 } else {
-  send({ event: "result", result: { status: "SUCCESS", response: "I will inspect the workspace." } });
+  send({ event: "result", result: { status: "SUCCESS" } });
 }
 `, { mode: 0o700 });
     const adapter = new AgyAdapter();
-    const run = (prompt: string) => adapter.runTurn({
-      prompt, cwd: dir, mode: "readonly", timeoutMs: 5_000, hookMetricsDir: dir,
+    const run = (prompt: string, sessionId?: string) => adapter.runTurn({
+      prompt, sessionId, cwd: dir, mode: "readonly", timeoutMs: 5_000, hookMetricsDir: dir,
       override: { command: fake }, onEvent: () => {},
     });
     const blocked = await run("blocked");
     assert.equal(blocked.ok, false);
+    assert.equal(blocked.finalReply, null);
     assert.equal(blocked.errorKind, "permission_denied");
     assert.match(blocked.errorMessage ?? "", /no follow-up answer/);
+    assert.match(blocked.errorMessage ?? "", /required for run_command/);
+    const duplicate = await run("duplicate-reply");
+    assert.equal(duplicate.ok, true, duplicate.errorMessage ?? "");
+    assert.equal(duplicate.outputText.includes("I will inspect the workspace."), true);
+    assert.equal(/no follow-up answer/.test(duplicate.errorMessage ?? ""), false);
     const fileDenied = await run("readonly-file");
     assert.equal(fileDenied.ok, false);
     assert.equal(fileDenied.errorKind, "permission_denied");
+    assert.match(fileDenied.errorMessage ?? "", /required for read_file/);
     assert.match(fileDenied.errorMessage ?? "", /permitted workspace inputs/);
     const recovered = await run("recover");
     assert.equal(recovered.ok, true);
     assert.equal(recovered.outputText, "[done] Verified using read_file.");
+    assert.equal(recovered.finalReply, "[done] Verified using read_file.");
     assert.equal(recovered.sessionId, "agy-test");
+    assert.equal((await run("resume-recover", "previous-session")).ok, true);
     const failed = await run("terminal-error");
     assert.equal(failed.ok, false);
     assert.equal(failed.errorKind, "config_error");
@@ -227,6 +244,8 @@ if (prompt === "recover") {
 
     const cursorRo = new CursorAdapter().buildCommand(baseInput).args;
     assert.ok(cursorRo.includes("--mode") && cursorRo.includes("ask"));
+    const cursorSandbox = cursorRo.indexOf("--sandbox");
+    assert.ok(cursorSandbox !== -1 && cursorRo[cursorSandbox + 1] === "enabled");
     assert.ok(cursorRo.includes("--trust"));
     assert.ok(cursorRo.includes("--workspace") && cursorRo.includes("/tmp/proj"));
     const curModelIdx = cursorRo.indexOf("--model");
@@ -260,8 +279,23 @@ if (prompt === "recover") {
 
     const grokArgs = new GrokAdapter().buildCommand(baseInput).args;
     assert.ok(grokArgs.includes("streaming-json"));
-    assert.ok(grokArgs.includes("--permission-mode") && grokArgs.includes("plan"));
+    assert.ok(grokArgs.includes("--permission-mode") && grokArgs.includes("dontAsk"));
+    assert.ok(!grokArgs.includes("plan"));
+    const grokSbIdx = grokArgs.indexOf("--sandbox");
+    assert.ok(grokSbIdx !== -1 && grokArgs[grokSbIdx + 1] === "read-only");
+    assert.ok(grokArgs.includes("--deny") && grokArgs.includes("Write") && grokArgs.includes("Edit"));
+    assert.ok(!grokArgs.includes("--allow"));
     assert.ok(grokArgs.includes("-r") && grokArgs.includes("ses-123"));
+
+    const grokFreshArgs = new GrokAdapter().buildCommand({ ...baseInput, sessionId: null }).args;
+    assert.ok(grokFreshArgs.includes("--sandbox") && grokFreshArgs.includes("read-only"));
+    assert.ok(grokFreshArgs.includes("dontAsk") && grokFreshArgs.includes("Write"));
+    assert.ok(!grokFreshArgs.includes("--allow"));
+
+    const grokWriteArgs = new GrokAdapter().buildCommand({ ...baseInput, mode: "write" }).args;
+    assert.ok(grokWriteArgs.includes("--permission-mode") && grokWriteArgs.includes("bypassPermissions"));
+    assert.ok(!grokWriteArgs.includes("dontAsk"));
+    assert.ok(!grokWriteArgs.includes("--sandbox"));
 
     const ocArgs = new OpenCodeAdapter().buildCommand({ ...baseInput, mode: "write" }).args;
     assert.deepEqual(ocArgs.slice(0, 4), ["run", "--format", "json", "--thinking"]);
@@ -316,13 +350,32 @@ if (prompt === "recover") {
         qoderRo.includes("--disallowed-tools"),
     );
 
-    const cbArgs = new CodeBuddyAdapter().buildCommand(baseInput).args;
+    const cbCmd = new CodeBuddyAdapter().buildCommand(baseInput);
+    const cbArgs = cbCmd.args;
     assert.ok(cbArgs.includes("-p") && cbArgs.includes("stream-json") && cbArgs.includes("--verbose"));
     assert.ok(cbArgs.includes("-r") && cbArgs.includes("ses-123"));
-    assert.ok(cbArgs.includes("--permission-mode") && cbArgs.includes("plan"));
+    assert.ok(cbArgs.includes("--permission-mode") && cbArgs.includes("dontAsk"));
+    assert.ok(!cbArgs.includes("plan"));
+    assert.ok(!cbArgs.includes("--allowedTools"));
+    const cbDisIdx = cbArgs.indexOf("--disallowedTools");
+    assert.ok(cbDisIdx !== -1 && (cbArgs[cbDisIdx + 1] ?? "").split(",").includes("Bash"));
+    assert.ok(cbArgs.includes("--strict-mcp-config"));
+    assert.deepEqual(cbCmd.trailingArgs, ["--", baseInput.prompt]);
     assert.ok(cbArgs.includes("--model") && cbArgs.includes("test-model"));
     assert.ok(cbArgs.includes("--effort") && cbArgs.includes("high"));
     assert.ok(cbArgs.includes("--json-schema"));
+
+    const cbFreshCmd = new CodeBuddyAdapter().buildCommand({ ...baseInput, sessionId: null });
+    const cbFreshDisIdx = cbFreshCmd.args.indexOf("--disallowedTools");
+    assert.ok(cbFreshDisIdx !== -1 && (cbFreshCmd.args[cbFreshDisIdx + 1] ?? "").split(",").includes("Bash"));
+    assert.ok(!cbFreshCmd.args.includes("--allowedTools"));
+    assert.ok(cbFreshCmd.args.includes("--strict-mcp-config"));
+    assert.deepEqual(cbFreshCmd.trailingArgs, ["--", baseInput.prompt]);
+
+    const cbWriteCmd = new CodeBuddyAdapter().buildCommand({ ...baseInput, mode: "write" });
+    assert.ok(cbWriteCmd.args.includes("-y"));
+    assert.ok(!cbWriteCmd.args.includes("--strict-mcp-config"));
+    assert.deepEqual(cbWriteCmd.trailingArgs, ["--", baseInput.prompt]);
   });
 
   it("parses opencode multi-step JSON stream with exact accumulated tokens and cost", () => {
@@ -404,6 +457,62 @@ if (prompt === "recover") {
     assert.equal(tracker.usage?.total_tokens, 2550);
   });
 
+  it("keeps terminal review replies separate from progress, truncated frames and echoed input", () => {
+    const verdict = "[review_fail] commit: " + "b".repeat(40);
+    const simulate = (adapter: CodexAdapter | GrokAdapter, frames: object[]) => {
+      const parser = adapter as unknown as { handleStdoutLine(line: string, t: ReturnType<typeof createTurnTracker>, cb: () => void): void };
+      const t = createTurnTracker();
+      for (const frame of frames) parser.handleStdoutLine(JSON.stringify(frame), t, () => {});
+      return t.finalReply ?? null;
+    };
+    const msg = (text: string, type = "item.completed", phase?: string) => ({type, item: { type: "agent_message", text, phase }});
+    const done = {type:"turn.completed"};
+    assert.equal(simulate(new CodexAdapter(), [msg("正在核对。"), msg(verdict), done]), verdict);
+    assert.equal(simulate(new CodexAdapter(), [msg(verdict), msg("只有进度", "item.started"), done]), null);
+    assert.equal(simulate(new CodexAdapter(), [msg(verdict, "item.completed", "commentary"), done]), null);
+    assert.equal(simulate(new CodexAdapter(), [msg(verdict)]), null);
+    const grok = new GrokAdapter();
+    const chunks = [{type:"text", data:"[review_"}, {type:"text", data:verdict.slice(8)}];
+    const end = {type:"end", stopReason:"end_turn"};
+    assert.equal(simulate(grok, [{type:"text",data:"正在读。"}, {type:"tool_call"}, {type:"thinking"}, ...chunks, end]), verdict);
+    assert.equal(simulate(grok, [...chunks, {type:"user",text:verdict}, end]), null);
+    assert.equal(simulate(grok, [...chunks, {type:"end", stopReason:"length"}]), null);
+    assert.equal(simulate(grok, chunks), null);
+  });
+
+  it("uses AGY and Cursor result frames as terminal review replies, never progress text", () => {
+    const simulate = (adapter: AgyAdapter | CursorAdapter, frames: object[]) => {
+      const parser = adapter as unknown as { handleStdoutLine(line: string, t: ReturnType<typeof createTurnTracker>, cb: () => void): void };
+      const tracker = createTurnTracker();
+      for (const frame of frames) parser.handleStdoutLine(JSON.stringify(frame), tracker, () => {});
+      return tracker.finalReply ?? null;
+    };
+    const oldFail = "[review_fail] commit: " + "a".repeat(40);
+    const newPass = "[review_pass] commit: " + "b".repeat(40);
+    assert.equal(simulate(new AgyAdapter(), [
+      { event: "step_update", step_update: { step_type: "agent_response", text_delta: oldFail } },
+      { event: "result", result: { status: "SUCCESS", response: newPass } },
+    ]), newPass);
+    assert.equal(simulate(new AgyAdapter(), [
+      { event: "step_update", step_update: { step_type: "agent_response", text_delta: oldFail } },
+    ]), null);
+    assert.equal(simulate(new AgyAdapter(), [
+      { event: "step_update", step_update: { step_type: "agent_response", text_delta: oldFail } },
+      { event: "result", result: { status: "ERROR", response: newPass, error: "failed" } },
+    ]), null);
+    assert.equal(simulate(new CursorAdapter(), [
+      { type: "assistant", message: { content: [{ type: "text", text: oldFail }] } },
+      { type: "result", is_error: false, result: newPass },
+    ]), newPass);
+    assert.equal(simulate(new CursorAdapter(), [
+      { type: "assistant", message: { content: [{ type: "text", text: oldFail }] } },
+    ]), null);
+    assert.equal(simulate(new CursorAdapter(), [
+      { type: "assistant", message: { content: [{ type: "text", text: oldFail }] } },
+      { type: "result", is_error: true, result: newPass },
+    ]), null);
+  });
+
   it("runs fake streaming CLI subprocess via CursorAdapter, consumes hook metrics, and supports abort", async () => {
     const workDir = makeTempDir("poly-cursor-sim-");
     const hookDir = makeTempDir("poly-cursor-hooks-");
@@ -419,7 +528,7 @@ if (args.includes("--slow")) {
   console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "thinking", thinking: "checking" }] } }));
   console.log(JSON.stringify({ type: "tool_call", subtype: "started", tool_call: { readToolCall: { args: { path: "a.ts" } } } }));
   console.log(JSON.stringify({ type: "tool_call", subtype: "completed", tool_call: { readToolCall: { result: { ok: true } } } }));
-  console.log(JSON.stringify({ type: "result", session_id: "cur-ses-77", result: "[done] verified" }));
+  if (!args.includes("--no-result")) console.log(JSON.stringify({ type: "result", session_id: "cur-ses-77", result: "[done] verified" }));
 }
 `,
       { mode: 0o755 },
@@ -446,11 +555,25 @@ if (args.includes("--slow")) {
     assert.equal(res.ok, true);
     assert.equal(res.sessionId, "cur-ses-77");
     assert.equal(res.outputText, "[done] verified");
+    assert.equal(res.finalReply, "[done] verified");
     assert.equal(res.toolCallsCount, 1);
     assert.equal(res.usage.accuracy, "hook");
     assert.equal(res.usage.input_tokens, 888);
     assert.equal(res.usage.output_tokens, 111);
     assert.ok(events.some((e) => e.kind === "thought"));
+
+    const noTerminal = await adapter.runTurn({
+      cwd: workDir,
+      prompt: "review",
+      mode: "readonly",
+      timeoutMs: 5000,
+      hookMetricsDir: hookDir,
+      override: { command: fakeScript, extraArgs: ["--no-result"] },
+      onEvent: () => {},
+    });
+    assert.equal(noTerminal.ok, true);
+    assert.equal(noTerminal.outputText.includes("[done] verified"), false);
+    assert.equal(noTerminal.finalReply, null);
 
     // Abort cancellation check
     const controller = new AbortController();
@@ -778,6 +901,7 @@ process.stdout.write(JSON.stringify({ type:"item.completed", item:{type:"agent_m
     assert.equal(cbTracker.sessionId, "cb-ok-1");
     assert.equal(cbTracker.toolCallsCount, 1);
     assert.equal(cbTracker.lastResultText, "@coordinator [review_pass] poly-swarm v0.1.0");
+    assert.equal(cbTracker.finalReply, "@coordinator [review_pass] poly-swarm v0.1.0");
     assert.equal(cbTracker.textParts.join(""), "@coordinator [review_pass] poly-swarm v0.1.0");
     assert.equal(cbEvents.some((e) => e.kind === "raw"), false);
     assert.ok(cbEvents.some((e) => e.kind === "thought"));
@@ -1306,6 +1430,481 @@ console.log(JSON.stringify({ type: "end", stopReason: "cancelled", usage: { inpu
     });
     assert.equal(grokRes.ok, false);
     assert.equal(grokRes.errorKind, "permission_denied");
-    assert.match(grokRes.errorMessage ?? "", /required approval/);
+    assert.match(grokRes.errorMessage ?? "", /approval required for codegraph__codegraph_explore/);
+    assert.doesNotMatch(grokRes.errorMessage ?? "", /MCP/);
+
+    // Grok Bash byte-array decoding & ANSI stripping
+    const grokParser = new GrokAdapter() as unknown as {
+      handleStdoutLine: (l: string, t: ReturnType<typeof createTurnTracker>, emit: (e: unknown) => void) => void;
+    };
+    const byteTracker = createTurnTracker();
+    const byteEvents: Array<{ kind: string; title?: string; content: string }> = [];
+    grokParser.handleStdoutLine(
+      JSON.stringify({
+        type: "tool_call_update",
+        toolCallId: "call-bash-1",
+        status: "completed",
+        rawOutput: {
+          type: "Bash",
+          output: [...Buffer.from("\x1b[1mhi\x1b[0m\n")],
+          output_for_prompt: "",
+        },
+      }),
+      byteTracker,
+      (e) => byteEvents.push(e as { kind: string; title?: string; content: string }),
+    );
+    assert.ok(byteEvents.some((e) => e.kind === "tool_result" && e.title === "Bash" && e.content === "hi\n"));
+
+    // Empty byte array must not mask non-empty failure content
+    const emptyByteEvents: Array<{ kind: string; title?: string; content: string }> = [];
+    grokParser.handleStdoutLine(
+      JSON.stringify({
+        type: "tool_call_update",
+        toolCallId: "call-bash-2",
+        status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "command denied" } }],
+        rawOutput: { type: "Bash", output: [], output_for_prompt: "" },
+      }),
+      byteTracker,
+      (e) => emptyByteEvents.push(e as { kind: string; title?: string; content: string }),
+    );
+    assert.ok(emptyByteEvents.some((e) => e.kind === "tool_result" && e.content === "command denied"));
+
+    // CodeBuddy extraArgs must be placed before `--` when spawned via BaseCliAdapter
+    const cbDir = makeTempDir("poly-cb-extra-");
+    const fakeCb = path.join(cbDir, "fake-cb");
+    fs.writeFileSync(
+      fakeCb,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+console.log(JSON.stringify({ type: "result", result: JSON.stringify(args) }));
+`,
+      { mode: 0o755 },
+    );
+    const cbRun = await new CodeBuddyAdapter().runTurn({
+      cwd: cbDir,
+      prompt: "--",
+      mode: "readonly",
+      timeoutMs: 5000,
+      hookMetricsDir: cbDir,
+      override: { command: fakeCb, extraArgs: ["--max-turns", "3"] },
+      onEvent: () => {},
+    });
+    assert.equal(cbRun.ok, true);
+    const receivedArgs = JSON.parse(cbRun.outputText) as string[];
+    assert.deepEqual(receivedArgs.slice(-4), ["--max-turns", "3", "--", "--"]);
+
+    // permissions.ts helpers unit tests
+    assert.equal(
+      extractBlockedAction(
+        "permission required: Execute `rtk ls -la` was not run, as a headless run cannot ask for approval",
+      ),
+      "Execute `rtk ls -la`",
+    );
+    assert.equal(extractBlockedAction("unrelated stderr"), null);
+    assert.equal(
+      decodeByteArrayOutput([...Buffer.from("\x1b]0;title\x07\x1b[32mok\x1b[0m\n")]),
+      "ok\n",
+    );
+    assert.equal(decodeByteArrayOutput([300]), null);
+    assert.equal(decodeByteArrayOutput("not-an-array"), null);
+
+    // Grok sandbox fail-closed & sandbox resume conflict
+    const sbFailDir = makeTempDir("poly-grok-sbfail-");
+    const fakeGrokSbFail = path.join(sbFailDir, "fake-grok-sbfail");
+    fs.writeFileSync(
+      fakeGrokSbFail,
+      `#!/usr/bin/env node
+console.error("warning: sandbox could not be applied: test");
+setTimeout(() => {
+  console.log(JSON.stringify({ type: "text", text: "should not complete" }));
+  console.log(JSON.stringify({ type: "end", stopReason: "end_turn" }));
+}, 2000);
+`,
+      { mode: 0o755 },
+    );
+    const sbFailStart = Date.now();
+    const sbFailRes = await new GrokAdapter().runTurn({
+      cwd: sbFailDir,
+      prompt: "inspect",
+      mode: "readonly",
+      timeoutMs: 5000,
+      hookMetricsDir: sbFailDir,
+      override: { command: fakeGrokSbFail },
+      onEvent: () => {},
+    });
+    assert.equal(sbFailRes.ok, false);
+    assert.equal(sbFailRes.errorKind, "config_error");
+    assert.match(sbFailRes.errorMessage ?? "", /fail-closed/i);
+    assert.ok(Date.now() - sbFailStart < 1500);
+
+    const fakeGrokSbConflict = path.join(sbFailDir, "fake-grok-sbconflict");
+    fs.writeFileSync(
+      fakeGrokSbConflict,
+      `#!/usr/bin/env node
+console.error("error: cannot resume session with a different sandbox profile");
+process.exit(1);
+`,
+      { mode: 0o755 },
+    );
+    const sbConflictRes = await new GrokAdapter().runTurn({
+      cwd: sbFailDir,
+      prompt: "continue",
+      mode: "readonly",
+      sessionId: "old",
+      timeoutMs: 5000,
+      hookMetricsDir: sbFailDir,
+      override: { command: fakeGrokSbConflict },
+      onEvent: () => {},
+    });
+    assert.equal(sbConflictRes.ok, false);
+    assert.equal(sbConflictRes.errorKind, "config_error");
+    assert.match(sbConflictRes.errorMessage ?? "", /fresh session/);
+  });
+
+  it("rejects conflicting Cursor readonly extraArgs before starting a process", async () => {
+    const dir = makeTempDir("poly-cursor-ro-");
+    const started = path.join(dir, "started");
+    const fake = path.join(dir, "cursor-fixture");
+    fs.writeFileSync(fake, `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(started)}, "1");
+console.log("ok");
+`, { mode: 0o755 });
+    const run = (extraArgs: string[]) => new CursorAdapter().runTurn({
+      cwd: dir,
+      prompt: "read",
+      mode: "readonly",
+      timeoutMs: 3000,
+      hookMetricsDir: dir,
+      override: { command: fake, extraArgs },
+      onEvent: () => {},
+    });
+    for (const extraArgs of [["-f"], ["--force"], ["--yolo"], ["--sandbox=disabled"], ["--sandbox", "disabled"]]) {
+      const blocked = await run(extraArgs);
+      assert.equal(blocked.ok, false, extraArgs.join(" "));
+      assert.equal(blocked.errorKind, "config_error");
+      assert.match(blocked.errorMessage ?? "", /Conflicting extraArgs are not permitted in Cursor readonly mode/);
+      assert.equal(fs.existsSync(started), false, extraArgs.join(" "));
+    }
+    const allowed = await run(["--sandbox", "enabled"]);
+    assert.equal(allowed.ok, true);
+    assert.equal(fs.existsSync(started), true);
+  });
+
+  it("classifies a Cursor quota signature through the adapter process", async () => {
+    const dir = makeTempDir("poly-cursor-quota-");
+    const fake = path.join(dir, "cursor-quota");
+    fs.writeFileSync(fake, `#!/usr/bin/env node
+console.error("ActionRequiredError: Increase limits for faster responses You're out of usage");
+process.exit(1);
+`, { mode: 0o755 });
+    const result = await new CursorAdapter().runTurn({
+      cwd: dir,
+      prompt: "read",
+      mode: "readonly",
+      timeoutMs: 3000,
+      hookMetricsDir: dir,
+      override: { command: fake },
+      onEvent: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.errorKind, "quota_exhausted");
+  });
+
+  it("reports CodeBuddy ACP health only when the binary is installed and protocol is acp", async () => {
+    const dir = makeTempDir("poly-cb-health-");
+    const fake = path.join(dir, "codebuddy");
+    fs.writeFileSync(fake, "#!/usr/bin/env node\nconsole.log('codebuddy test');\n", { mode: 0o755 });
+    const adapter = new CodeBuddyAdapter();
+    const acp = await adapter.checkHealth({ protocol: "acp", command: fake });
+    assert.equal(acp.installed, 1);
+    assert.equal(acp.supports_acp, 1);
+    assert.equal(acp.active_protocol, "acp");
+    const headless = await adapter.checkHealth({ command: fake });
+    assert.equal(headless.supports_acp, 0);
+    assert.equal(headless.active_protocol, "headless_cli");
+    const missingCommand = path.join(dir, "missing-codebuddy");
+    const missing = await adapter.checkHealth({ protocol: "acp", command: missingCommand });
+    assert.notEqual(missing.binary_path, missingCommand);
+    if (!missing.installed) {
+      assert.equal(missing.supports_acp, 0);
+      assert.equal(missing.active_protocol, "headless_cli");
+    } else {
+      assert.equal(missing.supports_acp, 1);
+      assert.equal(missing.active_protocol, "acp");
+    }
+  });
+
+  it("reads a nested AGY init session id and keeps permission denial after a non-JSON line", async () => {
+    const adapter = new AgyAdapter() as unknown as {
+      handleStdoutLine: (l: string, t: ReturnType<typeof createTurnTracker>, emit: (e: unknown) => void) => void;
+    };
+    const tracker = createTurnTracker();
+    adapter.handleStdoutLine(
+      JSON.stringify({ event: "init", init: { sessionId: "nested-agy-1", cwd: "/tmp/repo" } }),
+      tracker,
+      () => {},
+    );
+    assert.equal(tracker.sessionId, "nested-agy-1");
+
+    const dir = makeTempDir("poly-agy-noise-");
+    const fake = path.join(dir, "agy-noise");
+    fs.writeFileSync(fake, `#!/usr/bin/env node
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+send({ event: "step_update", step_update: { step_type: "tool", tool_name: "read_file", state: "error", tool_info: { error: { message: "permission check failed for read_file: user denied permission" } } } });
+process.stdout.write("not json and not an answer\\n");
+process.exit(0);
+`, { mode: 0o755 });
+    const denied = await new AgyAdapter().runTurn({
+      prompt: "look",
+      cwd: dir,
+      mode: "readonly",
+      timeoutMs: 4000,
+      hookMetricsDir: dir,
+      override: { command: fake },
+      onEvent: () => {},
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.errorKind, "permission_denied");
+    assert.match(denied.errorMessage ?? "", /no follow-up answer/);
+  });
+
+  it("asks the approval bridge for mock directives and records allow or reject", async () => {
+    const adapter = new MockAdapter();
+    const seen: string[] = [];
+    const bridge: AdapterTurnApprovalBridge = {
+      async requestApproval(req) {
+        seen.push(req.title);
+        if (req.title === "Write") {
+          return { approvalId: "m-2", decision: "reject_once" as const, selectedOptionId: "reject-once", reasonCode: "user_rejected" as const };
+        }
+        return { approvalId: "m-1", decision: "allow_once" as const, selectedOptionId: "allow-once", reasonCode: "user_approved" as const };
+      },
+      markDelivery(id: string, status: string) {
+        seen.push(`${id}:${status}`);
+      },
+    };
+    const rejected = await adapter.runTurn({
+      cwd: "/tmp",
+      prompt: '[MOCK:{"approvals":[{"title":"Read","toolName":"Read"},{"title":"Write","toolName":"Write"}],"text":"after"}]',
+      mode: "write",
+      timeoutMs: 1000,
+      hookMetricsDir: "/tmp",
+      approvalBridge: bridge,
+      onEvent: () => {},
+    });
+    assert.deepEqual(seen, ["Read", "m-1:sent", "Write", "m-2:sent"]);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.errorKind, "permission_denied");
+    assert.match(rejected.outputText, /approved:Read/);
+    assert.match(rejected.outputText, /rejected:Write/);
+
+    const allowed = await adapter.runTurn({
+      cwd: "/tmp",
+      prompt: '[MOCK:{"approvals":[{"title":"Read"}],"text":"done-read"}]',
+      mode: "write",
+      timeoutMs: 1000,
+      hookMetricsDir: "/tmp",
+      approvalBridge: bridge,
+      onEvent: () => {},
+    });
+    assert.equal(allowed.ok, true);
+    assert.match(allowed.outputText, /approved:Read/);
+    assert.match(allowed.outputText, /done-read/);
+  });
+
+  it("reads credits only from CodeBuddy terminal snapshots while retaining token usage updates", async () => {
+    assert.deepEqual(
+      extractCodeBuddyTurnCredits({
+        type: "result",
+        _meta: {
+          "codebuddy.ai/turnUsage": {
+            version: 1,
+            scope: "turn",
+            kind: "snapshot",
+            total: { credits: 0, creditStatus: "known" },
+          },
+        },
+      }),
+      { credits: 0, scope: "turn", status: "known" },
+    );
+    assert.deepEqual(
+      extractCodeBuddyTurnCredits({
+        type: "result",
+        _meta: {
+          "codebuddy.ai/turnUsage": {
+            version: 1,
+            scope: "turn",
+            kind: "snapshot",
+            total: { credits: 1.5, creditStatus: "partial" },
+          },
+        },
+      }),
+      { credits: 1.5, scope: "turn", status: "partial" },
+    );
+    assert.equal(
+      extractCodeBuddyTurnCredits({
+        type: "result",
+        _meta: {
+          "codebuddy.ai/turnUsage": {
+            version: 1,
+            scope: "turn",
+            kind: "snapshot",
+            total: { credits: 0, creditStatus: "unknown" },
+          },
+        },
+      }),
+      null,
+    );
+    assert.equal(
+      extractCodeBuddyTurnCredits({
+        type: "result",
+        _meta: {
+          "codebuddy.ai/turnUsage": {
+            version: 2,
+            scope: "turn",
+            kind: "snapshot",
+            total: { credits: 2, creditStatus: "known" },
+          },
+        },
+      }),
+      null,
+    );
+
+    const dir = makeTempDir("poly-cb-credits-");
+    const fakeKnown = path.join(dir, "fake-cb-known.mjs");
+    fs.writeFileSync(
+      fakeKnown,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "cb-c1", model: "hy4-preview" }));
+console.log(JSON.stringify({
+  type: "system",
+  subtype: "usage_update",
+  usage: { input_tokens: 100, output_tokens: 20 },
+  _meta: { "codebuddy.ai/turnUsage": { version: 1, scope: "turn", kind: "snapshot", total: { credits: 2.5, creditStatus: "known" } } }
+}));
+console.log(JSON.stringify({
+  type: "result",
+  is_error: false,
+  session_id: "cb-c1",
+  result: "ok",
+  _meta: { "codebuddy.ai/turnUsage": { version: 1, scope: "turn", kind: "snapshot", total: { credits: 2.5, creditStatus: "known" } } }
+}));
+`,
+      { mode: 0o755 },
+    );
+    const knownRes = await new CodeBuddyAdapter().runTurn({
+      cwd: dir,
+      prompt: "credits",
+      mode: "readonly",
+      timeoutMs: 5000,
+      hookMetricsDir: dir,
+      override: { command: fakeKnown },
+      onEvent: () => {},
+    });
+    assert.equal(knownRes.ok, true);
+    assert.equal(knownRes.usage.accuracy, "exact");
+    assert.equal(knownRes.usage.input_tokens, 100);
+    assert.equal(knownRes.usage.output_tokens, 20);
+    assert.equal(knownRes.usage.provider_credits, 2.5);
+    assert.equal(knownRes.usage.provider_credits_scope, "turn");
+    assert.equal(knownRes.usage.provider_credits_status, "known");
+
+    // Resume replay without turnUsage and system usage_update only must leave credits empty.
+    const fakeReplay = path.join(dir, "fake-cb-replay.mjs");
+    fs.writeFileSync(
+      fakeReplay,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({
+  type: "system",
+  subtype: "usage_update",
+  _meta: { "codebuddy.ai/turnUsage": { version: 1, scope: "turn", kind: "snapshot", total: { credits: 9.9, creditStatus: "known" } } }
+}));
+console.log(JSON.stringify({
+  type: "result",
+  is_error: false,
+  session_id: "cb-c1",
+  result: "replayed"
+}));
+`,
+      { mode: 0o755 },
+    );
+    const replayRes = await new CodeBuddyAdapter().runTurn({
+      cwd: dir,
+      prompt: "replay",
+      mode: "readonly",
+      sessionId: "cb-c1",
+      timeoutMs: 5000,
+      hookMetricsDir: dir,
+      override: { command: fakeReplay },
+      onEvent: () => {},
+    });
+    assert.equal(replayRes.ok, true);
+    assert.equal(replayRes.usage.provider_credits ?? null, null);
+    assert.equal(replayRes.usage.provider_credits_scope ?? null, null);
+    assert.equal(replayRes.usage.provider_credits_status ?? null, null);
+  });
+
+  it("extracts Qoder result.total_credits strictly as a session snapshot and ignores assistant usage credits", async () => {
+    assert.deepEqual(
+      extractQoderResultCredits({ type: "result", total_credits: 0 }),
+      { credits: 0, scope: "session", status: "known" },
+    );
+    assert.equal(
+      extractQoderResultCredits({ type: "assistant", message: { usage: { credits: 5 } } }),
+      null,
+    );
+    assert.equal(
+      extractQoderResultCredits({ type: "result", total_credits: -1 }),
+      null,
+    );
+
+    const dir = makeTempDir("poly-qoder-credits-");
+    const fakeQoder = path.join(dir, "fake-qoder.mjs");
+    fs.writeFileSync(
+      fakeQoder,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ type: "assistant", message: { usage: { credits: 99 } }, text: "working" }));
+console.log(JSON.stringify({ type: "result", session_id: "qd-1", result: "done", total_credits: 4.25 }));
+`,
+      { mode: 0o755 },
+    );
+    const resWithCredits = await new QoderAdapter().runTurn({
+      cwd: dir,
+      prompt: "hello",
+      mode: "readonly",
+      timeoutMs: 5000,
+      hookMetricsDir: dir,
+      override: { command: fakeQoder },
+      onEvent: () => {},
+    });
+    assert.equal(resWithCredits.ok, true);
+    assert.equal(resWithCredits.finalReply, "done");
+    assert.equal(resWithCredits.usage.provider_credits, 4.25);
+    assert.equal(resWithCredits.usage.provider_credits_scope, "session");
+    assert.equal(resWithCredits.usage.provider_credits_status, "known");
+
+    const fakeQoderNoCredits = path.join(dir, "fake-qoder-none.mjs");
+    fs.writeFileSync(
+      fakeQoderNoCredits,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ type: "assistant", message: { usage: { credits: 99 } }, text: "only assistant" }));
+console.log(JSON.stringify({ type: "result", session_id: "qd-2", result: "done" }));
+`,
+      { mode: 0o755 },
+    );
+    const resNoCredits = await new QoderAdapter().runTurn({
+      cwd: dir,
+      prompt: "hello",
+      mode: "readonly",
+      timeoutMs: 5000,
+      hookMetricsDir: dir,
+      override: { command: fakeQoderNoCredits },
+      onEvent: () => {},
+    });
+    assert.equal(resNoCredits.ok, true);
+    assert.equal(resNoCredits.finalReply, "done");
+    assert.equal(resNoCredits.usage.provider_credits ?? null, null);
+    assert.equal(resNoCredits.usage.provider_credits_scope ?? null, null);
   });
 });

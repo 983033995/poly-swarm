@@ -1,4 +1,4 @@
-import type { UiPreferencesRecord } from "../shared/types.js";
+import type { TeamTaskNextActor, TeamTaskReasonCode, TeamTaskStage, UiPreferencesRecord } from "../shared/types.js";
 
 export type UiLanguage = "zh-CN" | "en";
 export type UiTheme = "system" | "dark" | "light";
@@ -28,6 +28,8 @@ const zh: Record<string, string> = {
   implement: "实现", review: "审校", research: "调研", architect: "架构", readOnlySkill: "只读",
   billingUnknown: "计费方式未确认", displaySettings: "工作台显示",
   actionComplete: "操作已完成", copyManually: "请手动复制", recentSignals: "仅展示近期信号",
+  pendingApproval: "待审批", toolApprovalTitle: "工具审批请求", allowOnce: "允许一次", rejectOnce: "拒绝",
+  takeover: "终端接管", takeoverCopied: "已复制终端接管命令", takeoverCopyFailed: "复制失败，请手动复制",
   reassigning: "借调中", noPricing: "暂无计价记录", reviewCandidates: "检查审校候选",
   workbench: "工作台", flow: "流程", chat: "群聊", people: "人力", global: "全局",
   globalHr: "全局 HR", humanResources: "人力资源", projectHistory: "项目组历史", settings: "设置",
@@ -44,7 +46,7 @@ const zh: Record<string, string> = {
   staffRole: "默认执行权限", staffCapability: "调度专长", staffBio: "能力专长简介",
   studioOpenChat: "对话",
   refresh: "刷新", companies: "外包公司", employees: "员工", dispatchRules: "调度规则",
-  running: "执行中", acceptance: "待验收", risk: "风险", idle: "待命", all: "全部",
+  running: "执行中", todo: "待办", risk: "风险", idle: "待命", all: "全部",
   waiting: "待命", stopped: "已中断", killed: "已释放", error: "异常", done: "已完成",
   noProject: "本会话尚未关联项目组", noProjectHint: "为避免跨窗口串台，未绑定的新会话不会自动载入其他会话的工作台。可在主对话发起任务，或在下方选择已有团队接入本会话。",
   viewGlobalHr: "查看全局人力资源", historyProjects: "历史项目组", readonly: "只读回看",
@@ -129,6 +131,29 @@ const zh: Record<string, string> = {
   vendorModelDefault: "CLI 默认",
   vendorNoUsage: "暂无该公司调用记录",
   vendorTotalLabel: "该公司总计",
+  companyRegistry: "多后端注册公司",
+  customAgents: "自定义 ACP Agent",
+  registerCompany: "注册公司",
+  saveCompany: "保存公司",
+  saveAgent: "保存 Agent",
+  clearCooldown: "清除冷却",
+  missingEnv: "缺少环境文件",
+  companyReady: "就绪",
+  profileHint: "目录",
+  agentCommand: "命令",
+  companyLocalOnly: "配置目录与环境文件只在本机保存；面板仅显示目录末级名称。",
+  agentLocalOnly: "自定义 Agent 仅在本机 backends.json 中定义可执行体；项目策略只能引用已注册 ID，不能写入 env 明文。",
+  deleteLabel: "删除",
+  clearProfileDir: "清空配置目录",
+  clearEnvFile: "清空环境文件",
+  clearArgs: "清空启动参数",
+  clearEnv: "清空环境变量",
+  keepBlankHint: "留空保持不变",
+  existingEnvHint: "已配置环境文件，留空保持不变",
+  existingArgsHint: "已有启动参数，留空保持不变",
+  existingEnvKeysHint: "已有环境变量，留空保持不变",
+  useDefaultCompany: "不使用公司（默认账号）",
+  staffCompany: "绑定公司",
 };
 
 const en: Record<string, string> = {
@@ -146,6 +171,8 @@ const en: Record<string, string> = {
   implement: "Implement", review: "Review", research: "Research", architect: "Architecture", readOnlySkill: "Read-only",
   billingUnknown: "Billing not confirmed", displaySettings: "Workbench display",
   actionComplete: "Action completed", copyManually: "Copy manually", recentSignals: "Recent signals only",
+  pendingApproval: "Approval needed", toolApprovalTitle: "Tool approval required", allowOnce: "Allow once", rejectOnce: "Reject",
+  takeover: "Resume in Terminal", takeoverCopied: "Terminal command copied", takeoverCopyFailed: "Copy failed",
   reassigning: "Handoff pending", noPricing: "No pricing data", reviewCandidates: "Check review candidates",
   workbench: "Workbench", flow: "Flow", chat: "Chat", people: "Staff", global: "Global",
   globalHr: "Global HR ↗", humanResources: "People", projectHistory: "Project history", settings: "Settings",
@@ -162,7 +189,7 @@ const en: Record<string, string> = {
   staffRole: "Default Execution Permissions", staffCapability: "Dispatch Specialty", staffBio: "Specialty Bio",
   studioOpenChat: "Open Chat",
   refresh: "Refresh", companies: "Vendors", employees: "Employees", dispatchRules: "Dispatch rules",
-  running: "Running", acceptance: "To Review", risk: "Risk", idle: "Idle", all: "All",
+  running: "Running", todo: "To Do", risk: "Risk", idle: "Idle", all: "All",
   waiting: "Idle", stopped: "Stopped", killed: "Released", error: "Error", done: "Done",
   noProject: "No project team linked to this session", noProjectHint: "To prevent cross-session mix-ups, unbound sessions do not auto-load another conversation's workbench. Start a task in chat or attach a team below.",
   viewGlobalHr: "View global people", historyProjects: "Project history", readonly: "Read-only",
@@ -247,6 +274,74 @@ const en: Record<string, string> = {
   vendorModelDefault: "CLI default",
   vendorNoUsage: "No usage recorded for this vendor yet",
   vendorTotalLabel: "Vendor total",
+  companyRegistry: "Registered companies",
+  customAgents: "Custom ACP agents",
+  registerCompany: "Register company",
+  saveCompany: "Save company",
+  saveAgent: "Save agent",
+  clearCooldown: "Clear cooldown",
+  missingEnv: "Missing env file",
+  companyReady: "Ready",
+  profileHint: "Dir",
+  agentCommand: "Command",
+  companyLocalOnly: "Profile and env paths stay local; the panel only shows a directory hint.",
+  agentLocalOnly: "Custom agents define their executable only in local backends.json; project policy may only reference registered ids, never env values.",
+  deleteLabel: "Delete",
+  clearProfileDir: "Clear profile directory",
+  clearEnvFile: "Clear env file",
+  clearArgs: "Clear arguments",
+  clearEnv: "Clear environment",
+  keepBlankHint: "Leave blank to keep",
+  existingEnvHint: "Env file configured; leave blank to keep",
+  existingArgsHint: "Arguments configured; leave blank to keep",
+  existingEnvKeysHint: "Environment configured; leave blank to keep",
+  useDefaultCompany: "No company (default account)",
+  staffCompany: "Company",
+};
+
+const taskCopy: Record<TeamTaskStage | NonNullable<TeamTaskNextActor> | TeamTaskReasonCode |
+  "title" | "next" | "none" | "acceptance" | "evidence" | "preview" | "previewHint", [string, string]> = {
+  title: ["团队任务", "Team task"],
+  next: ["下一步", "Up next"],
+  none: ["无需接手", "No action needed"],
+  acceptance: ["验收清单", "Acceptance checklist"],
+  evidence: ["交付证据", "Delivery evidence"],
+  preview: ["分工预览", "Assignment preview"],
+  previewHint: ["仅预览，尚未启动成员。", "Preview only. No workers started."],
+  assigned: ["已分配", "Assigned"],
+  implementing: ["实现中", "Implementing"],
+  reviewing: ["审校中", "Reviewing"],
+  revising: ["修订中", "Revising"],
+  needs_attention: ["需要人工关注", "Needs attention"],
+  reviewed: ["审校通过", "Reviewed"],
+  merged: ["已合入", "Merged"],
+  author: ["作者", "Author"],
+  reviewer: ["审校员", "Reviewer"],
+  user: ["你", "You"],
+  preparing: ["准备中，请勿重复派发。", "Preparing. Do not dispatch again."],
+  preparation_failed: ["准备失败，请查看原因后再试。", "Preparation failed. Check the cause before retrying."],
+  preparation_interrupted: ["准备中断，请先检查工作台。", "Preparation interrupted. Check the workbench first."],
+  write_outcome_unknown: ["写入结果未知，请先核对工作区。", "Write outcome unknown. Inspect the worktree first."],
+  review_retry_limit: ["审校重试已达上限，请检查审校记录。", "Review retry limit reached. Check the review history."],
+  repeated_finding: ["同一阻断问题在不同提交中再次出现；本次退回未自动唤醒作者。请协调者核对任务范围、关联场景和关闭条件。", "The same blocker recurred across revisions; this rejection did not automatically wake the author. The coordinator should review the task scope, affected scenarios, and closure criteria."],
+  review_blocked: ["审校受阻，请查看证据。", "Review blocked. Inspect the evidence."],
+  same_sha_rereview_blocked: ["同一提交不能重复审校，请先提交修订。", "Submit a revision before requesting another review."],
+  seat_unavailable: ["所需席位不可用。", "A required seat is unavailable."],
+  git_unverified: ["尚未核实 Git 状态。", "Git status is unverified."],
+  dirty_worktree: ["工作区有未提交改动。", "The worktree has uncommitted changes."],
+  wrong_branch: ["席位不在指定分支。", "The seat is on the wrong branch."],
+  stale_submission: ["提交证据已过期，请重新核对。", "Submission is stale. Verify it again."],
+  no_submitted_commit: ["尚无已提交的交付记录。", "No submitted commit is recorded."],
+  review_queued: ["审校正在排队。", "Review is queued."],
+  review_running: ["正在独立审校。", "Independent review is in progress."],
+  review_passed: ["独立审校通过，等待确认合入。", "Independent review passed. Awaiting merge confirmation."],
+  changes_requested: ["审校要求修订。", "Review requested changes."],
+  author_running: ["作者正在处理。", "The author is working."],
+  author_queued: ["作者正在排队。", "The author is queued."],
+  review_not_scheduled: ["尚未安排审校。", "Review has not been scheduled."],
+  author_retry_required: ["请检查作者的执行记录后重试。", "Check the author's run before retrying."],
+  closed_without_delivery: ["本轮已结束，未完成交付。", "The wave closed without delivery."],
+  merge_verified: ["已核实提交合入。", "Merge verified."],
 };
 
 let preferences = { ...DEFAULTS };
@@ -258,6 +353,11 @@ export function hydratePreferences(value: UiPreferences): void {
 export function getPreferences(): UiPreferences { return { ...preferences }; }
 export function getLanguage(): UiLanguage { return preferences.language; }
 export function t(key: string, vars: Record<string, string | number> = {}): string {
+  if (key.startsWith("task.")) {
+    const entry = key.slice(5) as keyof typeof taskCopy;
+    if (Object.hasOwn(taskCopy, entry)) return taskCopy[entry][preferences.language === "en" ? 1 : 0];
+    return entry;
+  }
   const dict = preferences.language === "en" ? en : zh;
   let text = dict[key] ?? zh[key] ?? key;
   for (const [name, value] of Object.entries(vars)) text = text.replaceAll(`{${name}}`, String(value));

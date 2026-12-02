@@ -1,4 +1,9 @@
-import type { BackendId, StaffAvatarId, WorkerRole, WorkerSummary } from "../shared/types.js";
+import {
+  isEastAsianAvatarId,
+  STUDIO_CLASSIC_AVATAR_IDS,
+  type StudioClassicAvatarId,
+} from "../shared/avatars.js";
+import type { BackendId, StaffAvatarId, StaffRosterMember, WorkerRole, WorkerSummary } from "../shared/types.js";
 import { BRAND_LOGO_URI } from "./assets_inline.generated.js";
 import { VENDOR_BUILDING_URIS } from "./assets_3d.generated.js";
 import {
@@ -7,12 +12,18 @@ import {
   STUDIO_DESK_GIFS,
   STUDIO_DESK_STATIC_URIS,
 } from "./assets_studio.generated.js";
+import { EAST_ASIAN_AVATAR_URIS } from "./avatars_east_asian.js";
 import { esc } from "./markdown.js";
+import { duplicateWorkerDisplayNames, workerAvatarId, workerDisplayName, workerHeadingLabel, workerTitleWithSeat } from "./swarm_view_model.js";
 import coordinatorAvatarUri from "./assets/coordinator-avatar.webp";
 import userAvatarUri from "./assets/user-avatar.webp";
 
+export function chatIdentityAvatarDataUri(identity: "coordinator" | "user"): string {
+  return identity === "coordinator" ? coordinatorAvatarUri : userAvatarUri;
+}
+
 export function renderChatIdentityAvatar(identity: "coordinator" | "user", size = 34): string {
-  const src = identity === "coordinator" ? coordinatorAvatarUri : userAvatarUri;
+  const src = chatIdentityAvatarDataUri(identity);
   const brand = identity === "coordinator" ? "#a482bf" : "#75a28b";
   return `<span class="employee-avatar-wrap" style="--brand:${brand};width:${size}px;height:${size}px" aria-hidden="true"><img class="employee-avatar-img" src="${esc(src)}" width="${size}" height="${size}" alt="" draggable="false" /></span>`;
 }
@@ -22,12 +33,18 @@ export const BACKEND_COLORS: Record<string, string> = {
   cursor: "#D97706",
   grok: "#2F7D4C",
   agy: "#2B6CB0",
+  "claude-code": "#D97757",
   codebuddy: "#0F766E",
   opencode: "#B45309",
   qoder: "#576574",
   trae: "#0EA5A4",
   mock: "#78716C",
 };
+
+/** Deterministic, coordinated palette for dynamically registered `custom:*` backends. */
+const CUSTOM_BACKEND_COLORS: readonly string[] = [
+  "#7C5C9E", "#3F7C8A", "#9A6B3F", "#4F7A4B", "#8A5470", "#5A6B9C", "#8C6A2F", "#467C6A",
+];
 
 const TRAE_BUILDING_URI = "data:image/svg+xml," + encodeURIComponent(`
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160">
@@ -62,7 +79,77 @@ const TRAE_BUILDING_URI = "data:image/svg+xml," + encodeURIComponent(`
   <path d="M63 115l12 6v12l-12-6z" fill="#092e3a" stroke="#85e0ca"/>
 </svg>`.trim());
 
-const STUDIO_CHAR_IDS: StaffAvatarId[] = ["aria", "leo", "theo", "jules", "mia"];
+/** Inline-only Claude Code building. No external or binary assets. */
+const CLAUDE_CODE_BUILDING_URI = "data:image/svg+xml," + encodeURIComponent(`
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160">
+  <defs>
+    <linearGradient id="cc-roof" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ffd9c9"/><stop offset="1" stop-color="#d97757"/>
+    </linearGradient>
+    <linearGradient id="cc-front" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#c26343"/><stop offset="1" stop-color="#7d3524"/>
+    </linearGradient>
+    <linearGradient id="cc-side" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#9c4830"/><stop offset="1" stop-color="#5c2418"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="80" cy="140" rx="66" ry="12" fill="#5c2418" opacity=".3"/>
+  <path d="M14 120l66-31 66 31v9l-66 30-66-30z" fill="#63291b"/>
+  <path d="M14 120l66-31 66 31-66 30z" fill="#b25b3d"/>
+  <path d="M24 120l56-26 56 26-56 25z" fill="#7d3524" stroke="#f2b295" stroke-width="1.2"/>
+  <path d="M36 62l44 20v54l-44-20z" fill="url(#cc-front)"/>
+  <path d="M80 82l44-20v54l-44 20z" fill="url(#cc-side)"/>
+  <path d="M36 62l44-21 44 21-44 20z" fill="url(#cc-roof)"/>
+  <path d="M55 34l25 12v32L55 66z" fill="url(#cc-front)"/>
+  <path d="M80 46l25-12v32l-25 12z" fill="url(#cc-side)"/>
+  <path d="M55 34l25-12 25 12-25 12z" fill="url(#cc-roof)" stroke="#ffd9c9" stroke-width="1.2"/>
+  <path d="M72 38l8-4 8 4-8 4z" fill="#fff3ec" opacity=".9"/>
+  <g fill="none" stroke="#f2b295" stroke-width="2" opacity=".8">
+    <path d="M44 76l30 14M44 85l30 14M44 94l30 14M44 103l30 14M86 90l30-14M86 99l30-14M86 108l30-14M86 117l30-14"/>
+  </g>
+  <path d="M80 82v54M36 62v54m88-54v54" fill="none" stroke="#ffd0bb" stroke-width="1" opacity=".5"/>
+  <path d="M64 116l12 6v12l-12-6z" fill="#5c2418" stroke="#e9a98d"/>
+</svg>`.trim());
+
+/** Neutral inline fallback building for any dynamically registered `custom:*` backend. */
+const CUSTOM_BUILDING_URI = "data:image/svg+xml," + encodeURIComponent(`
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160">
+  <defs>
+    <linearGradient id="cu-roof" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#e0e7f5"/><stop offset="1" stop-color="#8f9bb2"/>
+    </linearGradient>
+    <linearGradient id="cu-front" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#6b7891"/><stop offset="1" stop-color="#39435a"/>
+    </linearGradient>
+    <linearGradient id="cu-side" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#4c5670"/><stop offset="1" stop-color="#2b3347"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="80" cy="140" rx="64" ry="11" fill="#2b3347" opacity=".3"/>
+  <path d="M16 121l64-30 64 30v8l-64 29-64-29z" fill="#39435a"/>
+  <path d="M16 121l64-30 64 30-64 29z" fill="#8791a6"/>
+  <path d="M27 121l53-25 53 25-53 24z" fill="#4c5670" stroke="#cbd4e4" stroke-width="1.1"/>
+  <path d="M40 65l40 18v52l-40-18z" fill="url(#cu-front)"/>
+  <path d="M80 83l40-18v52l-40 18z" fill="url(#cu-side)"/>
+  <path d="M40 65l40-19 40 19-40 18z" fill="url(#cu-roof)"/>
+  <path d="M61 39l19 9v30l-19-9z" fill="url(#cu-front)"/>
+  <path d="M80 48l19-9v30l-19 9z" fill="url(#cu-side)"/>
+  <path d="M61 39l19-9 19 9-19 9z" fill="url(#cu-roof)" stroke="#e0e7f5" stroke-width="1.1"/>
+  <g fill="none" stroke="#cbd4e4" stroke-width="1.9" opacity=".78">
+    <path d="M47 77l27 12M47 86l27 12M47 95l27 12M47 104l27 12M86 89l27-12M86 98l27-12M86 107l27-12M86 116l27-12"/>
+  </g>
+  <path d="M80 83v52M40 65v52m80-52v52" fill="none" stroke="#e0e7f5" stroke-width="1" opacity=".5"/>
+  <path d="M68 117l12 6v11l-12-6z" fill="#2b3347" stroke="#cbd4e4"/>
+</svg>`.trim());
+
+/** Small inline badge used as a logo stand-in for backends without a bitmap logo. */
+export function renderBackendLogoDataUri(backend: BackendId | string): string {
+  return backend === "claude-code" || String(backend).startsWith("custom:")
+    ? "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect x="4" y="4" width="40" height="40" rx="11" fill="${color(backend)}"/><path d="M14 33V15h7l3 9 3-9h7v18h-6v-9l-4 9h-1l-4-9v9z" fill="#fff" opacity=".92"/></svg>`)
+    : "";
+}
+
+const STUDIO_CHAR_IDS: readonly StudioClassicAvatarId[] = STUDIO_CLASSIC_AVATAR_IDS;
 
 function hash(text: string): number {
   let n = 2166136261;
@@ -71,7 +158,17 @@ function hash(text: string): number {
 }
 
 function color(backend: string): string {
-  return esc(Object.hasOwn(BACKEND_COLORS, backend) ? BACKEND_COLORS[backend]! : BACKEND_COLORS.mock!);
+  const id = String(backend);
+  if (Object.hasOwn(BACKEND_COLORS, id)) return esc(BACKEND_COLORS[id]!);
+  if (id.startsWith("custom:")) {
+    return esc(CUSTOM_BACKEND_COLORS[hash(id) % CUSTOM_BACKEND_COLORS.length]!);
+  }
+  return esc(BACKEND_COLORS.mock!);
+}
+
+/** Public, escaped brand colour; safe for any unknown or custom backend id. */
+export function backendColor(backend: BackendId | string): string {
+  return color(String(backend));
 }
 
 function pickStudioCharId(params: {
@@ -80,9 +177,9 @@ function pickStudioCharId(params: {
   model?: string | null;
   name?: string | null;
   role?: WorkerRole;
-}): StaffAvatarId {
-  if (params.avatar && STUDIO_CHAR_IDS.includes(params.avatar as StaffAvatarId)) {
-    return params.avatar as StaffAvatarId;
+}): StudioClassicAvatarId {
+  if (params.avatar && STUDIO_CHAR_IDS.includes(params.avatar as StudioClassicAvatarId)) {
+    return params.avatar as StudioClassicAvatarId;
   }
   const nameKey = (params.name ?? "").trim().toLowerCase();
   for (const id of STUDIO_CHAR_IDS) {
@@ -102,8 +199,11 @@ function pickStudioCharId(params: {
 }
 
 function pickBuildingUri(backend: string): string {
-  if (backend === "trae") return TRAE_BUILDING_URI;
-  return VENDOR_BUILDING_URIS[backend] ?? VENDOR_BUILDING_URIS.codex!;
+  const id = String(backend);
+  if (id === "trae") return TRAE_BUILDING_URI;
+  if (id === "claude-code") return CLAUDE_CODE_BUILDING_URI;
+  if (id.startsWith("custom:")) return CUSTOM_BUILDING_URI;
+  return VENDOR_BUILDING_URIS[id] ?? VENDOR_BUILDING_URIS.codex!;
 }
 
 export function renderBrandLogoSvg(size = 28): string {
@@ -111,26 +211,36 @@ export function renderBrandLogoSvg(size = 28): string {
   return `<img class="brand-logo" src="${BRAND_LOGO_URI}" width="${s}" height="${s}" alt="" aria-hidden="true" draggable="false" />`;
 }
 
-export function renderEmployeeAvatarSvg(params: {
+interface EmployeeAvatarIdentity {
   backend: BackendId | string;
   avatar?: StaffAvatarId | string | null;
   model?: string | null;
   name?: string | null;
   role?: WorkerRole;
+}
+
+export function employeeAvatarDataUri(params: EmployeeAvatarIdentity): string {
+  return isEastAsianAvatarId(params.avatar)
+    ? EAST_ASIAN_AVATAR_URIS[params.avatar]
+    : STUDIO_AVATAR_URIS[
+        pickStudioCharId({
+          avatar: params.avatar,
+          backend: String(params.backend),
+          model: params.model,
+          name: params.name,
+          role: params.role,
+        })
+      ] ?? STUDIO_AVATAR_URIS.aria!;
+}
+
+export function renderEmployeeAvatarSvg(params: EmployeeAvatarIdentity & {
   size?: number;
   animated?: boolean;
   badgeText?: string | null;
 }): string {
   const size = Math.max(20, Math.min(160, params.size ?? 48));
   const brand = color(params.backend);
-  const charId = pickStudioCharId({
-    avatar: params.avatar,
-    backend: String(params.backend),
-    model: params.model,
-    name: params.name,
-    role: params.role,
-  });
-  const uri = STUDIO_AVATAR_URIS[charId] ?? STUDIO_AVATAR_URIS.aria!;
+  const uri = employeeAvatarDataUri(params);
   const cls = [
     "employee-avatar-wrap",
     params.animated ? "is-animated" : "",
@@ -162,8 +272,8 @@ function renderStatusBubble(state: WorkerSummary["state"], labelText: string): s
 }
 
 export function renderMiniOfficeSvg(
-  workers: Array<Pick<WorkerSummary, "name" | "backend" | "model" | "role" | "state"> & { needs_handoff?: number }>,
-  options: { empty?: boolean; compact?: boolean; animated?: boolean; statusTexts?: Record<string, string>; selectedName?: string | null } = {},
+  workers: Array<Pick<WorkerSummary, "name" | "backend" | "model" | "role" | "state" | "staff_id" | "display_name" | "staff_avatar"> & { needs_handoff?: number }>,
+  options: { empty?: boolean; compact?: boolean; animated?: boolean; statusTexts?: Record<string, string>; selectedName?: string | null; staffRoster?: readonly StaffRosterMember[] | null } = {},
 ): string {
   if (options.empty || workers.length === 0) {
     return `<div class="studio-stage is-empty" role="region" aria-label="Studio Workspace">
@@ -173,15 +283,20 @@ export function renderMiniOfficeSvg(
   }
   const people = workers.slice(0, 6);
   const count = people.length;
-  const usedChars = new Set<StaffAvatarId>();
+  const usedChars = new Set<StudioClassicAvatarId>();
   const animated = options.animated !== false;
+  const dups = duplicateWorkerDisplayNames(people, options.staffRoster);
   const seats = people
     .map((w, idx) => {
       const brand = color(w.backend);
+      const disp = workerDisplayName(w, options.staffRoster);
+      const seatLabel = workerHeadingLabel(w, options.staffRoster, dups);
+      const seatTitle = workerTitleWithSeat(w, options.staffRoster);
       let charId = pickStudioCharId({
         backend: String(w.backend),
+        avatar: workerAvatarId(w, options.staffRoster),
         model: w.model,
-        name: w.name,
+        name: disp,
         role: w.role,
       });
       if (usedChars.has(charId) && usedChars.size < STUDIO_CHAR_IDS.length) {
@@ -195,10 +310,10 @@ export function renderMiniOfficeSvg(
       const stateLabel = options.statusTexts?.[w.name] ?? (w.state === "working" ? "执行中" : w.state === "error" ? "异常" : "待命");
       const activeCls = options.selectedName === w.name ? " is-selected" : "";
       const animCls = animated ? " is-animated" : "";
-      return `<button type="button" class="studio-seat is-${esc(w.state)}${activeCls}${animCls}" style="--brand:${brand};--seat-idx:${idx}" data-action="studio-peek-worker" data-worker="${esc(w.name)}" title="@${esc(w.name)} · ${esc(w.backend)}">
+      return `<button type="button" class="studio-seat is-${esc(w.state)}${activeCls}${animCls}" style="--brand:${brand};--seat-idx:${idx}" data-action="studio-peek-worker" data-worker="${esc(w.name)}" title="${esc(seatTitle)} · ${esc(w.backend)}">
         ${renderStatusBubble(w.state, stateLabel)}
-        <span class="studio-desk-wrap"><img class="studio-desk-gif" src="${gifOrStaticUri}" alt="@${esc(w.name)}" draggable="false" /></span>
-        <span class="studio-seat-name"><em></em><span>@${esc(w.name)}</span></span>
+        <span class="studio-desk-wrap"><img class="studio-desk-gif" src="${gifOrStaticUri}" alt="${esc(seatLabel)}" draggable="false" /></span>
+        <span class="studio-seat-name"><em></em><span>${esc(seatLabel)}</span></span>
       </button>`;
     })
     .join("");

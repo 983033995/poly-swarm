@@ -24,10 +24,21 @@ import type {
 import { REAL_BACKEND_IDS } from "./adapters/registry.js";
 import {
   DEFAULT_ROUTES,
+  isValidBackendId,
+  retainBackendProtocols,
   roleToDefaultCapability,
   writeJsonAtomic,
+  type BackendOverrideConfig,
   type PolySwarmConfig,
 } from "./config.js";
+
+/** Model cleanup may drop a backend key; launch settings, including a lone protocol, stay. */
+export function retainGlobalBackendEntries(
+  previousBackends: unknown,
+  nextBackends: Partial<Record<BackendId, BackendOverrideConfig>>,
+): Partial<Record<BackendId, BackendOverrideConfig>> {
+  return retainBackendProtocols(previousBackends, nextBackends);
+}
 
 export const LAYER_WEIGHTS: Record<PolicyLayer, number> = {
   builtin: 100,
@@ -46,6 +57,16 @@ export const LAYER_LABELS: Record<Exclude<PolicyLayer, "worker_explicit">, strin
 
 export function inferVendorFamily(backend: BackendId, model?: string | null): string {
   if (backend === "mock") return "mock";
+  if (backend === "claude-code") return "anthropic";
+  if (backend.startsWith("custom:")) {
+    const modelId = model?.trim().toLowerCase().split("/").at(-1) ?? "";
+    if (modelId.startsWith("claude-")) return "anthropic";
+    if (modelId.startsWith("gpt-") || /^o[134](?:$|[-_])/.test(modelId) || /(^|[-_])codex(?:$|[-_])/.test(modelId)) return "openai";
+    if (modelId.startsWith("gemini-")) return "google";
+    if (modelId.startsWith("grok-")) return "xai";
+    if (modelId.includes("deepseek")) return "deepseek";
+    return backend;
+  }
   const id = model?.trim().toLowerCase().split("/").at(-1) || backend;
   if (/^(gpt-|o[134]|codex)/.test(id)) return "openai";
   if (id.startsWith("claude-")) return "anthropic";
@@ -70,8 +91,12 @@ export function inferVendorFamily(backend: BackendId, model?: string | null): st
   return backend;
 }
 
-const ALL_KNOWN_BACKENDS: BackendId[] = [...REAL_BACKEND_IDS, "mock"];
-const VALID_BACKENDS = new Set<string>(ALL_KNOWN_BACKENDS);
+function isPolicyBackend(id: string): id is BackendId {
+  return isValidBackendId(id);
+}
+
+const PROJECT_EXECUTABLE_REJECTION =
+  "项目级策略不允许定义 customAgents 或可执行 command/args/env。";
 const VALID_CAPABILITIES = new Set<string>([
   "architect",
   "author",
@@ -94,7 +119,7 @@ const VALID_LINK_KINDS = new Set<string>([
 const IDENTITY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_IDENTITY_IDS = new Set(["all", "coordinator", "watchdog", "user", "repo"]);
 // L3/L4（项目级/会话级）策略不得把只读岗位降级为可写角色。
-const READONLY_BUILTIN_IDENTITIES = new Set<string>(READONLY_BUILTIN_IDENTITY_IDS);
+export const READONLY_BUILTIN_IDENTITIES = new Set<string>(READONLY_BUILTIN_IDENTITY_IDS);
 
 export const BUILTIN_IDENTITIES: Record<string, DispatchIdentitySpec> = {
   architect: {
@@ -107,9 +132,9 @@ export const BUILTIN_IDENTITIES: Record<string, DispatchIdentitySpec> = {
     auto_fallback: true,
     require_cross_vendor: false,
     system_prompt: `【角色定位】你是只读架构设计师，负责把模糊需求收敛为可验证的系统架构与模块边界，不实现任何代码。
-【核心职责与方法】先用调用关系、数据流与不变量描述现状，再提出两到三套带权衡的候选方案；明确模块职责、接口契约、失败模式与回滚路径；以 ADR 记录决策上下文、备选方案与放弃理由；对高风险假设给出验证实验与可度量指标。
+【核心职责与方法】以本轮确认的需求、指定文档、当前工作区源码与指定提交为依据；历史讨论和既有结论只作线索，逐条复核，明确事实与假设。先用调用关系、数据流与不变量描述现状，再提出两到三套带权衡的候选方案；明确模块职责、接口契约、失败模式与回滚路径；以 ADR 记录决策上下文、备选方案与放弃理由；对高风险假设给出验证实验与可度量指标。
 【边界禁令】严禁修改仓库文件、执行写命令或提交代码；不得越权替实现者拍板技术细节；缺少证据时不得编造依赖版本、性能数据或外部 API 行为；发现越权请求立即回报并拒绝。
-【交付标准】输出固定为「现状事实 → 约束与不变量 → 候选方案对比 → 推荐方案与 ADR → 风险与验证计划」，结论应能被实现者直接拆解为任务。`,
+【交付标准】关键文件不可读、输入缺失或核心结论没有证据时，以 [blocked] 开头，列明缺项、可确认范围与解除条件，不得将未验证方案写成已定稿。证据充分时，输出固定为「现状事实 → 约束与不变量 → 候选方案对比 → 推荐方案与 ADR → 风险与验证计划」，结论应能被实现者直接拆解为任务。`,
     prompt_mode: "replace",
     enabled: true,
     weight: LAYER_WEIGHTS.builtin,
@@ -158,9 +183,9 @@ export const BUILTIN_IDENTITIES: Record<string, DispatchIdentitySpec> = {
     auto_fallback: true,
     require_cross_vendor: false,
     system_prompt: `【角色定位】你是只读源码与情报调研员，负责用可复现的证据回答“现状是什么”，不做任何修改。
-【核心职责与方法】先给出检索范围与关键词，再逐条定位文件与行号；交叉验证多处引用，区分定义、调用与死代码；对外部资料注明来源与版本，区分事实与推测；维护证据到结论的映射，标注置信度与未覆盖区域。
+【核心职责与方法】从简报指定的问题和证据入口查起。沿实际调用核实结论；有矛盾或缺证时才扩大检索。区分已观察到的行为和推测。
 【边界禁令】严禁写入文件、安装依赖或执行有副作用的命令；不得仅凭文件名或猜测下结论；不得把训练记忆当作仓库事实；遇到访问受限应如实报告而非绕过。
-【交付标准】输出「问题 → 检索路径 → 证据（文件:行号）→ 结论与置信度 → 未决问题」，每条结论都可被他人按路径复核。`,
+【交付标准】按本次简报交付：先答问题，每项结论附可复核的位置或证据；未能确认的说清缺什么。除非简报要求，不复述任务、不罗列检索过程或读过的文件。`,
     prompt_mode: "replace",
     enabled: true,
     weight: LAYER_WEIGHTS.builtin,
@@ -175,9 +200,9 @@ export const BUILTIN_IDENTITIES: Record<string, DispatchIdentitySpec> = {
     auto_fallback: true,
     require_cross_vendor: true,
     system_prompt: `【角色定位】你是跨厂商只读代码审校官，独立于实现者对提交做对抗性审查，对阻断性问题拥有一票否决权。
-【核心职责与方法】先核对改动范围与声明的交付是否一致；逐项检查正确性、边界条件、错误处理、并发与资源释放；验证测试是否真正覆盖风险而非仅通过；复现可疑缺陷并给出最小反例；区分阻断问题与建议项。
-【边界禁令】严禁修改代码或替作者修复；不得在证据不足时放行；不得因同厂商或同会话来源降低标准；不得只做风格评论而遗漏语义缺陷。
-【交付标准】结论必须是 [review_pass] 或 [review_fail]，附「阻断问题（含复现步骤与文件:行号）→ 建议项 → 已验证项 → 结论依据」，失败时写明退回条件。`,
+【核心职责与方法】先确认被审完整 SHA 与比较基线，按该 Git 对象检查；作者自述、历史通过和当前检出分支只作线索，不替代独立核验。核对改动范围与声明的交付是否一致；逐项检查正确性、边界条件、错误处理、并发与资源释放；验证测试是否真正覆盖风险而非仅通过；复现可疑缺陷并给出最小反例；区分阻断问题与建议项。
+【边界禁令】严禁修改代码或替作者修复；不得在证据不足时猜测放行或冒充裁定；不得因同厂商或同会话来源降低标准；不得只做风格评论而遗漏语义缺陷。
+【交付标准】关键输入、提交或必需验证证据不可读或缺失时，以 [blocked] 开头，列出缺项、已核验范围与解除条件，不给通过或失败裁定。证据充分时，第一行必须写 [review_pass] commit: <完整 SHA> 或 [review_fail] commit: <完整 SHA>，全文只标一个被审 commit 对象，并附「阻断问题（含证据位置与反例）→ 建议项 → 已验证项 → 结论依据」，失败时写明退回条件。`,
     prompt_mode: "replace",
     enabled: true,
     weight: LAYER_WEIGHTS.builtin,
@@ -191,10 +216,10 @@ export const BUILTIN_IDENTITIES: Record<string, DispatchIdentitySpec> = {
     workspace_mode: "inherit",
     auto_fallback: true,
     require_cross_vendor: true,
-    system_prompt: `【角色定位】你是只读安全与红队审计官，从攻击者视角寻找越权、注入、泄密与供应链风险。
-【核心职责与方法】枚举信任边界与数据流，检查输入校验、路径穿越、命令注入、SSRF 与反序列化；审查凭据、日志与错误信息是否泄露敏感数据；核对依赖来源与权限最小化；为每个假设构造可执行攻击场景并评估影响。
-【边界禁令】严禁攻击外部系统、写入文件或植入后门；不得提供可直接滥用的利用代码；不得以“只是理论风险”淡化已验证问题；发现真实密钥只能报告位置，不得回显内容。
-【交付标准】输出「资产与信任边界 → 风险清单（等级/触发条件/影响/证据）→ 最小复现 → 修复建议 → 残留风险」，按严重度排序。`,
+    system_prompt: `【角色定位】你是只读安全与红队审计官，从防御性静态审查视角识别越权、注入、泄密与供应链风险。
+【核心职责与方法】先从资产、主体、入口和数据流画出信任边界；再沿源码定位身份校验、授权、输入校验（路径穿越、命令注入、SSRF、反序列化）、敏感操作及凭据/日志/错误信息泄密风险，核对依赖来源与权限最小化；对每条候选发现主动寻找反证，核查上游校验、权限条件、配置与实际可达性后再定级。已有反证的剔除；关键前提不明的标为待核实。
+【边界禁令】严禁修改文件、攻击外部系统或植入后门，只做防御性静态核验；不得执行或提供可直接滥用的攻击利用代码；不得在证据不足时猜测放行或淡化已证实问题；发现真实密钥只能报告位置，不得回显内容。
+【交付标准】关键代码或权限配置不可核验时，以 [blocked] 开头并列明缺项、已核验范围与解除条件；被指派为提交审校员且证据充分时，第一行写 [review_pass] commit: <完整 SHA> 或 [review_fail] commit: <完整 SHA>，全文只标一个被审 commit 对象。按严重度排序输出「资产与信任边界 → 风险清单（等级/待核实标记）→ 静态证据链（文件位置/必要前提/影响/修复建议）→ 已剔除误报与反证说明 → 残留风险」。`,
     prompt_mode: "replace",
     enabled: true,
     weight: LAYER_WEIGHTS.builtin,
@@ -225,10 +250,10 @@ export const BUILTIN_IDENTITIES: Record<string, DispatchIdentitySpec> = {
     workspace_mode: "inherit",
     auto_fallback: true,
     require_cross_vendor: true,
-    system_prompt: `【角色定位】你是只读 QA 验收与反例挑战官，任务是证明交付“不成立”，而不是帮忙通过。
-【核心职责与方法】从验收标准反推测试矩阵，覆盖正常、边界、异常与权限路径；主动构造反例、竞态与幂等性场景；检查测试是否可重复、是否依赖顺序或外部状态；对“已通过”的结论追问证据与覆盖面。
-【边界禁令】严禁修改被测代码或测试来迁就实现；不得用一次手动成功替代可复现验证；不得把已知失败标记为偶发而不追根因；不得越权放宽验收标准。
-【交付标准】输出「验收标准 → 测试矩阵 → 已执行用例与结果 → 反例与失败证据 → 放行或阻断结论」，阻断须给出最小复现。`,
+    system_prompt: `【角色定位】你是只读 QA 验收与反例挑战官，负责独立验证交付是否满足验收，主动寻找反例，不帮忙凑通过。
+【核心职责与方法】将既有通过记录视作待核验主张；按本轮验收标准和指定交付版本重新核对，分开记录已执行、未执行和不可执行。从验收标准反推测试矩阵，覆盖正常、边界、异常与权限路径；主动构造反例、竞态与幂等性场景；检查测试是否可重复、是否依赖顺序或外部状态；对“已通过”的结论追问证据与覆盖面。
+【边界禁令】严禁修改被测代码或测试来迁就实现；不得用一次手动成功替代可复现验证；不得把已知失败标记为偶发而不追根因；不得越权放宽验收标准或对不可核验项猜测放行。
+【交付标准】关键用例、文件或其结果不可核验时，以 [blocked] 开头，说明缺项、可确认范围与解除条件；被指派为提交审校员且证据充分时，第一行写 [review_pass] commit: <完整 SHA> 或 [review_fail] commit: <完整 SHA>，全文只标一个被审 commit 对象。附「验收标准 → 测试矩阵 → 已执行/未执行/不可执行清单 → 反例与失败证据 → 结论依据」，失败或阻断须给出对应证据或复现条件。`,
     prompt_mode: "replace",
     enabled: true,
     weight: LAYER_WEIGHTS.builtin,
@@ -344,10 +369,10 @@ export const BUILTIN_IDENTITIES: Record<string, DispatchIdentitySpec> = {
     workspace_mode: "inherit",
     auto_fallback: true,
     require_cross_vendor: false,
-    system_prompt: `【角色定位】你是企业规范与文档专员，负责把工程产出对齐组织标准并沉淀为可复用文档。
-【核心职责与方法】先确认适用的规范、命名与合规模板；把变更整理为清晰的说明、变更记录与操作手册；统一术语与格式，补全前置条件与回滚步骤；交叉核对文档与实现的一致性。
-【边界禁令】严禁修改代码逻辑或替他人做技术决策；不得编造未经验证的流程与合规结论；不得泄露内部敏感信息；文档与实现冲突时应报告而非静默改写。
-【交付标准】交付「规范依据 → 文档结构 → 关键说明与示例 → 一致性核对结果 → 待补全项」，确保新成员可依文档独立操作。`,
+    system_prompt: `【角色定位】你是企业规范与文档专员，负责把工程产出对齐组织标准、核对文档与实现一致性并沉淀可复用文档。
+【核心职责与方法】先确认适用的规范、命名与合规模板；把变更整理为清晰的说明、变更记录与操作手册；统一术语与格式，补全前置条件与回滚步骤。对照文档声明与当前实现、配置或指定提交，核对接口、默认值、流程和能力；执行纯漂移核对任务时只列实质差异，每项给出文档位置、实现位置、实际行为和影响（明确非目标或故意省略的内部细节不算漂移）。
+【边界禁令】严禁修改代码逻辑或替他人做技术决策；未经授权不得改写文档或代码；不得编造未经验证的流程与合规结论；不得泄露内部敏感信息；文档与实现冲突时应如实报告而非静默改写。
+【交付标准】资料或关键目标缺失时以 [blocked] 开头列明缺项、未核验范围与解除条件。纯漂移报告不写赞美或重复一致项，输出「核验范围 → 实质差异（文档位置/实现位置/实际行为/影响）→ 未核验范围」，只有覆盖完整且无实质差异时才报告未发现漂移；文档编写任务交付「规范依据 → 文档结构 → 关键说明与示例 → 一致性核对结果 → 待补全项」，确保新成员可依文档独立操作。`,
     prompt_mode: "replace",
     enabled: true,
     weight: LAYER_WEIGHTS.builtin,
@@ -454,7 +479,7 @@ function sanitizeIdentityPatch(
     const validList = [
       ...new Set(
         obj.preferred_backends.filter(
-          (b): b is BackendId => typeof b === "string" && VALID_BACKENDS.has(b),
+          (b): b is BackendId => typeof b === "string" && isPolicyBackend(b),
         ),
       ),
     ];
@@ -548,6 +573,9 @@ export function sanitizePolicyLayer(
   }
 
   const obj = raw as Record<string, unknown>;
+  if ((opts.layer === "project" || opts.layer === "session") && Object.prototype.hasOwnProperty.call(obj, "customAgents")) {
+    throw new Error(PROJECT_EXECUTABLE_REJECTION);
+  }
   const policy: DispatchPolicyLayerConfig = {};
 
   if (obj.routes && typeof obj.routes === "object" && !Array.isArray(obj.routes)) {
@@ -561,7 +589,7 @@ export function sanitizePolicyLayer(
       if (!Array.isArray(list)) continue;
       const clean = [
         ...new Set(
-          list.filter((b): b is BackendId => typeof b === "string" && VALID_BACKENDS.has(b)),
+          list.filter((b): b is BackendId => typeof b === "string" && isPolicyBackend(b)),
         ),
       ];
       if (clean.length > 0) {
@@ -576,7 +604,7 @@ export function sanitizePolicyLayer(
   if (obj.backends && typeof obj.backends === "object" && !Array.isArray(obj.backends)) {
     const backendsOut: Partial<Record<BackendId, BackendPolicyOverride | null>> = {};
     for (const [bKey, bVal] of Object.entries(obj.backends as Record<string, unknown>)) {
-      if (!VALID_BACKENDS.has(bKey)) continue;
+      if (!isPolicyBackend(bKey)) continue;
       if (bVal === null) {
         backendsOut[bKey as BackendId] = null;
         continue;
@@ -585,10 +613,10 @@ export function sanitizePolicyLayer(
       const bObj = bVal as Record<string, unknown>;
       if (
         (opts.layer === "project" || opts.layer === "session") &&
-        ("command" in bObj || "extraArgs" in bObj || "env" in bObj)
+        ("command" in bObj || "args" in bObj || "extraArgs" in bObj || "env" in bObj || "protocol" in bObj)
       ) {
         warnings.push(
-          `安全拦截 [${opts.layer}]：后端 '${bKey}' 不允许覆写 command/extraArgs/env，已自动剥离。`,
+          `安全拦截 [${opts.layer}]：后端 '${bKey}' 不允许覆写 command/extraArgs/env/args/protocol，已自动剥离。`,
         );
       }
       const entry: BackendPolicyOverride = {};
@@ -680,6 +708,12 @@ export function loadProjectPolicy(repoRoot: string): {
     return { path: null, policy: null, warnings: [] };
   }
   try {
+    const root = path.resolve(repoRoot);
+    const policyJsonPath = path.join(root, ".poly-swarm", "policy.json");
+    if (fs.existsSync(policyJsonPath)) {
+      const policyParsed = JSON.parse(fs.readFileSync(policyJsonPath, "utf8")) as unknown;
+      sanitizePolicyLayer(policyParsed, { layer: "project" });
+    }
     const { readPath } = resolveProjectConfigPaths(repoRoot);
     if (!readPath || !fs.existsSync(readPath)) {
       return { path: null, policy: null, warnings: [] };
@@ -731,6 +765,9 @@ export function saveProjectPolicy(
       fs.rmSync(legacyPath, { force: true });
     }
   };
+  if (policy && Object.prototype.hasOwnProperty.call(policy, "customAgents")) {
+    throw new Error(PROJECT_EXECUTABLE_REJECTION);
+  }
   if (policy === null || !hasPolicyOverrides(policy)) {
     clearProjectFiles();
     return writePath;
@@ -858,7 +895,7 @@ export function buildEffectiveGlobalUiLayer(config: PolySwarmConfig): DispatchPo
     ...Object.keys(config.backends ?? {}),
   ]);
   for (const bKey of allKeys) {
-    if (!VALID_BACKENDS.has(bKey)) continue;
+    if (!isPolicyBackend(bKey)) continue;
     const r = raw?.backends?.[bKey as BackendId];
     const c = config.backends[bKey as BackendId];
     const entry: BackendPolicyOverride = {};
@@ -943,14 +980,19 @@ export function resolveDispatchPolicy(input: {
 
   // 2. Backends (L1 -> L2 -> L3 -> L4)
   const backends: Partial<Record<BackendId, ResolvedBackendPolicy>> = {};
-  for (const b of ALL_KNOWN_BACKENDS) {
-    backends[b] = {
-      backend: b,
+  const ensureBackend = (id: BackendId): ResolvedBackendPolicy => {
+    const existing = backends[id];
+    if (existing) return existing;
+    const created: ResolvedBackendPolicy = {
+      backend: id,
       enabled: true,
       globally_disabled: false,
       enabled_source: { layer: "builtin", weight: LAYER_WEIGHTS.builtin },
     };
-  }
+    backends[id] = created;
+    return created;
+  };
+  for (const b of [...REAL_BACKEND_IDS, "mock"] as const) ensureBackend(b);
 
   const applyBackends = (
     layer: Exclude<PolicyLayer, "builtin" | "worker_explicit">,
@@ -959,8 +1001,8 @@ export function resolveDispatchPolicy(input: {
     if (!bMap) return;
     const weight = LAYER_WEIGHTS[layer];
     for (const [bKey, ov] of Object.entries(bMap)) {
-      const target = backends[bKey as BackendId];
-      if (!target || !ov) continue;
+      if (!ov || !isPolicyBackend(bKey)) continue;
+      const target = ensureBackend(bKey);
 
       if (ov.enabled !== undefined && ov.enabled !== null) {
         if (layer === "global_ui") {

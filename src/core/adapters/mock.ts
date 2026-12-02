@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BackendHealth, ErrorKind, UsageAccuracy } from "../../shared/types.js";
 import type { BackendOverrideConfig } from "../config.js";
+import type { ApprovalOptionItem } from "../../shared/types.js";
 import type {
   AdapterCapabilities,
   AdapterRunInput,
@@ -30,6 +31,14 @@ export interface MockDirective {
     cache_read_tokens?: number;
     cost_usd?: number | null;
   };
+  approvals?: Array<{
+    title: string;
+    actionKind?: string;
+    preview?: string;
+    toolName?: string;
+    rawTargetPaths?: string[];
+    options?: ApprovalOptionItem[];
+  }>;
 }
 
 function parseMockDirective(prompt: string): MockDirective {
@@ -149,6 +158,66 @@ export class MockAdapter implements WorkerAdapter {
     }
 
     let toolCallsCount = 0;
+    const usage: UsageSummary = {
+      accuracy: directive.usage?.accuracy ?? "exact",
+      input_tokens: directive.usage?.input_tokens ?? 120,
+      output_tokens: directive.usage?.output_tokens ?? 48,
+      reasoning_tokens: directive.usage?.reasoning_tokens ?? 0,
+      cache_read_tokens: directive.usage?.cache_read_tokens ?? 0,
+      cache_write_tokens: 0,
+      total_tokens:
+        (directive.usage?.input_tokens ?? 120) +
+        (directive.usage?.output_tokens ?? 48) +
+        (directive.usage?.reasoning_tokens ?? 0) +
+        (directive.usage?.cache_read_tokens ?? 0),
+      cost_usd: directive.usage?.cost_usd ?? 0.0012,
+    };
+    const approvalNotes: string[] = [];
+    if (directive.approvals?.length && input.approvalBridge) {
+      for (let index = 0; index < directive.approvals.length; index += 1) {
+        const item = directive.approvals[index]!;
+        const options = item.options ?? [
+          { option_id: "allow-once", label: "Allow once", kind: "allow_once" as const },
+          { option_id: "reject-once", label: "Reject once", kind: "reject_once" as const },
+        ];
+        const resolution = await input.approvalBridge.requestApproval({
+          rpcId: index + 1,
+          connectionId: "mock",
+          toolName: item.toolName ?? null,
+          actionKind: item.actionKind ?? "tool",
+          title: item.title,
+          preview: item.preview ?? item.title,
+          rawTargetPaths: item.rawTargetPaths,
+          options,
+        }, input.signal);
+        input.approvalBridge.markDelivery?.(resolution.approvalId, "sent");
+        if (resolution.decision === "allow_once") {
+          approvalNotes.push(`approved:${item.title}`);
+          toolCallsCount += 1;
+          input.onEvent({ kind: "tool_result", title: item.title, content: "allow_once" });
+          continue;
+        }
+        input.onEvent({
+          kind: "error",
+          title: item.title,
+          content: `approval ${resolution.decision}`,
+        });
+        const rejectedText = [...approvalNotes, `rejected:${item.title}`].join("\n");
+        return {
+          ok: false,
+          outputText: rejectedText,
+          sessionId,
+          actualModel: directive.actualModel ?? null,
+          errorKind: resolution.decision === "cancelled" ? "cancelled" : "permission_denied",
+          errorMessage: `Mock approval ${resolution.decision}: ${item.title}`,
+          usage,
+          durationMs: Date.now() - started,
+          toolCallsCount,
+          exitCode: resolution.decision === "cancelled" ? 130 : 1,
+        };
+      }
+    }
+
     if (directive.tool) {
       toolCallsCount += 1;
       input.onEvent({
@@ -177,21 +246,6 @@ export class MockAdapter implements WorkerAdapter {
       }
     }
 
-    const usage: UsageSummary = {
-      accuracy: directive.usage?.accuracy ?? "exact",
-      input_tokens: directive.usage?.input_tokens ?? 120,
-      output_tokens: directive.usage?.output_tokens ?? 48,
-      reasoning_tokens: directive.usage?.reasoning_tokens ?? 0,
-      cache_read_tokens: directive.usage?.cache_read_tokens ?? 0,
-      cache_write_tokens: 0,
-      total_tokens:
-        (directive.usage?.input_tokens ?? 120) +
-        (directive.usage?.output_tokens ?? 48) +
-        (directive.usage?.reasoning_tokens ?? 0) +
-        (directive.usage?.cache_read_tokens ?? 0),
-      cost_usd: directive.usage?.cost_usd ?? 0.0012,
-    };
-
     if (directive.errorKind && directive.errorKind !== "none") {
       const msg = directive.errorMessage ?? `Mock error: ${directive.errorKind}`;
       input.onEvent({ kind: "error", title: directive.errorKind, content: msg });
@@ -209,7 +263,9 @@ export class MockAdapter implements WorkerAdapter {
       };
     }
 
-    const text = directive.text ?? `[done] Completed task in ${path.basename(input.cwd)}`;
+    const text = [approvalNotes.join("\n"), directive.text ?? `[done] Completed task in ${path.basename(input.cwd)}`]
+      .filter((part) => part.length > 0)
+      .join("\n");
     input.onEvent({ kind: "text", content: text });
     input.onEvent({
       kind: "usage",

@@ -8,12 +8,25 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { REAL_BACKEND_IDS } from "../core/adapters/registry.js";
+import { isValidBackendId } from "../core/config.js";
+import { STAFF_AVATAR_IDS } from "../shared/avatars.js";
+import { parseMessageSignals } from "../core/db.js";
 import type { PolySwarmEngine } from "../core/engine.js";
-import { AGY_COMPANY_ID, AGY_COMPANY_REQUEST, UI_PREFERENCES_PATCH } from "../core/engine.js";
+import {
+  AGY_COMPANY_ID,
+  AGY_COMPANY_REQUEST,
+  COMPANY_ID,
+  COMPANY_REQUEST,
+  CUSTOM_AGENT_REQUEST,
+  FINISH_ACTION_OPTIONS,
+  FinishBlockedError,
+  UI_PREFERENCES_PATCH,
+} from "../core/engine.js";
 import { packBoardMessagesWithinBudget, packWorkerInspectWithinBudget } from "./mcp_budget.js";
 import { runTeamAction, SESSION_FIELDS, SURFACE, TEAM_ACTION_SCHEMA } from "./team_actions.js";
 import { formatDispatchGraphSummary } from "../core/graph.js";
+import { ASSIGNMENT_BRIEF, TASK_BRIEF_SCHEMA, renderTaskBrief } from "../core/task_brief.js";
+import { STAFF_SCHEDULE_SCHEMA } from "../core/staff_scheduler.js";
 import { WorkflowRunner } from "../core/workflow.js";
 import type {
   BackendId,
@@ -33,8 +46,14 @@ import type {
 export const APP_URI = "ui://poly-swarm/dashboard.html";
 export const INLINE_APP_URI = "ui://poly-swarm/inline-nodes.html";
 
-const BACKEND_ENUM = z.enum([...REAL_BACKEND_IDS, "mock"] as const);
-const REAL_BACKEND_ENUM = z.enum(REAL_BACKEND_IDS);
+/** Accepts every builtin backend, `custom:<slug>`, and `mock` without pinning a static enum. */
+const BACKEND_ENUM = z.string().refine((value) => isValidBackendId(value), {
+  message: "Invalid backend id.",
+});
+const REAL_BACKEND_ENUM = z.string().refine(
+  (value) => value !== "mock" && isValidBackendId(value),
+  { message: "Invalid backend id." },
+);
 
 const WORKBENCH_TAB_ENUM = z.enum([
   "detail",
@@ -243,6 +262,26 @@ function readInlineHtml(codex: boolean): string {
   return `<!doctype html><html><body><h3>Poly Swarm Inline UI not built</h3><p>Expected: ${htmlPath}</p></body></html>`;
 }
 
+function redactModelTeamResult(result: Record<string, unknown>): Record<string, unknown> {
+  const snapshot = result.snapshot;
+  if (!snapshot || typeof snapshot !== "object") return result;
+  const source = snapshot as DashboardSnapshot;
+  const projected: DashboardSnapshot = { ...source };
+  delete projected.pending_approvals;
+  delete projected.ui_action_token;
+  delete projected.companies;
+  delete projected.custom_agents;
+  delete projected.company_usage;
+  delete projected.agy_companies;
+  delete projected.agy_company_usage;
+  projected.workers = (source.workers ?? []).map((worker) => {
+    const copy = { ...worker };
+    delete copy.takeover;
+    return copy;
+  });
+  return { ...result, snapshot: projected };
+}
+
 function okJson(text: string, structuredContent?: Record<string, unknown>) {
   return {
     content: [{ type: "text" as const, text }],
@@ -255,6 +294,13 @@ function errJson(msg: string) {
     isError: true,
     content: [{ type: "text" as const, text: msg }],
   };
+}
+
+function formatWorkerReceiptLabel(w: { name: string; display_name?: string | null }): string {
+  const display = w.display_name?.trim();
+  return display && display !== `@${w.name}` && display !== w.name
+    ? `${display} (@${w.name})`
+    : `@${w.name}`;
 }
 
 function formatSwarmRosterReceipt(
@@ -276,7 +322,7 @@ function formatSwarmRosterReceipt(
     : `Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}) [${statusLabel}] · ${snapshot.workers.length} team member(s) · ${snapshot.usage_totals.total_tokens} tokens`;
   const lines = snapshot.workers.map(
     (w) =>
-      `- @${w.name} · ${w.backend}${w.model ? `/${w.model}` : ""} · ${w.identity_id ?? w.role} · ${w.state} · ${w.usage.total_tokens} tokens`,
+      `- ${formatWorkerReceiptLabel(w)} · ${w.backend}${w.model ? `/${w.model}` : ""} · ${w.identity_id ?? w.role} · ${w.state} · ${w.usage.total_tokens} tokens`,
   );
   const parts = [header];
   if (opts.summary?.trim()) parts.push(opts.summary.trim());
@@ -470,7 +516,7 @@ export function createPolySwarmMcpServer(
             z.object({
               name: z.string(),
               staff_id: z.string().optional().describe("Talent Park employee ID (poly_swarm action staff); uses the employee's assigned company."),
-              company_id: AGY_COMPANY_ID.optional().describe("Specific AGY company when dispatching without a staff_id. List IDs with action companies."),
+              company_id: COMPANY_ID.optional().describe("Registered company id bound to this worker. List IDs with action companies."),
               identity: z.string().optional(),
               role: ROLE_ENUM.optional(),
               backend: BACKEND_ENUM.optional(),
@@ -482,7 +528,7 @@ export function createPolySwarmMcpServer(
               reports_to: z.string().optional(),
               depends_on: z.array(z.string()).optional(),
               channels: z.array(z.string()).optional(),
-              brief: z.string(),
+              brief: TASK_BRIEF_SCHEMA,
               auto_fallback: z.boolean().optional(),
             }),
           )
@@ -553,7 +599,7 @@ export function createPolySwarmMcpServer(
               reports_to: w.reports_to,
               depends_on: w.depends_on,
               channels: w.channels,
-              brief: w.brief,
+              brief: renderTaskBrief(w.brief),
               auto_fallback: w.auto_fallback,
             });
             dispatchedWorkers.push(added.worker.name);
@@ -573,16 +619,19 @@ export function createPolySwarmMcpServer(
           });
         }
 
+        const dispatchedWorkerSummaries = dispatchedWorkers.map((n) =>
+          snapshot.workers.find((worker) => worker.name === n) ?? { name: n },
+        );
         const baseSummary = snapshot.swarm
           ? dispatchedWorkers.length > 0
-            ? `Dispatched ${dispatchedWorkers.map((n) => `@${n}`).join(", ")} in '${snapshot.swarm.title}' (${snapshot.swarm.id}).`
+            ? `Dispatched ${dispatchedWorkerSummaries.map(formatWorkerReceiptLabel).join(", ")} in '${snapshot.swarm.title}' (${snapshot.swarm.id}).`
             : `Showing ${snapshot.workers.length} worker node(s) in '${snapshot.swarm.title}' (${snapshot.swarm.id}).`
           : "No swarm found.";
         const workbenchUrl = (snapshot.swarm ? getWorkbenchUrl?.(snapshot.swarm.id) : undefined) ?? undefined;
         const receipt = codex && snapshot.swarm && dispatchedWorkers.length
           ? `已派发「${snapshot.swarm.title}」（${snapshot.swarm.id}）\n${snapshot.workers
             .filter((worker) => dispatchedWorkers.includes(worker.name))
-            .map((worker) => `- @${worker.name} · ${worker.backend} · ${worker.role}`)
+            .map((worker) => `- ${formatWorkerReceiptLabel(worker)} · ${worker.backend} · ${worker.role}`)
             .join("\n")}`
           : baseSummary;
         const tip = workbenchUrl
@@ -595,6 +644,139 @@ export function createPolySwarmMcpServer(
           ...(dispatchedWorkers.length > 0 ? { dispatched_workers: dispatchedWorkers } : {}),
           ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
         });
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "poly_swarm_schedule",
+    {
+      title: "Automatically Schedule Poly Swarm Staff",
+      description:
+        "Choose registered staff for a bounded software task without naming employees, models or accounts. Choose economy, rigorous, or auto. Preview returns the choices and reasons without creating a task or starting workers. Execute with a stable request_id. Writes require an isolated writer and a strict-readonly independent verifier; this tool never merges.",
+      inputSchema: z.object({ ...SESSION_FIELDS, title: z.string().trim().min(1).max(200).optional(), schedule: STAFF_SCHEDULE_SCHEMA }),
+      _meta: {
+        ui: { resourceUri: INLINE_APP_URI },
+        "openai/ui": { preferredModelDisplayMode: "inline" },
+      },
+    },
+    async (raw, extra) => {
+      try {
+        const isReviewedTemplate = raw.schedule.template === "reviewed_change";
+        const rawRepoRoot = raw.repo_root?.trim();
+        const rawTitle = raw.title?.trim();
+        if (isReviewedTemplate) {
+          if (raw.swarm_id !== undefined || raw.team_id !== undefined) {
+            return errJson("template='reviewed_change' creates a dedicated wave and cannot specify swarm_id or team_id.");
+          }
+          if (!rawTitle) {
+            return errJson("template='reviewed_change' requires an explicit non-empty title.");
+          }
+          if (!rawRepoRoot || !path.isAbsolute(rawRepoRoot)) {
+            return errJson("template='reviewed_change' requires an explicit absolute repo_root path.");
+          }
+        }
+
+        const args = withSessionHints(raw, extra, engine);
+        if (codex && !args.conversation_id) return errJson("Codex scheduling requires the current conversation_id (CODEX_THREAD_ID).");
+        const requestedId = args.swarm_id?.trim();
+        const binding = args.conversation_id ? engine.db.getSessionBinding(args.conversation_id) : null;
+        if (codex && ((requestedId && requestedId !== binding?.active_swarm_id) || (args.team_id && args.team_id !== binding?.team_id))) {
+          return errJson("The selected task or team is not bound to this Codex chat.");
+        }
+        const activeId = isReviewedTemplate
+          ? undefined
+          : (requestedId ?? (codex && !args.title ? binding?.active_swarm_id ?? undefined : undefined));
+        const current = activeId ? engine.db.getSwarm(activeId) : !isReviewedTemplate && !codex && !args.title && (args.team_id || args.conversation_id)
+          ? engine.resolveSessionTarget({ teamId: args.team_id, conversationId: args.conversation_id, autoSelect: false, bind: false }).swarm : null;
+        if ((requestedId && !current) || (current && args.team_id && current.team_id !== args.team_id)) {
+          return errJson("The requested task was not found in the selected team.");
+        }
+        const root = current?.repo_root ?? (isReviewedTemplate ? rawRepoRoot : args.repo_root) ?? (args.team_id ? engine.db.getTeam(args.team_id)?.repo_root : undefined);
+        if (!root || !path.isAbsolute(root) || (!current && !args.title)) {
+          return errJson("Choose the active task, an explicit swarm_id, or provide a title with an absolute repo_root for a new task.");
+        }
+        const repoRoot = path.resolve(current?.repo_root ?? (await engine.workspace.getRepoRoot(root)) ?? root);
+        if (!fs.existsSync(repoRoot) || !fs.statSync(repoRoot).isDirectory()) return errJson("The workspace directory does not exist.");
+
+        const target = { swarmId: current?.id, repoRoot, conversationId: args.conversation_id, teamId: args.team_id, title: current ? undefined : args.title };
+        const templateMeta = args.schedule.template
+          ? { template: args.schedule.template, acceptance: [...(args.schedule.acceptance ?? [])] }
+          : {};
+
+        const formatReceiptResponse = async (rawReceipt: Awaited<ReturnType<PolySwarmEngine["dispatchStaffSchedule"]>>) => {
+          const {
+            fingerprint: _fingerprint,
+            owner_instance_id: _owner,
+            conversation_id: _conversation,
+            request_title: _title,
+            request_team_id: _team,
+            ...receipt
+          } = rawReceipt;
+          const workbenchUrl = receipt.swarm_id ? getWorkbenchUrl?.(receipt.swarm_id) : undefined;
+          const selected = [receipt.plan.primary, receipt.plan.reviewer].flatMap((seat, index) => seat && receipt.workers[index]
+            ? [`${seat.name} (@${receipt.workers[index]}, ${seat.backend}, ${seat.role})`] : []);
+          const description = receipt.status === "dispatched" ? `Scheduled ${selected.join(" → ")}. ${receipt.plan.reasons.join(" ")}`
+            : receipt.status === "preparing" ? "This request is already reserved; no duplicate workers were started. Inspect the workbench before retrying interrupted preparation."
+            : `Automatic dispatch blocked: ${receipt.error}. No workers were started by this request.`;
+
+          let modelSnapshot: DashboardSnapshot | undefined;
+          if (receipt.status === "dispatched" && receipt.swarm_id) {
+            try {
+              modelSnapshot = await engine.getModelSnapshot(receipt.swarm_id, {
+                conversationId: args.conversation_id,
+                surface: "inline",
+                bind: false,
+                redactEventContent: true,
+              });
+            } catch (snapErr) {
+              console.error(`[poly-swarm] getModelSnapshot failed after schedule dispatch '${receipt.swarm_id}':`, snapErr);
+            }
+          }
+
+          return {
+            ...okJson(`${description}${workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`, {
+              ...receipt,
+              inline_mode: "schedule",
+              no_hydrate: receipt.status !== "dispatched",
+              ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+              ...(modelSnapshot ? { snapshot: modelSnapshot } : {}),
+              ...templateMeta,
+            }),
+            ...(receipt.status === "failed" ? { isError: true } : {}),
+          };
+        };
+
+        if (!args.schedule.preview && args.schedule.request_id) {
+          const existing = engine.findExistingStaffScheduleReceipt(args.schedule, target);
+          if (existing) {
+            return await formatReceiptResponse(existing);
+          }
+        }
+
+        if (args.schedule.task === "write") {
+          const branch = await engine.workspace.getCurrentBranch(repoRoot);
+          if (!branch || (current && current.base_branch !== branch)) {
+            return errJson("Automatic write dispatch needs a committed Git branch checked out at the swarm's base branch.");
+          }
+        }
+        if (args.schedule.preview) {
+          const plan = await engine.planStaffSchedule(args.schedule, target);
+          return okJson(
+            plan.primary ? `Preview: ${plan.primary.name}${plan.reviewer ? ` → ${plan.reviewer.name}` : ""}. ${plan.reasons.join(" ")}` : plan.reasons.join(" "),
+            {
+              plan,
+              inline_mode: "schedule",
+              no_hydrate: true,
+              ...(args.schedule.template ? { status: "preview", ...templateMeta } : {}),
+            },
+          );
+        }
+        const rawReceipt = await engine.dispatchStaffSchedule(args.schedule, target);
+        return await formatReceiptResponse(rawReceipt);
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }
@@ -708,6 +890,10 @@ export function createPolySwarmMcpServer(
           "graph",
           "policy",
           "finish",
+          "gc",
+          "retire",
+          "supersede",
+          "discard",
           "teams",
           "attach",
           "reopen",
@@ -722,7 +908,7 @@ export function createPolySwarmMcpServer(
         base_branch: z.string().optional(),
         name: z.string().optional(),
         staff_id: z.string().optional().describe("Talent Park employee ID for add. List IDs with action staff."),
-        company_id: AGY_COMPANY_ID.optional().describe("Specific AGY company for add. List IDs with action companies."),
+        company_id: COMPANY_ID.optional().describe("Registered company for add. List IDs with action companies."),
         identity: z.string().optional(),
         role: ROLE_ENUM.optional(),
         backend: BACKEND_ENUM.optional(),
@@ -734,7 +920,7 @@ export function createPolySwarmMcpServer(
         reports_to: z.string().optional(),
         depends_on: z.array(z.string()).optional(),
         channels: z.array(z.string()).optional(),
-        brief: z.string().optional(),
+        brief: TASK_BRIEF_SCHEMA.optional(),
         auto_fallback: z.boolean().optional(),
         reason: z.string().optional(),
         resume_prompt: z.string().optional(),
@@ -760,19 +946,26 @@ export function createPolySwarmMcpServer(
             ),
           })
           .optional(),
-        summary: z.string().optional(),
+        ...FINISH_ACTION_OPTIONS.shape,
+        replaced_by: z.string().optional().describe("For supersede, the worker name taking over this seat."),
       }),
     },
     async (raw, extra) => {
       const args = withSessionHints(raw, extra, engine);
       try {
         switch (args.action) {
-          case "teams":
+          case "teams": {
+            const result = await runTeamAction(engine, { ...args, action: "list" });
+            return okJson("Team action 'teams' completed.", result);
+          }
           case "attach":
           case "reopen":
           case "new_wave": {
-            const result = await runTeamAction(engine, { ...args, action: args.action === "teams" ? "list" : args.action });
-            return okJson(`Team action '${args.action}' completed.`, result);
+            const result = await runTeamAction(engine, { ...args, action: args.action });
+            return okJson(
+              `Team action '${args.action}' completed.`,
+              redactModelTeamResult(result),
+            );
           }
           case "backends": {
             const health = await engine.refreshBackends();
@@ -785,7 +978,7 @@ export function createPolySwarmMcpServer(
               const cooldown = h.cooldown_until && h.cooldown_until > Date.now() ? " [COOLDOWN]" : "";
               return `- ${h.backend}: ${status}${cooldown}`;
             });
-            const snap = await engine.getDashboardSnapshot(args.swarm_id ?? null);
+            const snap = await engine.getModelSnapshot(args.swarm_id ?? null);
             return okJson(
               `CLI Backends:\n${lines.join("\n")}`,
               snap as unknown as Record<string, unknown>,
@@ -803,8 +996,16 @@ export function createPolySwarmMcpServer(
           }
 
           case "companies": {
-            const companies = engine.getAgyCompanies().map(({ account_hint: _, ...company }) => ({ ...company, backend: "agy" }));
-            return okJson("AGY companies. Use the company ID to dispatch to its account.", { companies });
+            // Model-visible projection: no profile/env paths, tokens, or agent definitions.
+            const companies = engine.listRegisteredCompanies().map((company) => ({
+              id: company.id,
+              backend: company.backend,
+              name: company.name,
+              status: company.status,
+              default_model: company.default_model,
+              default_effort: company.default_effort,
+            }));
+            return okJson("Registered companies. Use the company ID to dispatch to its account.", { companies });
           }
 
           case "create": {
@@ -815,7 +1016,7 @@ export function createPolySwarmMcpServer(
             const swarm = await engine.createSwarm({
               ...args, title: args.title, repo_root: repoRoot,
             });
-            const snap = await engine.getDashboardSnapshot(swarm.id, { conversationId: args.conversation_id });
+            const snap = await engine.getModelSnapshot(swarm.id, { conversationId: args.conversation_id });
             return okJson(
               `Created swarm '${swarm.title}' (${swarm.id}) at ${swarm.repo_root} (base: ${swarm.base_branch ?? "detached"}).`,
               snap as unknown as Record<string, unknown>,
@@ -842,18 +1043,19 @@ export function createPolySwarmMcpServer(
               reports_to: args.reports_to,
               depends_on: args.depends_on,
               channels: args.channels,
-              brief: args.brief,
+              brief: renderTaskBrief(args.brief),
               auto_fallback: args.auto_fallback,
             });
-            const snap = await engine.getDashboardSnapshot(args.swarm_id);
+            const snap = await engine.getModelSnapshot(args.swarm_id);
+            const addedSummary = snap.workers.find((w) => w.name === res.worker.name) ?? res.worker;
             return okJson(
-              `Added worker @${res.worker.name} (identity=${res.worker.identity_id ?? res.worker.role}, backend=${res.worker.backend}, role=${res.worker.role}, workspace=${res.worker.workspace_mode} -> ${res.worker.workspace_path}). Brief posted as #${res.brief_message.seq}.`,
+              `Added worker ${formatWorkerReceiptLabel(addedSummary)} (identity=${res.worker.identity_id ?? res.worker.role}, backend=${res.worker.backend}, role=${res.worker.role}, workspace=${res.worker.workspace_mode} -> ${res.worker.workspace_path}). Brief posted as #${res.brief_message.seq}.`,
               snap as unknown as Record<string, unknown>,
             );
           }
 
           case "status": {
-            const snap = await engine.getDashboardSnapshot(args.swarm_id ?? null, {
+            const snap = await engine.getModelSnapshot(args.swarm_id ?? null, {
               teamId: args.team_id, conversationId: args.conversation_id,
               repoRoot: codex ? undefined : args.repo_root, autoSelectLatest: !codex,
               ...(codex ? { bind: false } : {}),
@@ -863,7 +1065,7 @@ export function createPolySwarmMcpServer(
             }
             const lines = snap.workers.map(
               (w) =>
-                `- @${w.name} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}`,
+                `- ${formatWorkerReceiptLabel(w)} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}`,
             );
             return okJson(
               `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)}\n${lines.join("\n") || "(no workers)"}`,
@@ -884,9 +1086,10 @@ export function createPolySwarmMcpServer(
               reason: args.reason,
               resume_prompt: args.resume_prompt,
             });
-            const snap = await engine.getDashboardSnapshot(args.swarm_id);
+            const snap = await engine.getModelSnapshot(args.swarm_id);
+            const switchedSummary = snap.workers.find((w) => w.name === updated.name) ?? updated;
             return okJson(
-              `Switched @${updated.name} to backend '${updated.backend}'${updated.model ? ` (${updated.model})` : ""}.`,
+              `Switched ${formatWorkerReceiptLabel(switchedSummary)} to backend '${updated.backend}'${updated.model ? ` (${updated.model})` : ""}.`,
               snap as unknown as Record<string, unknown>,
             );
           }
@@ -896,7 +1099,7 @@ export function createPolySwarmMcpServer(
               return errJson("merge requires 'swarm_id' and 'name'.");
             }
             const mergeRes = await engine.mergeWorker(args.swarm_id, args.name, { expectedSha: args.expected_sha });
-            const snap = await engine.getDashboardSnapshot(args.swarm_id);
+            const snap = await engine.getModelSnapshot(args.swarm_id);
             if (!mergeRes.ok) {
               return errJson(mergeRes.message);
             }
@@ -912,9 +1115,10 @@ export function createPolySwarmMcpServer(
               args.name,
               args.cleanup_workspace ?? false,
             );
-            const snap = await engine.getDashboardSnapshot(args.swarm_id);
+            const snap = await engine.getModelSnapshot(args.swarm_id);
+            const killedSummary = snap.workers.find((item) => item.name === w.name) ?? w;
             return okJson(
-              `Killed worker @${w.name}.`,
+              `Killed worker ${formatWorkerReceiptLabel(killedSummary)}.`,
               snap as unknown as Record<string, unknown>,
             );
           }
@@ -945,7 +1149,7 @@ export function createPolySwarmMcpServer(
             }
             engine.assertSwarmWritable(args.swarm_id);
             engine.db.updateSwarmPlan(args.swarm_id, args.plan as SwarmPlan);
-            const snap = await engine.getDashboardSnapshot(args.swarm_id);
+            const snap = await engine.getModelSnapshot(args.swarm_id);
             return okJson(
               `Updated swarm plan for ${args.swarm_id}.`,
               snap as unknown as Record<string, unknown>,
@@ -1013,8 +1217,11 @@ export function createPolySwarmMcpServer(
                 return errJson(`Swarm '${args.swarm_id}' is not the active task of this Codex chat.`);
               }
             }
-            await engine.finishSwarm(args.swarm_id, args.summary);
-            const snap = await engine.getDashboardSnapshot(args.swarm_id);
+            await engine.finishSwarm(args.swarm_id, args.summary, {
+              discardUnmerged: args.discard_unmerged,
+              skipGc: args.skip_gc,
+            });
+            const snap = await engine.getModelSnapshot(args.swarm_id);
             const workbenchUrl = getWorkbenchUrl?.(args.swarm_id);
             return okJson(
               codex
@@ -1026,8 +1233,56 @@ export function createPolySwarmMcpServer(
               },
             );
           }
+
+          case "gc": {
+            if (!args.swarm_id) return errJson("gc requires 'swarm_id'.");
+            const result = await engine.gcSwarm(args.swarm_id, args.name);
+            return okJson(
+              `Safe GC for ${args.swarm_id}: ${result.status}.`,
+              result as unknown as Record<string, unknown>,
+            );
+          }
+
+          case "retire": {
+            if (!args.swarm_id || !args.name) return errJson("retire requires 'swarm_id' and 'name'.");
+            const seat = await engine.retireWorker(args.swarm_id, args.name, args.reason);
+            return okJson(`Retired @${args.name}.`, { seat });
+          }
+
+          case "supersede": {
+            if (!args.swarm_id || !args.name || !args.replaced_by) {
+              return errJson("supersede requires 'swarm_id', 'name', and 'replaced_by'.");
+            }
+            const seat = await engine.supersedeWorker(
+              args.swarm_id,
+              args.name,
+              args.replaced_by,
+              args.reason,
+            );
+            return okJson(`Superseded @${args.name} with @${args.replaced_by}.`, { seat });
+          }
+
+          case "discard": {
+            if (!args.swarm_id || !args.name || !args.reason) {
+              return errJson("discard requires 'swarm_id', 'name', and 'reason'.");
+            }
+            const deliverable = await engine.discardWorker(
+              args.swarm_id,
+              args.name,
+              args.reason,
+              args.expected_sha,
+            );
+            return okJson(`Discarded unmerged deliverable for @${args.name}.`, {
+              deliverable: deliverable as unknown as Record<string, unknown> | null,
+            });
+          }
         }
       } catch (err) {
+        if (err instanceof FinishBlockedError) {
+          return errJson(
+            JSON.stringify({ error: err.summary, finish_blocked: err.items }),
+          );
+        }
         return errJson(err instanceof Error ? err.message : String(err));
       }
     },
@@ -1039,10 +1294,13 @@ export function createPolySwarmMcpServer(
     {
       title: "Post to Poly Board",
       description:
-        "Post a message to the shared swarm board. Mentioning @worker, @all, or @#channel wakes the target worker(s).",
+        "Post a message to the shared swarm board. For a follow-up brief, identify the open finding and the observable closure condition; distinguish continuing a review from requesting author changes. Mentioning @worker, @all, or @#channel wakes the target worker(s).",
       inputSchema: z.object({
         swarm_id: z.string(),
-        text: z.string(),
+        text: z.union([
+          ASSIGNMENT_BRIEF.extend({ recipient: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/) }),
+          z.string(),
+        ]).describe("For coordinator follow-up assignments prefer {recipient, objective, evidence?, deliverable, constraints?}. Use plain text for other messages."),
         channel: z.string().optional(),
         tag: MESSAGE_TAG_ENUM.optional(),
         sender: z.string().optional(),
@@ -1050,12 +1308,23 @@ export function createPolySwarmMcpServer(
     },
     async (args) => {
       try {
+        const brief = typeof args.text !== "string" ? args.text : null;
+        if (brief && ((args.tag && args.tag !== "brief") || (args.sender && args.sender !== "coordinator"))) {
+          return errJson("A structured board assignment requires a coordinator brief.");
+        }
+        if (brief) {
+          if (!engine.db.getWorker(args.swarm_id, brief.recipient)) return errJson("Unknown brief recipient.");
+          const signals = parseMessageSignals(renderTaskBrief(brief));
+          if (signals.hasAll || signals.channelMentions.length || signals.mentions.some(n => n !== brief.recipient && n !== "coordinator")) {
+            return errJson("A structured brief targets one recipient. Put references to other workers in backticks.");
+          }
+        }
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: args.sender ?? "coordinator",
           channel: args.channel ?? "main",
-          tag: (args.tag as MessageTag | undefined) ?? "update",
-          text: args.text,
+          tag: (args.tag as MessageTag | undefined) ?? (brief ? "brief" : "update"),
+          text: typeof args.text === "string" ? args.text : `@${args.text.recipient} ${renderTaskBrief(args.text)}`,
         });
         return okJson(
           `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.`,
@@ -1154,14 +1423,26 @@ export function createPolySwarmMcpServer(
     async (args) => {
       try {
         const detail = await engine.getWorkerDetail(args.swarm_id, args.name);
+        const worker = { ...detail.worker };
+        delete worker.takeover;
+        const siblingWorkers = (detail as { workers?: Array<{ takeover?: unknown }> }).workers?.map((item) => {
+          const copy = { ...item };
+          delete copy.takeover;
+          return copy;
+        });
+        const modelDetail = siblingWorkers
+          ? { ...detail, worker, workers: siblingWorkers }
+          : { ...detail, worker };
+        // Approvals can carry pending tool previews and paths; UI tools read them instead.
+        delete (modelDetail as { approvals?: unknown }).approvals;
         const include = args.include ?? "all";
-        const targetTurnId = args.turn_id ?? detail.turns[0]?.id;
+        const targetTurnId = args.turn_id ?? modelDetail.turns[0]?.id;
         const events =
           (include === "events" || include === "all") && targetTurnId
             ? engine.db.listTurnEvents(targetTurnId, args.after_event_id ?? 0, 120)
             : [];
         const packed = packWorkerInspectWithinBudget({
-          detail,
+          detail: modelDetail,
           events,
           targetTurnId,
           afterEventId: args.after_event_id,
@@ -1270,6 +1551,32 @@ export function createPolySwarmMcpServer(
       });
       const workbenchUrl = codex && args.surface === "inline" && snap.swarm ? getWorkbenchUrl?.(snap.swarm.id) : undefined;
       return okJson("ok", { ...snap, ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}) });
+    },
+  );
+
+  server.registerTool(
+    "app_respond_approval",
+    {
+      title: "App: Respond to Tool Approval",
+      description: "Internal UI tool to allow or reject one pending tool approval. Not available to the model.",
+      inputSchema: z.object({
+        swarm_id: z.string(),
+        approval_id: z.string(),
+        decision: z.enum(["allow_once", "reject_once"]),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const rec = engine.respondApproval({
+          swarm_id: args.swarm_id,
+          approval_id: args.approval_id,
+          decision: args.decision,
+        });
+        return okJson("ok", { approval: engine.approvals.toSummary(rec) });
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
     },
   );
 
@@ -1394,9 +1701,20 @@ export function createPolySwarmMcpServer(
     "app_worker_action",
     {
       title: "App: Worker Action",
-      description: "Internal UI tool for cancel/switch/merge/kill/refresh_backends actions.",
+      description: "Internal UI tool for cancel/switch/merge/kill/finish/gc/retire/supersede/discard/refresh_backends actions.",
       inputSchema: z.object({
-        action: z.enum(["cancel", "switch", "merge", "kill", "refresh_backends"]),
+        action: z.enum([
+          "cancel",
+          "switch",
+          "merge",
+          "kill",
+          "finish",
+          "gc",
+          "retire",
+          "supersede",
+          "discard",
+          "refresh_backends",
+        ]),
         swarm_id: z.string().optional(),
         name: z.string().optional(),
         backend: BACKEND_ENUM.optional(),
@@ -1406,6 +1724,8 @@ export function createPolySwarmMcpServer(
         resume_prompt: z.string().optional(),
         expected_sha: z.string().optional(),
         cleanup_workspace: z.boolean().optional(),
+        ...FINISH_ACTION_OPTIONS.shape,
+        replaced_by: z.string().optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
@@ -1415,8 +1735,41 @@ export function createPolySwarmMcpServer(
           const backends = await engine.refreshBackends();
           return okJson("ok", { backends });
         }
-        if (!args.swarm_id || !args.name) {
-          return errJson("swarm_id and name are required.");
+        if (args.action === "finish") {
+          if (!args.swarm_id) return errJson("swarm_id is required for finish.");
+          await engine.finishSwarm(args.swarm_id, args.summary, {
+            discardUnmerged: args.discard_unmerged,
+            skipGc: args.skip_gc,
+          });
+          return okJson("Swarm finished.", { ok: true });
+        }
+        if (args.action === "gc") {
+          if (!args.swarm_id) return errJson("swarm_id is required for gc.");
+          const result = await engine.gcSwarm(args.swarm_id, args.name);
+          return okJson(`GC ${result.status}`, result as unknown as Record<string, unknown>);
+        }
+        if (!args.swarm_id) {
+          return errJson("swarm_id is required.");
+        }
+        if (args.action === "retire") {
+          if (!args.name) return errJson("name is required for retire.");
+          const seat = await engine.retireWorker(args.swarm_id, args.name, args.reason);
+          return okJson(`Retired ${args.name}`, { seat });
+        }
+        if (args.action === "supersede") {
+          if (!args.name || !args.replaced_by) return errJson("name and replaced_by are required for supersede.");
+          const seat = await engine.supersedeWorker(args.swarm_id, args.name, args.replaced_by, args.reason);
+          return okJson(`Superseded ${args.name}`, { seat });
+        }
+        if (args.action === "discard") {
+          if (!args.name || !args.reason) return errJson("name and reason are required for discard.");
+          const deliverable = await engine.discardWorker(args.swarm_id, args.name, args.reason, args.expected_sha);
+          return okJson(`Discarded ${args.name}`, {
+            deliverable: deliverable as unknown as Record<string, unknown> | null,
+          });
+        }
+        if (!args.name) {
+          return errJson("name is required.");
         }
         if (args.action === "cancel") {
           const cancelled = engine.cancelWorkerTurn(args.swarm_id, args.name);
@@ -1449,6 +1802,9 @@ export function createPolySwarmMcpServer(
         }
         return errJson("Unknown action");
       } catch (err) {
+        if (err instanceof FinishBlockedError) {
+          return errJson(JSON.stringify({ error: err.summary, finish_blocked: err.items }));
+        }
         return errJson(err instanceof Error ? err.message : String(err));
       }
     },
@@ -1651,6 +2007,36 @@ export function createPolySwarmMcpServer(
   );
 
   server.registerTool(
+    "app_companies",
+    {
+      title: "App: Manage Registered Companies",
+      description:
+        "Internal UI tool to list, register, edit, disable, clear cooldown, or delete companies across registered backends.",
+      inputSchema: COMPANY_REQUEST,
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try { return okJson("ok", engine.handleCompaniesRequest(args)); }
+      catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
+    },
+  );
+
+  server.registerTool(
+    "app_custom_agents",
+    {
+      title: "App: Manage Custom ACP Agents",
+      description:
+        "Internal UI tool to list, register, update, or delete user-defined ACP agents. Never exposes env values in responses.",
+      inputSchema: CUSTOM_AGENT_REQUEST,
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try { return okJson("ok", engine.handleCustomAgentsRequest(args)); }
+      catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
+    },
+  );
+
+  server.registerTool(
     "app_staff_roster",
     {
       title: "App: Manage Curated Staff Roster",
@@ -1664,14 +2050,14 @@ export function createPolySwarmMcpServer(
             id: z.string().optional(),
             name: z.string(),
             title: z.string().optional(),
-            avatar: z.enum(["aria", "leo", "theo", "jules", "mia"]).optional(),
+            avatar: z.enum(STAFF_AVATAR_IDS).optional(),
             backend: REAL_BACKEND_ENUM,
             model: z.string().optional(),
             effort: z.string().nullable().optional(),
             role: ROLE_ENUM,
             capability: CAPABILITY_ENUM.optional(),
             identity_id: z.string().nullable().optional(),
-            company_id: AGY_COMPANY_ID.nullable().optional(),
+            company_id: COMPANY_ID.nullable().optional(),
             bio: z.string().nullable().optional(),
             enabled: z.boolean().optional(),
           })

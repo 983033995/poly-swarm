@@ -1,0 +1,57 @@
+name: Bug Report
+description: 报告功能异常、调度/审校门禁偏差或工作台显示问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢反馈！请附带最小复现路径与脱敏后的状态信息（勿贴入任何邮箱、Token 或本机绝对路径凭据）。
+  - type: dropdown
+    id: host
+    attributes:
+      label: 运行宿主 / Host
+      options:
+        - Antigravity (MCP App)
+        - Codex Desktop (macOS)
+        - WorkBuddy
+        - Standalone HTTP Workbench
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: 环境版本 (OS / Node.js / Poly Swarm Commit)
+      placeholder: "macOS 15.x / Node v26.x / commit 5ef6150"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与预期行为
+      description: 实际发生了什么？你预期应该怎样？
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或错误回执
+      render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已脱敏所有邮箱、Token、API Key 及隐私文件路径
+          required: true
+        - label: 问题发生在重新构建/重启对应常驻服务或宿主 MCP 之后
+          required: false

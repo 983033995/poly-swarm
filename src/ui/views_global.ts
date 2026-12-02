@@ -7,8 +7,10 @@ import type {
   CapabilityTag,
   ConversationArchiveSummary,
   ConversationWaveSummary,
+  CustomAgentSummary,
   DashboardSnapshot,
   RealBackendId,
+  RegisteredCompanyView,
   ResolvedDispatchIdentity,
   StaffAvatarId,
   StaffRosterMember,
@@ -17,7 +19,13 @@ import type {
   WorkerRole,
   WorkspaceMode,
 } from "../shared/types.js";
-import { BACKEND_COLORS, renderBrandLogoSvg, renderEmployeeAvatarSvg, renderVendorBuildingSvg } from "./avatars_3d.js";
+import {
+  backendColor,
+  renderBackendLogoDataUri,
+  renderBrandLogoSvg,
+  renderEmployeeAvatarSvg,
+  renderVendorBuildingSvg,
+} from "./avatars_3d.js";
 import agyLogo from "./assets/agent-logos/agy.webp";
 import codebuddyLogo from "./assets/agent-logos/codebuddy.webp";
 import codexLogo from "./assets/agent-logos/codex.webp";
@@ -26,7 +34,7 @@ import grokLogo from "./assets/agent-logos/grok.webp";
 import opencodeLogo from "./assets/agent-logos/opencode.webp";
 import qoderLogo from "./assets/agent-logos/qoder.webp";
 import traeLogo from "./assets/agent-logos/trae.webp";
-import { READONLY_BUILTIN_IDENTITY_IDS } from "../shared/role_skills.js";
+import { isReadonlyBuiltinIdentity, READONLY_BUILTIN_IDENTITY_IDS } from "../shared/role_skills.js";
 import { getLanguage, getPreferences, t } from "./i18n.js";
 import { esc } from "./markdown.js";
 import {
@@ -43,13 +51,13 @@ import {
   type BackendDraftState,
 } from "./swarm_view_model.js";
 
-const REAL_BACKENDS: RealBackendId[] = ["agy", "codex", "cursor", "grok", "opencode", "codebuddy", "qoder", "trae"];
+const REAL_BACKENDS: RealBackendId[] = ["agy", "codex", "claude-code", "cursor", "grok", "opencode", "codebuddy", "qoder", "trae"];
 
 const label = (key: string) => esc(t(key));
 const words = (zh: string, en: string) => esc(getLanguage() === "en" ? en : zh);
 const compact = (n: number) => Intl.NumberFormat(getLanguage(), { notation: "compact", maximumFractionDigits: 1 }).format(n);
 const usd = (n: number | undefined) => n === undefined ? "—" : "$" + n.toFixed(n > 0 && n < 0.01 ? 4 : 2);
-const brand = (id: string) => esc(BACKEND_COLORS[id] ?? BACKEND_COLORS.mock!);
+const brand = (id: string) => backendColor(id);
 
 function renderRoleSkillField(args: { id: string; value?: string[] | null; layered?: boolean; disabled: boolean }): string {
   return `<div class="cfg-field">
@@ -59,9 +67,10 @@ function renderRoleSkillField(args: { id: string; value?: string[] | null; layer
   </div>`;
 }
 
-const BACKEND_DISPLAY_META: Record<RealBackendId, { title: string; roleHint: string }> = {
+const BACKEND_DISPLAY_META: Partial<Record<RealBackendId, { title: string; roleHint: string }>> = {
   agy: { title: "Antigravity (agy)", roleHint: "架构设计 / 规划 / 多模态审查" },
   codex: { title: "Codex CLI (codex)", roleHint: "核心工程实现 / 测试验证" },
+  "claude-code": { title: "Claude Code (claude-code)", roleHint: "复杂工程实现 / 深度推理" },
   cursor: { title: "Cursor Agent (cursor)", roleHint: "交互界面 / 多文件协作编辑" },
   grok: { title: "Grok CLI (grok)", roleHint: "深度研究 / 精确计费统计" },
   opencode: { title: "OpenCode (opencode)", roleHint: "高并发扇出 / 免费与多源模型" },
@@ -79,9 +88,10 @@ const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "max", label: "max" },
 ];
 
-const CAMPUS_ANCHORS: Record<RealBackendId, { x: number; y: number }> = {
-  codex: { x: 350, y: 126 },
-  trae: { x: 650, y: 126 },
+const CAMPUS_ANCHORS: Partial<Record<RealBackendId, { x: number; y: number }>> = {
+  codex: { x: 290, y: 112 },
+  "claude-code": { x: 500, y: 86 },
+  trae: { x: 710, y: 112 },
   agy: { x: 158, y: 222 },
   cursor: { x: 842, y: 222 },
   opencode: { x: 158, y: 398 },
@@ -90,13 +100,415 @@ const CAMPUS_ANCHORS: Record<RealBackendId, { x: number; y: number }> = {
   qoder: { x: 650, y: 494 },
 };
 
-const CAMPUS_AGENT_LOGOS: Record<RealBackendId, string> = {
+const CAMPUS_AGENT_LOGOS: Partial<Record<RealBackendId, string>> = {
   agy: agyLogo, codebuddy: codebuddyLogo, codex: codexLogo, cursor: cursorLogo,
   grok: grokLogo, opencode: opencodeLogo, qoder: qoderLogo, trae: traeLogo,
+  "claude-code": renderBackendLogoDataUri("claude-code"),
 };
 
-function renderCampusBuilding(id: RealBackendId, size: number): string {
-  return `<span class="campus-branded-building" aria-hidden="true">${renderVendorBuildingSvg(id, size)}<span class="campus-agent-sign"><img src="${CAMPUS_AGENT_LOGOS[id]}" alt="" draggable="false" /></span></span>`;
+function renderCampusBuilding(id: RealBackendId | string, size: number): string {
+  const logo = CAMPUS_AGENT_LOGOS[id as RealBackendId] ?? renderBackendLogoDataUri(id);
+  return `<span class="campus-branded-building" aria-hidden="true">${renderVendorBuildingSvg(id, size)}${logo ? `<span class="campus-agent-sign"><img src="${esc(logo)}" alt="" draggable="false" /></span>` : ""}</span>`;
+}
+
+/** All built-in vendors plus any dynamically enabled `custom:*` backend from the snapshot. */
+function campusBackendIds(snap: DashboardSnapshot): string[] {
+  const custom = (snap.custom_agents ?? [])
+    .filter((agent) => agent.enabled && typeof agent.id === "string" && agent.id.startsWith("custom:"))
+    .map((agent) => agent.id);
+  return [...REAL_BACKENDS, ...new Set(custom)];
+}
+
+function backendTitle(id: string): string {
+  return (BACKEND_DISPLAY_META[id as RealBackendId] ?? { title: id, roleHint: "" }).title.split(" (")[0] ?? id;
+}
+
+export interface CompanyEditorDraft {
+  mode: "create" | "edit";
+  id: string;
+  backend: string;
+  name: string;
+  profile_dir: string;
+  env_file: string;
+  default_model: string;
+  default_effort: string;
+  enabled: boolean;
+  /** Redacted info from the stored company, used only to hint what an empty input will preserve. */
+  existingProfileHint?: string | null;
+  existingHasProfileDir?: boolean;
+  existingHasEnvFile?: boolean;
+  clearProfileDir?: boolean;
+  clearEnvFile?: boolean;
+}
+
+export interface CustomAgentEditorDraft {
+  mode: "create" | "edit";
+  id: string;
+  label: string;
+  command: string;
+  args: string;
+  env: string;
+  default_model: string;
+  default_effort: string;
+  supports_strict_readonly: boolean;
+  enabled: boolean;
+  /** Redacted summary of the stored agent; edit mode never prefills command/args/env. */
+  existingCommandBasename?: string;
+  existingArgsCount?: number;
+  existingEnvKeys?: string[];
+  clearArgs?: boolean;
+  clearEnv?: boolean;
+}
+
+/** Build the canonical `custom:<slug>` id from a user supplied slug. */
+export function customAgentIdFromSlug(slug: string): string {
+  const normalized = slug.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^-+|-+$/g, "").slice(0, 24).replace(/-+$/, "");
+  return `custom:${normalized || "agent"}`;
+}
+
+export function parseAgentArgs(raw: string): string[] {
+  return raw.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
+}
+
+export function parseAgentEnv(raw: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const idx = trimmed.indexOf("=");
+    if (idx <= 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) env[key] = trimmed.slice(idx + 1).trim();
+  }
+  return env;
+}
+
+/**
+ * Build an incremental company update config. Empty path inputs that the user did not explicitly
+ * clear are omitted so the server keeps the stored value instead of wiping it with null.
+ */
+export function buildCompanyUpdateConfig(draft: CompanyEditorDraft): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    name: draft.name,
+    enabled: draft.enabled,
+    default_model: draft.default_model || null,
+    default_effort: draft.default_effort || null,
+  };
+  if (draft.profile_dir) config.profile_dir = draft.profile_dir;
+  else if (draft.clearProfileDir) config.profile_dir = null;
+  if (draft.env_file) config.env_file = draft.env_file;
+  else if (draft.clearEnvFile) config.env_file = null;
+  return config;
+}
+
+/**
+ * Build an incremental custom-agent patch. command/args/env are only included when the user
+ * supplied a valid replacement or explicitly asked to clear them; stored values are preserved
+ * otherwise. Unparsable input throws so the caller can surface an error instead of wiping config.
+ */
+export function buildCustomAgentPatch(draft: CustomAgentEditorDraft): Record<string, unknown> {
+  const patch: Record<string, unknown> = {
+    id: draft.id,
+    label: draft.label,
+    default_model: draft.default_model || null,
+    default_effort: draft.default_effort || null,
+    supports_strict_readonly: draft.supports_strict_readonly,
+    enabled: draft.enabled,
+  };
+  if (draft.command) patch.command = draft.command;
+
+  const rawArgs = draft.args.trim();
+  if (rawArgs) {
+    const parsed = parseAgentArgs(rawArgs);
+    if (!parsed.length) {
+      throw new Error(getLanguage() === "en"
+        ? "Arguments could not be parsed. Separate valid arguments with spaces, commas or newlines."
+        : "启动参数无法解析，请用空格、逗号或换行分隔有效参数。");
+    }
+    patch.args = parsed;
+  } else if (draft.clearArgs) {
+    // Only an explicit clear may replace stored arguments with an empty list.
+    patch.args = [];
+  }
+
+  const rawEnv = draft.env.trim();
+  if (rawEnv) {
+    const env = parseAgentEnvStrict(rawEnv);
+    if (Object.keys(env).length) patch.env = env;
+  } else if (draft.clearEnv) {
+    // Only an explicit clear may replace stored env with an empty object.
+    patch.env = {};
+  }
+  return patch;
+}
+
+/** Parse env text for edits, rejecting malformed non-comment lines instead of silently dropping them. */
+function parseAgentEnvStrict(raw: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const idx = trimmed.indexOf("=");
+    const key = idx > 0 ? trimmed.slice(0, idx).trim() : "";
+    if (idx <= 0 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      throw new Error(getLanguage() === "en"
+        ? `Invalid environment line "${trimmed}". Use KEY=VALUE with a valid variable name.`
+        : `环境变量行「${trimmed}」格式不正确，请使用 KEY=VALUE 且键名为合法变量名。`);
+    }
+    env[key] = trimmed.slice(idx + 1).trim();
+  }
+  return env;
+}
+
+function companyStatusMeta(status: RegisteredCompanyView["status"]): { text: string; cls: string } {
+  if (status === "cooling") return { text: label("cooling"), cls: "badge-warn" };
+  if (status === "disabled") return { text: label("disabled"), cls: "" };
+  if (status === "missing_env") return { text: label("missingEnv"), cls: "badge-warn" };
+  return { text: label("companyReady"), cls: "badge-ok" };
+}
+
+function customBackendIds(snap: DashboardSnapshot): string[] {
+  const ids = new Set<string>();
+  for (const agent of snap.custom_agents ?? []) {
+    if (agent?.enabled && typeof agent.id === "string" && agent.id.startsWith("custom:")) ids.add(agent.id);
+  }
+  for (const company of snap.companies ?? []) {
+    if (typeof company?.backend === "string" && company.backend.startsWith("custom:")) ids.add(company.backend);
+  }
+  return [...ids].sort();
+}
+
+/** Multi-backend registered-company registry, including Antigravity account projections. */
+export function renderCompanyRegistry(
+  snap: DashboardSnapshot,
+  filterBackend = "all",
+  selectedAgyCompanyId: string | null = null,
+): string {
+  const all = snap.companies ?? [];
+  const ids = [...REAL_BACKENDS, ...customBackendIds(snap)].filter((id, idx, arr) => arr.indexOf(id) === idx);
+  const visible = filterBackend === "all" ? all : all.filter((entry) => entry.backend === filterBackend);
+  const usageRows = snap.company_usage ?? [];
+  const agyCompaniesById = new Map((snap.agy_companies ?? []).map((entry) => [entry.id, entry]));
+  const now = Date.now();
+  const filters = ["all", ...ids]
+    .map((id) => {
+      const active = filterBackend === id;
+      const count = id === "all" ? all.length : all.filter((entry) => entry.backend === id).length;
+      return `<button type="button" class="filter-pill" data-action="filter-company-backend" data-backend="${esc(id)}" aria-pressed="${active}">${esc(id === "all" ? words("全部", "All") : backendTitle(id))} <span class="muted">${esc(count)}</span></button>`;
+    })
+    .join("");
+  const cards = visible
+    .map((entry) => {
+      const usage = usageRows.find((row) => (row.company_id ?? row.key) === entry.id);
+      const agyMatch = entry.backend === "agy" ? agyCompaniesById.get(entry.id) : undefined;
+      const dispatchDisabled = entry.enabled && agyMatch?.enabled === false;
+      const status = dispatchDisabled
+        ? { cls: "badge-warn", text: words("派发停用", "Dispatch disabled") }
+        : companyStatusMeta(entry.status);
+      const isSelected = Boolean(agyMatch && selectedAgyCompanyId === entry.id);
+      const cooling = (entry.cooldown_until ?? 0) > now;
+      return `<article class="company-registry-card${isSelected ? " is-selected" : ""}" data-company-id="${esc(entry.id)}" style="--company:${brand(entry.backend)}">
+        <div class="company-registry-head">
+          ${renderCampusBuilding(entry.backend, 44)}
+          <div class="company-registry-title"><strong>${esc(entry.name)}</strong><small class="mono">${esc(entry.id)}</small></div>
+          <span class="badge ${status.cls}">${status.text}</span>
+        </div>
+        <div class="pill-row">
+          <span class="badge company-backend-chip">${esc(backendTitle(entry.backend))}</span>
+          <span class="badge mono">${esc(entry.backend)}</span>
+          ${agyMatch?.account_hint ? `<span class="badge mono">${esc(agyMatch.account_hint)}</span>` : ""}
+          ${entry.has_profile_dir ? `<span class="badge" title="${words("仅显示目录末级名称", "Only the directory name is shown")}">${label("profileHint")}: ${esc(entry.profile_hint ?? "")}</span>` : ""}
+          ${agyMatch
+            ? `<span class="badge ${agyMatch.account_available ? "badge-ok" : "badge-warn"}">${agyMatch.account_available ? words("凭据已保存", "Account saved") : words("凭据不可用", "Account unavailable")}</span>`
+            : entry.has_env_file
+              ? `<span class="badge badge-ok">env_file</span>`
+              : `<span class="badge badge-warn">${words("无环境文件", "No env file")}</span>`}
+          ${entry.default_model ? `<span class="badge mono">${esc(entry.default_model)}</span>` : ""}
+          ${entry.default_effort ? `<span class="badge">${esc(entry.default_effort)}</span>` : ""}
+          ${cooling ? `<span class="badge badge-warn">${label("cooling")}</span>` : ""}
+        </div>
+        <div class="company-registry-metrics">
+          <span>${label("turns")} <strong>${esc(usage?.turns ?? 0)}</strong></span>
+          <span>tokens <strong>${esc(compact(usage?.total_tokens ?? 0))}</strong></span>
+          <span>${esc(usage?.priced_turns ? usd(usage.known_cost_usd) : "—")}</span>
+        </div>
+        <div class="company-registry-actions">
+          ${agyMatch ? `<button type="button" class="btn btn-sm-pad${isSelected ? " btn-primary" : ""}" data-action="select-agy-company" data-company="${esc(entry.id)}" aria-pressed="${isSelected}">${words("详情", "Details")}</button>` : ""}
+          <button type="button" class="btn btn-sm-pad" data-action="edit-company" data-company="${esc(entry.id)}">${label("editProfile")}</button>
+          <button type="button" class="btn btn-sm-pad" data-action="toggle-company-enabled" data-company="${esc(entry.id)}" aria-pressed="${entry.enabled}">${entry.enabled ? label("disabled") : words("启用", "Enable")}</button>
+          ${cooling ? `<button type="button" class="btn btn-sm-pad" data-action="clear-company-cooldown" data-company="${esc(entry.id)}">${label("clearCooldown")}</button>` : ""}
+          <button type="button" class="btn btn-sm-pad btn-danger" data-action="delete-company" data-company="${esc(entry.id)}">${label("deleteLabel")}</button>
+        </div>
+      </article>`;
+    })
+    .join("");
+  return `<section class="panel-card company-registry" aria-label="${label("companyRegistry")}">
+    <div class="section-head">
+      <h3 class="section-title">${label("companyRegistry")}</h3>
+      <div class="pill-row">
+        <button type="button" class="btn btn-sm-pad" data-action="open-agy-company-import">+ ${words("添加账号公司", "Add account companies")}</button>
+        <button type="button" class="btn btn-sm-pad btn-primary" data-action="open-company-editor">+ ${label("registerCompany")}</button>
+      </div>
+    </div>
+    <div class="filter-pills company-filter-pills">${filters}</div>
+    ${visible.length ? `<div class="company-registry-grid">${cards}</div>`
+      : `<p class="muted">${words("尚无该公司后端下的注册公司。", "No registered company for this backend yet.")}</p>`}
+  </section>`;
+}
+
+export function renderCompanyEditorModal(snap: DashboardSnapshot, draft: CompanyEditorDraft | null): string {
+  if (!draft) return "";
+  const options = [...REAL_BACKENDS, ...customBackendIds(snap)].filter((id, idx, arr) => arr.indexOf(id) === idx);
+  const isCreate = draft.mode === "create";
+  const profilePlaceholder = isCreate
+    ? words("可选，绝对路径", "Optional, absolute path")
+    : draft.existingHasProfileDir
+      ? `${words("留空保持不变", "Leave blank to keep")}${draft.existingProfileHint ? ` · ${draft.existingProfileHint}` : ""}`
+      : words("可选，绝对路径", "Optional, absolute path");
+  const envPlaceholder = isCreate
+    ? words("可选，绝对路径", "Optional, absolute path")
+    : draft.existingHasEnvFile ? label("existingEnvHint") : words("可选，绝对路径", "Optional, absolute path");
+  return `<div class="drawer-scrim staff-modal-scrim" data-action="close-company-editor">
+    <section class="panel-card staff-editor-modal company-editor-modal" role="dialog" aria-modal="true"
+      aria-label="${isCreate ? label("registerCompany") : words("编辑公司", "Edit company")}" onclick="event.stopPropagation()">
+      <header class="section-head"><h3>${isCreate ? label("registerCompany") : `${words("编辑公司", "Edit company")} · ${esc(draft.name)}`}</h3>
+        <button type="button" class="btn btn-icon" data-action="close-company-editor" aria-label="${label("cancel")}">×</button></header>
+      <div class="staff-editor-form">
+        <div class="cfg-row-2">
+          <label class="cfg-field"><span class="cfg-field-label">${words("公司名称", "Company name")}</span>
+            <input id="company-editor-name" class="input-sm" maxlength="48" data-company-field="name" value="${esc(draft.name)}" /></label>
+          <label class="cfg-field"><span class="cfg-field-label">${label("staffVendor")}</span>
+            <select id="company-editor-backend" class="select-sm" data-company-field="backend">
+              ${options.map((id) => `<option value="${esc(id)}" ${draft.backend === id ? "selected" : ""}>${esc(backendTitle(id))}</option>`).join("")}
+            </select></label>
+        </div>
+        <div class="cfg-row-2">
+          <label class="cfg-field"><span class="cfg-field-label">${words("隔离配置目录", "Profile directory")}</span>
+            <input id="company-editor-profile" class="input-sm" data-company-field="profile_dir" value="${esc(draft.profile_dir)}" placeholder="${esc(profilePlaceholder)}" /></label>
+          <label class="cfg-field"><span class="cfg-field-label">${words("环境文件", "Environment file")}</span>
+            <input id="company-editor-env-file" class="input-sm" data-company-field="env_file" value="${esc(draft.env_file)}" placeholder="${esc(envPlaceholder)}" /></label>
+        </div>
+        ${isCreate ? "" : `<div class="cfg-row-2">
+          <label class="preference-row"><span>${label("clearProfileDir")}</span>
+            <span class="switch"><input type="checkbox" role="switch" data-company-field="clearProfileDir" ${draft.clearProfileDir ? "checked" : ""}><span class="switch-track"></span></span></label>
+          <label class="preference-row"><span>${label("clearEnvFile")}</span>
+            <span class="switch"><input type="checkbox" role="switch" data-company-field="clearEnvFile" ${draft.clearEnvFile ? "checked" : ""}><span class="switch-track"></span></span></label>
+        </div>`}
+        <div class="cfg-row-2">
+          <label class="cfg-field"><span class="cfg-field-label">${words("默认模型", "Default model")}</span>
+            <input id="company-editor-model" class="input-sm" data-company-field="default_model" value="${esc(draft.default_model)}" /></label>
+          <label class="cfg-field"><span class="cfg-field-label">${words("默认推理强度", "Default effort")}</span>
+            <select id="company-editor-effort" class="select-sm" data-company-field="default_effort">
+              ${EFFORT_OPTIONS.map((opt) => `<option value="${esc(opt.value)}" ${draft.default_effort === opt.value ? "selected" : ""}>${esc(opt.label)}</option>`).join("")}
+            </select></label>
+        </div>
+        <label class="preference-row"><span>${words("启用该公司", "Company enabled")}</span>
+          <span class="switch"><input type="checkbox" role="switch" data-company-field="enabled" ${draft.enabled ? "checked" : ""}><span class="switch-track"></span></span></label>
+        <p class="muted">${label("companyLocalOnly")}</p>
+      </div>
+      <footer class="staff-editor-foot">
+        <button type="button" class="btn btn-sm-pad" data-action="close-company-editor">${label("cancel")}</button>
+        <button type="button" class="btn btn-sm-pad btn-primary" data-action="save-company">${label("saveCompany")}</button>
+      </footer>
+    </section>
+  </div>`;
+}
+
+export function renderCustomAgentPanel(snap: DashboardSnapshot): string {
+  const agents = snap.custom_agents ?? [];
+  const cards = agents
+    .map((agent) => {
+      const keys = (agent.env_keys ?? []).map((key) => `<span class="badge mono">${esc(key)}</span>`).join("");
+      return `<article class="custom-agent-card" data-agent-id="${esc(agent.id)}" style="--company:${brand(agent.id)}">
+        <div class="custom-agent-head">
+          ${renderCampusBuilding(agent.id, 44)}
+          <div class="company-registry-title"><strong>${esc(agent.label)}</strong><small class="mono">${esc(agent.id)}</small></div>
+          <span class="badge ${agent.enabled ? "badge-ok" : ""}">${agent.enabled ? words("启用", "Enabled") : label("disabled")}</span>
+        </div>
+        <div class="pill-row">
+          <span class="badge mono">${label("agentCommand")}: ${esc(agent.command_basename)}</span>
+          <span class="badge">${esc(agent.args_count)} ${words("个参数", "args")}</span>
+          ${agent.default_model ? `<span class="badge mono">${esc(agent.default_model)}</span>` : ""}
+          ${agent.supports_strict_readonly ? `<span class="badge badge-ok">${label("readonlyQualified")}</span>` : `<span class="badge badge-warn">${label("noReadonlyLock")}</span>`}
+          ${keys ? `<span class="custom-agent-env-keys">${keys}</span>` : ""}
+        </div>
+        <div class="company-registry-actions">
+          <button type="button" class="btn btn-sm-pad" data-action="edit-custom-agent" data-agent="${esc(agent.id)}">${label("editProfile")}</button>
+          <button type="button" class="btn btn-sm-pad btn-danger" data-action="delete-custom-agent" data-agent="${esc(agent.id)}">${label("deleteLabel")}</button>
+        </div>
+      </article>`;
+    })
+    .join("");
+  return `<section class="panel-card custom-agent-panel" aria-label="${label("customAgents")}">
+    <div class="section-head">
+      <h3 class="section-title">${label("customAgents")} <span class="muted">custom:*</span></h3>
+      <button type="button" class="btn btn-sm-pad btn-primary" data-action="open-custom-agent-editor">+ ${words("新增 Agent", "Add agent")}</button>
+    </div>
+    <p class="muted">${label("agentLocalOnly")}</p>
+    ${agents.length ? `<div class="custom-agent-grid">${cards}</div>`
+      : `<p class="muted">${words("尚未注册自定义 ACP Agent。", "No custom ACP agent registered yet.")}</p>`}
+  </section>`;
+}
+
+export function renderCustomAgentEditorModal(draft: CustomAgentEditorDraft | null): string {
+  if (!draft) return "";
+  const isCreate = draft.mode === "create";
+  const commandPlaceholder = isCreate
+    ? "acme-agent"
+    : draft.existingCommandBasename
+      ? `${words("留空保持不变", "Leave blank to keep")} · ${draft.existingCommandBasename}`
+      : words("留空保持不变", "Leave blank to keep");
+  const argsPlaceholder = isCreate
+    ? ""
+    : draft.existingArgsCount
+      ? `${label("existingArgsHint")} (${draft.existingArgsCount})`
+      : words("留空保持不变", "Leave blank to keep");
+  const envPlaceholder = isCreate
+    ? "API_KEY=..."
+    : draft.existingEnvKeys?.length
+      ? `${label("existingEnvKeysHint")} · ${draft.existingEnvKeys.join(", ")}`
+      : words("留空保持不变", "Leave blank to keep");
+  return `<div class="drawer-scrim staff-modal-scrim" data-action="close-custom-agent-editor">
+    <section class="panel-card staff-editor-modal custom-agent-editor-modal" role="dialog" aria-modal="true"
+      aria-label="${isCreate ? words("新增自定义 Agent", "Add custom agent") : words("编辑自定义 Agent", "Edit custom agent")}" onclick="event.stopPropagation()">
+      <header class="section-head"><h3>${isCreate ? words("新增自定义 Agent", "Add custom agent") : `${words("编辑自定义 Agent", "Edit custom agent")} · ${esc(draft.id)}`}</h3>
+        <button type="button" class="btn btn-icon" data-action="close-custom-agent-editor" aria-label="${label("cancel")}">×</button></header>
+      <div class="staff-editor-form">
+        <div class="cfg-row-2">
+          <label class="cfg-field"><span class="cfg-field-label">${words("Slug（生成 custom:&lt;slug&gt;）", "Slug (becomes custom:<slug>)")}</span>
+            <input id="custom-agent-slug" class="input-sm mono" maxlength="24" data-agent-field="slug" value="${esc(isCreate ? draft.id.replace(/^custom:/, "") : draft.id.slice(7))}" ${isCreate ? "" : "disabled"} /></label>
+          <label class="cfg-field"><span class="cfg-field-label">${words("显示名称", "Display name")}</span>
+            <input id="custom-agent-label" class="input-sm" maxlength="48" data-agent-field="label" value="${esc(draft.label)}" /></label>
+        </div>
+        <label class="cfg-field"><span class="cfg-field-label">${words("可执行命令", "Command")}</span>
+          <input id="custom-agent-command" class="input-sm mono" data-agent-field="command" value="${esc(draft.command)}" placeholder="${esc(commandPlaceholder)}" /></label>
+        <label class="cfg-field"><span class="cfg-field-label">${words("启动参数（空格/逗号/换行分隔）", "Arguments (space, comma or newline separated)")}</span>
+          <textarea id="custom-agent-args" class="input-sm" rows="2" data-agent-field="args" placeholder="${esc(argsPlaceholder)}">${esc(draft.args)}</textarea></label>
+        <label class="cfg-field"><span class="cfg-field-label">${words("环境变量（每行 KEY=VALUE，值不会在面板展示）", "Environment (KEY=VALUE per line; values are never displayed)")}</span>
+          <textarea id="custom-agent-env" class="input-sm mono" rows="3" data-agent-field="env" placeholder="${esc(envPlaceholder)}">${esc(draft.env)}</textarea></label>
+        ${isCreate ? "" : `<div class="cfg-row-2">
+          <label class="preference-row"><span>${label("clearArgs")}</span>
+            <span class="switch"><input type="checkbox" role="switch" data-agent-field="clearArgs" ${draft.clearArgs ? "checked" : ""}><span class="switch-track"></span></span></label>
+          <label class="preference-row"><span>${label("clearEnv")}</span>
+            <span class="switch"><input type="checkbox" role="switch" data-agent-field="clearEnv" ${draft.clearEnv ? "checked" : ""}><span class="switch-track"></span></span></label>
+        </div>`}
+        <div class="cfg-row-2">
+          <label class="cfg-field"><span class="cfg-field-label">${words("默认模型", "Default model")}</span>
+            <input id="custom-agent-model" class="input-sm" data-agent-field="default_model" value="${esc(draft.default_model)}" /></label>
+          <label class="cfg-field"><span class="cfg-field-label">${words("默认推理强度", "Default effort")}</span>
+            <input id="custom-agent-effort" class="input-sm" data-agent-field="default_effort" value="${esc(draft.default_effort)}" /></label>
+        </div>
+        <label class="preference-row"><span>${words("支持严格只读模式", "Supports strict read-only")}</span>
+          <span class="switch"><input type="checkbox" role="switch" data-agent-field="supports_strict_readonly" ${draft.supports_strict_readonly ? "checked" : ""}><span class="switch-track"></span></span></label>
+        <label class="preference-row"><span>${words("启用该 Agent", "Agent enabled")}</span>
+          <span class="switch"><input type="checkbox" role="switch" data-agent-field="enabled" ${draft.enabled ? "checked" : ""}><span class="switch-track"></span></span></label>
+      </div>
+      <footer class="staff-editor-foot">
+        <button type="button" class="btn btn-sm-pad" data-action="close-custom-agent-editor">${label("cancel")}</button>
+        <button type="button" class="btn btn-sm-pad btn-primary" data-action="save-custom-agent">${label("saveAgent")}</button>
+      </footer>
+    </section>
+  </div>`;
 }
 
 function renderAgyEffortHint(): string {
@@ -122,6 +534,8 @@ export function renderCampusLensDock(activeSection: "companies" | "staff" | "rul
 
 export interface CampusViewState {
   selectedVendor: RealBackendId;
+  companyFilterBackend?: string;
+  companyEditorDraft?: CompanyEditorDraft | null;
   selectedAgyCompany?: string | null;
   agyCompanyDraft?: { id: string; name: string; model: string; effort: string } | null;
   agyCompanySaving?: boolean;
@@ -160,7 +574,17 @@ export function renderGlobalCompanies(snap: DashboardSnapshot, state: CampusView
   const now = Date.now();
   const companies = snap.agy_companies ?? [];
   const companyUsage = new Map((snap.agy_company_usage ?? []).map((item) => [item.key, item]));
-  const selectedCompany = companies.find((entry) => entry.id === state.selectedAgyCompany);
+  const filterBackend = state.companyFilterBackend ?? "all";
+  const selectedVisible =
+    !snap.companies ||
+    snap.companies.some(
+      (entry) =>
+        entry.id === state.selectedAgyCompany &&
+        (filterBackend === "all" || entry.backend === filterBackend),
+    );
+  const selectedCompany = selectedVisible
+    ? companies.find((entry) => entry.id === state.selectedAgyCompany)
+    : undefined;
   const legacyTitle = words("Antigravity · 本机默认", "Antigravity · Local default");
 
   const statusOf = (id: RealBackendId) => {
@@ -186,7 +610,7 @@ export function renderGlobalCompanies(snap: DashboardSnapshot, state: CampusView
   const selStatus = statusOf(sel);
   const selUsage = sel === "agy" && snap.agy_company_usage ? companyUsage.get("agy") : usage.get(sel);
   const selVendorUsage = sel === "agy" && companies.length ? undefined : vendorUsageMap[sel];
-  const selMeta = BACKEND_DISPLAY_META[sel];
+  const selMeta = BACKEND_DISPLAY_META[sel] ?? { title: sel, roleHint: "" };
   const selStrict = selStatus.item?.supports_strict_readonly === 1;
   const selDraft = state.draft(sel);
   const selDirty = state.isDirty(sel);
@@ -197,7 +621,7 @@ export function renderGlobalCompanies(snap: DashboardSnapshot, state: CampusView
   const selTitle = sel === "agy" ? legacyTitle : selMeta.title.split(" (")[0] ?? sel;
 
   const linksSvg = REAL_BACKENDS.map((id) => {
-    const pos = CAMPUS_ANCHORS[id];
+    const pos = CAMPUS_ANCHORS[id] ?? { x: 500, y: 310 };
     const st = statusOf(id);
     const isSel = id === sel && !selectedCompany;
     const cls = [
@@ -214,12 +638,12 @@ export function renderGlobalCompanies(snap: DashboardSnapshot, state: CampusView
   }).join("");
 
   const buildingsHtml = REAL_BACKENDS.map((id) => {
-    const pos = CAMPUS_ANCHORS[id];
+    const pos = CAMPUS_ANCHORS[id] ?? { x: 500, y: 310 };
     const st = statusOf(id);
     const vTotals = id === "agy" && companies.length ? undefined : vendorUsageMap[id]?.totals;
     const agg = id === "agy" && snap.agy_company_usage ? companyUsage.get(id) : usage.get(id);
     const isSel = id === sel && !selectedCompany;
-    const shortName = id === "agy" ? legacyTitle : BACKEND_DISPLAY_META[id].title.split(" (")[0] ?? id;
+    const shortName = id === "agy" ? legacyTitle : (BACKEND_DISPLAY_META[id] ?? { title: id, roleHint: "" }).title.split(" (")[0] ?? id;
     const dotCls =
       st.status === "online" ? "st-ok" : st.cooling && st.enabled ? "st-warn" : "st-idle";
     const buildingPriced = vTotals ? vTotals.priced_turns : agg?.priced_turns ?? 0;
@@ -273,11 +697,12 @@ export function renderGlobalCompanies(snap: DashboardSnapshot, state: CampusView
 
   const animated = getPreferences().animatedAvatars;
 
-  return `<div class="campus-layout">
+  return `<div class="tab-scroll-pane campus-page" role="region" aria-label="${label("campusPanorama")}" tabindex="0">
+  <div class="campus-layout">
     <section class="campus-stage-card" aria-label="${label("campusPanorama")}">
       <div class="campus-stage-hud">
         <div class="campus-hud-chip">
-          <span>${REAL_BACKENDS.length + companies.length} ${words("家外包公司", "vendors")}</span>
+          <span>${REAL_BACKENDS.length} ${words("家外包公司", "vendors")}</span>
           <span class="hud-sep">·</span>
           <span class="hud-ok">${esc(onlineCount)} ${label("online")}</span>
           ${disabledCount ? `<span class="hud-sep">·</span><span>${esc(disabledCount)} ${label("disabled")}</span>` : ""}
@@ -294,21 +719,6 @@ export function renderGlobalCompanies(snap: DashboardSnapshot, state: CampusView
           ${buildingsHtml}
         </div>
       </div>
-
-      <section class="campus-account-companies" aria-label="${words("Antigravity 外包公司", "Antigravity companies")}">
-        <div class="section-head">
-          <strong>${words("Antigravity 外包公司", "Antigravity companies")}</strong>
-          <button type="button" class="btn btn-sm-pad" data-action="open-agy-company-import">+ ${words("添加账号公司", "Add account companies")}</button>
-        </div>
-        ${companies.length ? `<div class="campus-account-grid">${companies.map((entry) => {
-          const status = agyCompanyStatus(entry);
-          return `<button type="button" class="campus-account-tile" data-action="select-agy-company" data-company="${esc(entry.id)}" aria-pressed="${selectedCompany?.id === entry.id}">
-            ${renderCampusBuilding("agy", 49)}
-            <span><strong>${esc(entry.name)}</strong><small>${status.text}</small></span>
-          </button>`;
-        }).join("")}</div>`
-          : `<p class="muted">${words("把已保存的 Antigravity 账号添加为独立公司，再招募旗下员工。", "Add saved Antigravity accounts as independent companies, then recruit their employees.")}</p>`}
-      </section>
 
       ${renderCampusLensDock("companies")}
     </section>
@@ -470,7 +880,10 @@ export function renderGlobalCompanies(snap: DashboardSnapshot, state: CampusView
 
       <button type="button" class="btn btn-primary inspector-cta" data-action="edit-backend-rules" data-backend="${sel}">${label("configureRules")} ›</button>
     </aside>`}
-  </div>`;
+  </div>
+  ${renderCompanyRegistry(snap, filterBackend, selectedCompany?.id ?? null)}
+  </div>
+  ${renderCompanyEditorModal(snap, state.companyEditorDraft ?? null)}`;
 }
 
 function agyCompanyStatus(company: AgyCompanyView) {
@@ -579,12 +992,17 @@ export interface StaffEditorDraft {
   enabled: boolean;
 }
 
-const STAFF_AVATAR_CHOICES: Array<{ id: StaffAvatarId; label: string }> = [
-  { id: "aria", label: "Aria" },
-  { id: "leo", label: "Leo" },
-  { id: "theo", label: "Theo" },
-  { id: "jules", label: "Jules" },
-  { id: "mia", label: "Mia" },
+const STAFF_AVATAR_CHOICES: Array<{ id: StaffAvatarId; label: () => string }> = [
+  { id: "aria", label: () => "Aria" },
+  { id: "leo", label: () => "Leo" },
+  { id: "theo", label: () => "Theo" },
+  { id: "jules", label: () => "Jules" },
+  { id: "mia", label: () => "Mia" },
+  { id: "ruolan", label: () => words("若岚", "Ruolan") },
+  { id: "zimo", label: () => words("子墨", "Zimo") },
+  { id: "xiaoman", label: () => words("小满", "Xiaoman") },
+  { id: "ache", label: () => words("阿澈", "Ache") },
+  { id: "mingyuan", label: () => words("明远", "Mingyuan") },
 ];
 
 export function renderStaffEditorModal(params: {
@@ -593,22 +1011,75 @@ export function renderStaffEditorModal(params: {
   busy: boolean;
   loadingModels: boolean;
   agyCompanies?: AgyCompanyView[];
+  companies?: RegisteredCompanyView[];
+  customAgents?: CustomAgentSummary[];
   agyCompanyModels?: AgyCompanyModelsState;
   identities?: Record<string, ResolvedDispatchIdentity>;
 }): string {
   const d = params.draft;
   if (!d) return "";
   const isCreate = d.mode === "create";
-  const companies = params.agyCompanies ?? [];
-  const company = companies.find((entry) => entry.id === d.company_id);
-  const models = d.company_id ? params.agyCompanyModels?.models ?? [] : params.catalog[d.backend] ?? [];
+  const customBackends = (params.customAgents ?? [])
+    .filter((agent) => agent.enabled && typeof agent.id === "string" && agent.id.startsWith("custom:"))
+    .map((agent) => agent.id);
+  const backendIds = [...REAL_BACKENDS, ...customBackends].filter((id, idx, arr) => arr.indexOf(id) === idx);
+  if (d.backend && !backendIds.includes(d.backend)) backendIds.push(d.backend);
+  // Only fall back to the legacy AGY company list when the server has no generic registry yet.
+  const legacyAgySource = params.companies === undefined && d.backend === "agy";
+  const companyOptions: Array<{ id: string; name: string; enabled: boolean; default_model?: string | null; default_effort?: string | null }> =
+    (legacyAgySource
+      ? (params.agyCompanies ?? []).map((entry) => ({ ...entry, backend: "agy" as const }))
+      : (params.companies ?? []))
+      .filter((entry) => (("backend" in entry ? entry.backend : "agy") === d.backend))
+      .map((entry) => ({ id: entry.id, name: entry.name, enabled: entry.enabled, default_model: entry.default_model, default_effort: entry.default_effort }));
+  const company = companyOptions.find((entry) => entry.id === d.company_id);
+  const models = d.company_id
+    ? params.agyCompanyModels?.models ?? params.catalog[d.backend] ?? []
+    : params.catalog[d.backend] ?? [];
   const hasMatch = Boolean(d.model) && models.some((m) => m.id === d.model);
   const disabled = params.busy ? "disabled" : "";
-  const companyValue = d.company_id || d.backend;
   const companyDefault = words("使用公司默认", "Use company default");
   const identityId = d.identity_id || d.role;
   const identity = params.identities?.[identityId];
-  const matchingIdentities = Object.values(params.identities ?? {}).filter((item) => item.enabled && item.base_role === d.role);
+  const selectedTemplate = d.identity_id ? params.identities?.[d.identity_id] : undefined;
+  const enabledIdentities = Object.values(params.identities ?? {}).filter((item) => item.enabled);
+  const selectedUnavailable = Boolean(d.identity_id && (!selectedTemplate || !selectedTemplate.enabled));
+  const isWritableRole = d.role === "author" || d.role === "worker";
+  const isProtectedReadonly = Boolean(
+    d.identity_id && selectedTemplate?.enabled && isReadonlyBuiltinIdentity(d.identity_id),
+  );
+  const templateNoticeHtml = (() => {
+    if (!d.identity_id) return "";
+    if (selectedUnavailable) {
+      return `<div class="staff-template-notice is-warn" role="status">${words(
+        `历史模板 @${d.identity_id} 已停用或不存在；可直接保留原配置或切回「按默认执行权限」清除。默认派发将回退到 ${d.role}。`,
+        `Template @${d.identity_id} is disabled or missing. Keep it or select "From the execution role" to clear; default dispatch falls back to ${d.role}.`,
+      )}</div>`;
+    }
+    if (isProtectedReadonly && isWritableRole) {
+      const effectiveReadonlyRole =
+        selectedTemplate!.base_role === "researcher" || selectedTemplate!.base_role === "verifier"
+          ? selectedTemplate!.base_role
+          : "verifier";
+      return `<div class="staff-template-notice is-info" role="status">${words(
+        `实际派发提示：模板 @${selectedTemplate!.id} 受内置只读保护。未显式覆盖权限派发该员工时，本次执行将收紧为 ${effectiveReadonlyRole}（只读），员工档案中的默认执行权限 ${d.role} 保持不变。`,
+        `Dispatch note: Template @${selectedTemplate!.id} has built-in read-only protection. Default dispatches without explicit role/identity will run read-only as '${effectiveReadonlyRole}', while keeping saved default role '${d.role}'.`,
+      )}</div>`;
+    }
+    if (selectedTemplate?.enabled && !isWritableRole && (selectedTemplate.base_role === "author" || selectedTemplate.base_role === "worker")) {
+      return `<div class="staff-template-notice is-info" role="status">${words(
+        `权限说明：该员工默认执行权限为只读（${d.role}），套用模板 @${selectedTemplate.id}（${selectedTemplate.base_role}）仅借用岗位 Skill 与指引，不会将只读员工升级为可写。`,
+        `Permission note: Employee default role is read-only ('${d.role}'). Applying template @${selectedTemplate.id} ('${selectedTemplate.base_role}') only borrows skills/guidance and will not upgrade to writable.`,
+      )}</div>`;
+    }
+    if (selectedTemplate?.enabled && isWritableRole && (selectedTemplate.base_role === "verifier" || selectedTemplate.base_role === "researcher")) {
+      return `<div class="staff-template-notice" role="status">${words(
+        `权限说明：模板 @${selectedTemplate.id} 无内置只读保护，未显式覆盖时按员工默认执行权限（${d.role}）派发并借用其岗位 Skill。`,
+        `Permission note: Template @${selectedTemplate.id} has no built-in read-only lock; default dispatches use saved role '${d.role}' while borrowing its skills.`,
+      )}</div>`;
+    }
+    return "";
+  })();
   return `<div class="drawer-scrim staff-modal-scrim" role="presentation" data-action="close-staff-modal">
     <section class="panel-card staff-editor-modal" role="dialog" aria-modal="true" aria-label="${isCreate ? label("recruitStaff") : label("editProfile")}" onclick="event.stopPropagation()">
       <header class="section-head">
@@ -622,7 +1093,7 @@ export function renderStaffEditorModal(params: {
             ${STAFF_AVATAR_CHOICES.map(
               (ch) => `<button type="button" class="avatar-choice-btn ${d.avatar === ch.id ? "is-selected" : ""}" data-action="pick-staff-avatar" data-avatar="${ch.id}" aria-pressed="${d.avatar === ch.id}" ${disabled}>
                 ${renderEmployeeAvatarSvg({ backend: d.backend, avatar: ch.id, model: d.model, name: ch.id, role: d.role, size: 42 })}
-                <span>${esc(ch.label)}</span>
+                <span>${ch.label()}</span>
               </button>`,
             ).join("")}
           </div>
@@ -641,9 +1112,7 @@ export function renderStaffEditorModal(params: {
           <div class="cfg-field">
             <label class="cfg-field-label" for="staff-edit-backend">${label("staffVendor")}</label>
             <select id="staff-edit-backend" class="select-sm" data-staff-field="backend" ${disabled}>
-              ${REAL_BACKENDS.filter((b) => b !== "agy").map((b) => `<option value="${b}" ${companyValue === b ? "selected" : ""}>${esc(BACKEND_DISPLAY_META[b].title)}</option>`).join("")}
-              ${companies.map((entry) => `<option value="${esc(entry.id)}" ${companyValue === entry.id ? "selected" : !entry.enabled ? "disabled" : ""}>${esc(entry.name)}${entry.enabled ? "" : ` (${label("disabled")})`}</option>`).join("")}
-              ${d.legacyAgy ? `<option value="agy" ${companyValue === "agy" ? "selected" : ""}>${words("Antigravity · 本机默认（旧配置）", "Antigravity · Local default (legacy)")}</option>` : ""}
+              ${backendIds.map((b) => `<option value="${esc(b)}" ${d.backend === b ? "selected" : ""}>${esc((BACKEND_DISPLAY_META[b as RealBackendId] ?? { title: b, roleHint: "" }).title)}</option>`).join("")}
             </select>
           </div>
           <div class="cfg-field">
@@ -652,6 +1121,13 @@ export function renderStaffEditorModal(params: {
               ${EFFORT_OPTIONS.map((opt) => `<option value="${esc(opt.value)}" ${d.effort === opt.value ? "selected" : ""}>${company && !opt.value ? companyDefault : esc(opt.label)}</option>`).join("")}
             </select>
           </div>
+        </div>
+        <div class="cfg-field">
+          <label class="cfg-field-label" for="staff-edit-company">${label("staffCompany")}</label>
+          <select id="staff-edit-company" class="select-sm" data-staff-field="company" ${disabled}>
+            <option value="" ${!d.company_id ? "selected" : ""}>${label("useDefaultCompany")}</option>
+            ${companyOptions.map((entry) => `<option value="${esc(entry.id)}"${d.company_id === entry.id ? " selected" : ""}${entry.enabled ? "" : " disabled"}>${esc(entry.name)}${entry.enabled ? "" : ` (${label("disabled")})`}</option>`).join("")}
+          </select>
         </div>
         <div class="cfg-row-2">
           <div class="cfg-field">
@@ -699,9 +1175,10 @@ export function renderStaffEditorModal(params: {
           <label class="cfg-field-label" for="staff-edit-identity">${words("岗位模板", "Role Template")}</label>
           <select id="staff-edit-identity" class="select-sm" aria-describedby="staff-identity-hint" ${disabled}>
             <option value="" ${!d.identity_id ? "selected" : ""}>${words("按默认执行权限", "From the execution role")} · ${esc(d.role)}</option>
-            ${matchingIdentities.map((item) => `<option value="${esc(item.id)}" ${d.identity_id === item.id ? "selected" : ""}>${esc(item.label)} · @${esc(item.id)}</option>`).join("")}
-            ${d.identity_id && !matchingIdentities.some((item) => item.id === d.identity_id) ? `<option value="${esc(d.identity_id)}" selected>${words("原模板（当前不可选）", "Existing template (unavailable)")} · @${esc(d.identity_id)}</option>` : ""}
+            ${enabledIdentities.map((item) => `<option value="${esc(item.id)}" ${d.identity_id === item.id ? "selected" : ""}>${esc(item.label)} · @${esc(item.id)} (${esc(item.base_role)})</option>`).join("")}
+            ${selectedUnavailable ? `<option value="${esc(d.identity_id)}" selected>${selectedTemplate ? words("已停用模板", "Disabled template") : words("原模板（当前不可选）", "Existing template (unavailable)")} · @${esc(d.identity_id)}</option>` : ""}
           </select>
+          ${templateNoticeHtml}
           <small id="staff-identity-hint" class="muted">${words("按模板共享岗位 Skill。在「立体工牌馆 → 岗位身份模板」中编辑。", "Workers share skills from a template, which you can edit under 3D Staff → Role Templates.")}${identity?.enabled && identity.skill_paths?.length ? ` ${words("当前已配置：", "Configured:")} ${identity.skill_paths.length} ${words("项。", "skills.")}` : ""}</small>
         </div>
         <div class="cfg-field">
@@ -734,7 +1211,11 @@ export function renderGlobalStaff(
   const policy = snap.dispatch_policy;
   const health = new Map(snap.backends.map((item) => [item.backend, item]));
   const usageByBackend = new Map((snap.global_usage_by_backend ?? []).map((item) => [item.key, item]));
-  const agyCompanies = new Map((snap.agy_companies ?? []).map((entry) => [entry.id, entry]));
+  const agyCompanies = new Map<string, { name: string; default_model: string | null; default_effort: string | null }>();
+  for (const entry of snap.agy_companies ?? []) agyCompanies.set(entry.id, entry);
+  for (const entry of snap.companies ?? []) {
+    if (!agyCompanies.has(entry.id)) agyCompanies.set(entry.id, entry);
+  }
   const identities = Object.values(policy?.identities ?? {}).sort((a, b) => a.id.localeCompare(b.id));
   const capabilityLabels: Record<CapabilityTag, string> = {
     architect: "architect",
@@ -1541,7 +2022,12 @@ export function renderGlobalHistory(snap: DashboardSnapshot, stateOrBusy: Archiv
   </div>`;
 }
 
-export function renderGlobalPreferences(snap: DashboardSnapshot, busy: boolean): string {
+export interface CustomAgentViewState {
+  editorDraft?: CustomAgentEditorDraft | null;
+  saving?: boolean;
+}
+
+export function renderGlobalPreferences(snap: DashboardSnapshot, busy: boolean, agents: CustomAgentViewState = {}): string {
   const prefs = getPreferences();
   const choices = (key: "language" | "theme", options: Array<[string, string]>) =>
     `<div role="group" aria-label="${label(key)}" class="segmented pref-${key}">${options.map(([id, text]) => `<button type="button" data-action="pref-${key}" data-value="${id}" aria-pressed="${prefs[key] === id}" ${busy ? "disabled" : ""}>${text}</button>`).join("")}</div>`;
@@ -1557,7 +2043,9 @@ export function renderGlobalPreferences(snap: DashboardSnapshot, busy: boolean):
     <section class="panel-card settings-preferences"><h3 class="section-title">${label("storageVersion")}</h3>
       <dl class="detail-kv"><div><dt>${words("插件版本", "Plugin version")}</dt><dd>${esc(snap.plugin_version ?? "—")}</dd></div><div><dt>Build</dt><dd>${esc(snap.ui_build_id ?? "—")}</dd></div><div><dt>${label("dataDirectory")}</dt><dd>${esc(snap.data_dir ?? "—")}</dd></div><div><dt>${words("配置路径", "Configuration path")}</dt><dd>${esc(snap.config_path ?? "—")}</dd></div></dl>
     </section>
-  </div>`;
+    ${renderCustomAgentPanel(snap)}
+  </div>
+  ${renderCustomAgentEditorModal(agents.editorDraft ?? null)}`;
 }
 
 interface RuleViewState {
@@ -1870,7 +2358,7 @@ export function renderGlobalRules(snap: DashboardSnapshot, state: RuleViewState)
   let backendsSectionHtml = "";
   if (activeScope === "global_ui") {
     const cardsHtml = REAL_BACKENDS.map((id) => {
-      const meta = BACKEND_DISPLAY_META[id];
+      const meta = BACKEND_DISPLAY_META[id] ?? { title: id, roleHint: "" };
       const health = healthMap.get(id);
       const building = renderVendorBuildingSvg(id, 42);
       const saved = state.saved(id);
@@ -1973,7 +2461,7 @@ export function renderGlobalRules(snap: DashboardSnapshot, state: RuleViewState)
   } else {
     const layerBackends = activeLayerRaw?.backends ?? {};
     const cardsHtml = REAL_BACKENDS.map((id) => {
-      const meta = BACKEND_DISPLAY_META[id];
+      const meta = BACKEND_DISPLAY_META[id] ?? { title: id, roleHint: "" };
       const building = renderVendorBuildingSvg(id, 42);
       const pol = policy?.backends[id];
       const globallyDisabled = Boolean(pol?.globally_disabled);

@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { runGit, WorkspaceManager } from "../src/core/worktree.js";
+import {
+  assertIgnoredFileOnDisk,
+  runGit,
+  WorkspaceManager,
+} from "../src/core/worktree.js";
 
 const tmpDirs: string[] = [];
 
@@ -18,6 +23,16 @@ async function initTempRepo(): Promise<string> {
   await runGit(dir, ["add", "-A"]);
   await runGit(dir, ["commit", "-m", "initial"]);
   return dir;
+}
+
+async function commitGitignore(repo: string, lines: string[]): Promise<void> {
+  fs.writeFileSync(path.join(repo, ".gitignore"), `${lines.join("\n")}\n`, "utf8");
+  await runGit(repo, ["add", ".gitignore"]);
+  await runGit(repo, ["commit", "-m", "chore: ignore local artifacts"]);
+}
+
+async function headOid(dir: string): Promise<string> {
+  return (await runGit(dir, ["rev-parse", "HEAD"])).stdout.trim();
 }
 
 afterEach(() => {
@@ -150,6 +165,978 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     assert.ok(rollback.unreverted.includes("big-del.bin"));
   });
 
+  it("returns full 40-char merge receipts and detects already-ancestor merges without fabricating commits", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-receipt", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "a.txt"), "a\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "add a");
+    const source = await headOid(prep.workspacePath);
+    const targetBefore = await headOid(repo);
+
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    assert.equal(merged.source_oid, source);
+    assert.equal(merged.target_before_oid, targetBefore);
+    assert.equal(merged.parent1_oid, targetBefore);
+    assert.equal(merged.parent2_oid, source);
+    assert.equal(merged.merge_oid?.length, 40);
+    assert.equal(merged.merged_commit?.length, 7);
+    assert.equal(await headOid(repo), merged.merge_oid);
+    const parentsLine = (await runGit(repo, [
+      "rev-list",
+      "--parents",
+      "-n",
+      "1",
+      merged.merge_oid!,
+    ])).stdout.trim().split(/\s+/);
+    assert.deepEqual(parentsLine, [merged.merge_oid, merged.parent1_oid, merged.parent2_oid]);
+
+    const again = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(again.ok, true, again.message);
+    assert.equal(again.already_ancestor, true);
+    assert.equal(again.merge_oid, undefined);
+    assert.equal(again.source_oid, source);
+    assert.equal(again.target_before_oid, merged.merge_oid);
+    assert.equal(await headOid(repo), merged.merge_oid);
+  });
+
+  it("replays only the worker's own merge and never leaks concurrent target-branch commits", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-replay", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "mine.txt"), "mine\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "worker change");
+
+    // Another author lands an unrelated commit on main between branch and merge.
+    fs.writeFileSync(path.join(repo, "other.txt"), "other\n", "utf8");
+    await runGit(repo, ["add", "other.txt"]);
+    await runGit(repo, ["commit", "-m", "other author"]);
+
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    const receipts = [
+      {
+        merge_oid: merged.merge_oid!,
+        parent1_oid: merged.parent1_oid!,
+        source_oid: merged.source_oid,
+      },
+    ];
+
+    const replayed = await wm.collectReplayAndLiveDiff({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      baseBranch: "main",
+      receipts,
+    });
+    assert.equal(replayed.mode, "replayed");
+    assert.equal(replayed.merged_count, 1);
+    assert.ok(replayed.files.includes("mine.txt"));
+    assert.equal(replayed.files.includes("other.txt"), false);
+    assert.ok(replayed.merged_files?.includes("mine.txt"));
+    assert.equal(replayed.merged_files?.includes("other.txt"), false);
+    assert.match(replayed.patch_preview, /mine\.txt/);
+    assert.doesNotMatch(replayed.patch_preview, /other\.txt/);
+
+    // Replay must survive the seat directory being recycled.
+    fs.rmSync(prep.workspacePath, { recursive: true, force: true });
+    const afterCleanup = await wm.collectReplayAndLiveDiff({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      baseBranch: "main",
+      receipts,
+    });
+    assert.equal(afterCleanup.mode, "replayed");
+    assert.ok(afterCleanup.files.includes("mine.txt"));
+    assert.equal(afterCleanup.files.includes("other.txt"), false);
+  });
+
+  it("returns a dual diff when the retained seat has fresh unmerged work after a merge", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-dual", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "merged-one.txt"), "one\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "first change");
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+
+    fs.writeFileSync(path.join(prep.workspacePath, "fresh.txt"), "fresh\n", "utf8");
+    const dual = await wm.collectReplayAndLiveDiff({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      baseBranch: "main",
+      receipts: [
+        {
+          merge_oid: merged.merge_oid!,
+          parent1_oid: merged.parent1_oid!,
+          source_oid: merged.source_oid,
+        },
+      ],
+    });
+    assert.equal(dual.mode, "dual");
+    assert.ok(dual.files.includes("fresh.txt"));
+    assert.equal(dual.files.includes("merged-one.txt"), false);
+    assert.equal(dual.merged_count, 1);
+    assert.ok(dual.merged_files?.includes("merged-one.txt"));
+    assert.match(dual.merged_patch_preview ?? "", /merged-one\.txt/);
+  });
+
+  it("safely GCs a fully merged seat that only holds rebuildable ignored artifacts", async () => {
+    const repo = await initTempRepo();
+    await commitGitignore(repo, ["node_modules/", "dist/", "*.tsbuildinfo"]);
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-gc", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "done.txt"), "done\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "final change");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+
+    fs.mkdirSync(path.join(prep.workspacePath, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(prep.workspacePath, "node_modules", "pkg", "index.js"), "x\n");
+    fs.mkdirSync(path.join(prep.workspacePath, "node_modules", ".pnpm", "store"), { recursive: true });
+    fs.writeFileSync(path.join(prep.workspacePath, "node_modules", ".pnpm", "store", "i.js"), "z\n");
+    fs.mkdirSync(path.join(prep.workspacePath, "node_modules", ".bin"), { recursive: true });
+    fs.writeFileSync(path.join(prep.workspacePath, "node_modules", ".bin", "tsc"), "#!/bin/sh\n");
+    fs.writeFileSync(path.join(prep.workspacePath, "node_modules", ".package-lock.json"), "{}\n");
+    fs.mkdirSync(path.join(prep.workspacePath, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(prep.workspacePath, "dist", "bundle.js"), "y\n");
+    fs.writeFileSync(path.join(prep.workspacePath, "tsconfig.tsbuildinfo"), "{}\n");
+
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "clean", gc.reason);
+    assert.equal(fs.existsSync(prep.workspacePath), false);
+    const branchStillExists = await runGit(repo, [
+      "show-ref",
+      "--verify",
+      "--quiet",
+      `refs/heads/${prep.worktreeBranch}`,
+    ]).then(
+      () => true,
+      () => false,
+    );
+    assert.equal(branchStillExists, false);
+  });
+
+  it("keeps the seat intact when ignored secrets, unknown files, escaping symlinks, or a drifted HEAD are present", async () => {
+    const repo = await initTempRepo();
+    await commitGitignore(repo, [".env.local", "*.tmp", "node_modules", "dist"]);
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-gc-guard", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "done.txt"), "done\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "final change");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    const baseParams = {
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share" as const,
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    };
+
+    fs.writeFileSync(path.join(prep.workspacePath, ".env.local"), "SECRET=1\n", "utf8");
+    fs.writeFileSync(path.join(prep.workspacePath, "scratch.tmp"), "scratch\n", "utf8");
+    const guarded = await wm.safeGcWorktree(baseParams);
+    assert.equal(guarded.status, "pending_manual");
+    assert.ok(guarded.unknownIgnored?.includes(".env.local"));
+    assert.ok(guarded.unknownIgnored?.includes("scratch.tmp"));
+    assert.equal(fs.existsSync(prep.workspacePath), true);
+
+    fs.rmSync(path.join(prep.workspacePath, ".env.local"));
+    fs.rmSync(path.join(prep.workspacePath, "scratch.tmp"));
+
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "poly-outside-"));
+    tmpDirs.push(outside);
+    fs.writeFileSync(path.join(outside, "keep.txt"), "keep\n", "utf8");
+    fs.symlinkSync(outside, path.join(prep.workspacePath, "node_modules"), "dir");
+    const symlinked = await wm.safeGcWorktree(baseParams);
+    assert.equal(symlinked.status, "pending_manual");
+    assert.ok(symlinked.unknownIgnored?.includes("node_modules"));
+    assert.equal(fs.existsSync(path.join(outside, "keep.txt")), true);
+    assert.equal(fs.existsSync(prep.workspacePath), true);
+    fs.unlinkSync(path.join(prep.workspacePath, "node_modules"));
+
+    const drifted = await wm.safeGcWorktree({
+      ...baseParams,
+      expectedHeadOid: "0".repeat(40),
+    });
+    assert.equal(drifted.status, "pending_manual");
+    assert.match(drifted.reason ?? "", /drifted/i);
+    assert.equal(fs.existsSync(prep.workspacePath), true);
+
+    const unknownHead = await wm.safeGcWorktree({
+      ...baseParams,
+      expectedBranch: "some-other-branch",
+    });
+    assert.equal(unknownHead.status, "pending_manual");
+    assert.equal(fs.existsSync(prep.workspacePath), true);
+  });
+
+  it("recreates a recycled seat with its branch when reopening a done swarm", async () => {
+    const repo = await initTempRepo();
+    await commitGitignore(repo, ["node_modules/", "dist/"]);
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-reopen", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "kept.txt"), "kept\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "kept change");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "clean", gc.reason);
+    assert.equal(fs.existsSync(prep.workspacePath), false);
+
+    const reopened = await wm.ensureWorktreeExistsForReopen({
+      repoRoot: repo,
+      swarmId: "sw-reopen",
+      workerName: "w1",
+      mode: "share",
+      worktreeBranch: prep.worktreeBranch,
+      baseBranch: "main",
+    });
+    assert.equal(reopened.workspacePath, prep.workspacePath);
+    assert.equal(reopened.worktreeBranch, prep.worktreeBranch);
+    assert.equal(await wm.getCurrentBranch(reopened.workspacePath), prep.worktreeBranch);
+    assert.equal(fs.readFileSync(path.join(reopened.workspacePath, "kept.txt"), "utf8"), "kept\n");
+  });
+
+  it("refuses GC when a rebuildable directory hides nested secrets or unknown files", async () => {
+    const repo = await initTempRepo();
+    await commitGitignore(repo, ["dist/", "node_modules/"]);
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-nested", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "done.txt"), "done\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "done");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+
+    const distDir = path.join(prep.workspacePath, "dist");
+    fs.mkdirSync(path.join(distDir, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(distDir, "bundle.js"), "ok\n");
+    fs.writeFileSync(path.join(distDir, ".env.local"), "SECRET=1\n");
+    fs.writeFileSync(path.join(distDir, "assets", "server.key"), "KEY\n");
+    fs.mkdirSync(path.join(prep.workspacePath, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(prep.workspacePath, "node_modules", "pkg", "credentials.key"), "KEY\n");
+    fs.writeFileSync(path.join(prep.workspacePath, "node_modules", "pkg", "local.env"), "SECRET=1\n");
+    fs.writeFileSync(path.join(prep.workspacePath, "node_modules", "pkg", "local.env-prod"), "SECRET=2\n");
+
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "pending_manual");
+    assert.ok(gc.unknownIgnored?.some((p) => p.endsWith("dist/.env.local")), JSON.stringify(gc.unknownIgnored));
+    assert.ok(gc.unknownIgnored?.some((p) => p.endsWith("dist/assets/server.key")));
+    assert.ok(gc.unknownIgnored?.some((p) => p.endsWith("node_modules/pkg/local.env")));
+    assert.ok(gc.unknownIgnored?.some((p) => p.endsWith("node_modules/pkg/local.env-prod")));
+    assert.equal(
+      fs.existsSync(path.join(prep.workspacePath, "node_modules", "pkg", "local.env-prod")),
+      true,
+    );
+    assert.equal(fs.existsSync(path.join(distDir, ".env.local")), true);
+    assert.equal(fs.existsSync(path.join(distDir, "assets", "server.key")), true);
+    assert.equal(fs.existsSync(path.join(prep.workspacePath, "node_modules", "pkg", "local.env")), true);
+    assert.equal(fs.existsSync(prep.workspacePath), true);
+  });
+
+  it("refuses GC when the workspace path is reached through an escaping symlink", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-symlink", "w1", "branch");
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "poly-symlink-out-"));
+    tmpDirs.push(outside);
+    fs.writeFileSync(path.join(outside, "keep.txt"), "keep\n", "utf8");
+    fs.rmSync(prep.workspacePath, { recursive: true, force: true });
+    fs.symlinkSync(outside, prep.workspacePath, "dir");
+
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "branch",
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "pending_manual");
+    assert.match(gc.reason ?? "", /symlink|escapes/i);
+    assert.equal(fs.existsSync(path.join(outside, "keep.txt")), true);
+  });
+
+  it("refuses GC when the target ref cannot be resolved", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-badref", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "done.txt"), "done\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "done");
+    await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share",
+      targetRef: "refs/heads/no-such-target",
+    });
+    assert.equal(gc.status, "pending_manual");
+    assert.match(gc.reason ?? "", /target ref/i);
+    assert.equal(fs.existsSync(prep.workspacePath), true);
+  });
+
+  it("proves merged state against the primary repository for isolated clones", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-clone-gc", "w1", "branch");
+    fs.writeFileSync(path.join(prep.workspacePath, "clone.txt"), "clone\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "clone change");
+    const seatHead = await headOid(prep.workspacePath);
+
+    // The clone's local main is fast-forwarded, but the primary repo's main is not.
+    await runGit(prep.workspacePath, ["checkout", "main"]);
+    await runGit(prep.workspacePath, ["merge", "--ff-only", prep.worktreeBranch!]);
+    await runGit(prep.workspacePath, ["checkout", prep.worktreeBranch!]);
+
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "branch",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "pending_manual");
+    assert.match(gc.reason ?? "", /not present|not contained|merged/i);
+    assert.equal(fs.existsSync(prep.workspacePath), true);
+  });
+
+  it("refuses to reuse a wrong-branch or dirty directory when reopening", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-reopen-guard", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "kept.txt"), "kept\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "kept");
+    const seatHead = await headOid(prep.workspacePath);
+    await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "clean", gc.reason);
+
+    await runGit(repo, ["worktree", "add", "-b", "wrong-branch", prep.workspacePath, "main"]);
+    await assert.rejects(
+      () =>
+        wm.ensureWorktreeExistsForReopen({
+          repoRoot: repo,
+          swarmId: "sw-reopen-guard",
+          workerName: "w1",
+          mode: "share",
+          worktreeBranch: prep.worktreeBranch,
+          baseBranch: "main",
+        }),
+      /checked-out branch .* is not/,
+    );
+    await runGit(repo, ["worktree", "remove", "--force", prep.workspacePath]);
+
+    await runGit(repo, [
+      "worktree",
+      "add",
+      "-b",
+      prep.worktreeBranch!,
+      prep.workspacePath,
+      "main",
+    ]);
+    fs.writeFileSync(path.join(prep.workspacePath, "dirty.txt"), "dirty\n", "utf8");
+    await assert.rejects(
+      () =>
+        wm.ensureWorktreeExistsForReopen({
+          repoRoot: repo,
+          swarmId: "sw-reopen-guard",
+          workerName: "w1",
+          mode: "share",
+          worktreeBranch: prep.worktreeBranch,
+          baseBranch: "main",
+        }),
+      /uncommitted changes/,
+    );
+  });
+
+  it("reports already-ancestor instead of a fake merge when the target fast-forwards concurrently", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-race", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "race.txt"), "race\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "race change");
+    const source = await headOid(prep.workspacePath);
+    let fired = false;
+
+    const res = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+      expectedSha: source,
+      beforeMerge: () => {
+        fired = true;
+        execFileSync("git", ["merge", "--ff-only", source], { cwd: repo, stdio: "ignore" });
+      },
+    });
+    assert.equal(fired, true);
+    assert.equal(res.ok, true, res.message);
+    assert.equal(res.already_ancestor, true);
+    assert.equal(res.merge_oid, undefined);
+    assert.equal(await headOid(repo), source);
+  });
+
+  it("replays two receipts while excluding another author's interleaved merge", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-multi", "w1", "share");
+
+    fs.writeFileSync(path.join(prep.workspacePath, "first.txt"), "first\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "first");
+    const first = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(first.ok, true, first.message);
+
+    fs.writeFileSync(path.join(repo, "other.txt"), "other\n", "utf8");
+    await runGit(repo, ["add", "other.txt"]);
+    await runGit(repo, ["commit", "-m", "other author"]);
+
+    fs.writeFileSync(path.join(prep.workspacePath, "second.txt"), "second\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "second");
+    const second = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(second.ok, true, second.message);
+
+    const replayed = await wm.collectReplayAndLiveDiff({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      baseBranch: "main",
+      receipts: [
+        { merge_oid: first.merge_oid!, parent1_oid: first.parent1_oid! },
+        { merge_oid: second.merge_oid!, parent1_oid: second.parent1_oid! },
+      ],
+    });
+    assert.equal(replayed.mode, "replayed");
+    assert.equal(replayed.merged_count, 2);
+    assert.ok(replayed.files.includes("first.txt"));
+    assert.ok(replayed.files.includes("second.txt"));
+    assert.equal(replayed.files.includes("other.txt"), false);
+    assert.doesNotMatch(replayed.patch_preview, /other\.txt/);
+  });
+
+  it("does not re-show already merged work as pending in an isolated clone", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-clone-replay", "w1", "branch");
+    fs.writeFileSync(path.join(prep.workspacePath, "c1.txt"), "c1\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "c1");
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    const receipts = [{ merge_oid: merged.merge_oid!, parent1_oid: merged.parent1_oid!, source_oid: merged.source_oid }];
+
+    const replayed = await wm.collectReplayAndLiveDiff({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      baseBranch: "main",
+      receipts,
+    });
+    assert.equal(replayed.mode, "replayed");
+    assert.deepEqual(replayed.files, ["c1.txt"]);
+
+    fs.writeFileSync(path.join(prep.workspacePath, "c2.txt"), "c2\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "c2");
+    const dual = await wm.collectReplayAndLiveDiff({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      baseBranch: "main",
+      receipts,
+    });
+    assert.equal(dual.mode, "dual");
+    assert.deepEqual(dual.files, ["c2.txt"]);
+    assert.ok(dual.merged_files?.includes("c1.txt"));
+    assert.equal(dual.merged_files?.includes("c2.txt"), false);
+  });
+
+  it("never deletes tracked files inside a build directory and refuses unknown ignored files", async () => {
+    const repo = await initTempRepo();
+    fs.writeFileSync(path.join(repo, ".gitignore"), "dist/*.js\ndist/*.txt\n", "utf8");
+    fs.mkdirSync(path.join(repo, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "dist", "README.md"), "tracked\n", "utf8");
+    await runGit(repo, ["add", "-A"]);
+    await runGit(repo, ["commit", "-m", "tracked dist readme"]);
+
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-tracked", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "done.txt"), "done\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "done");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+
+    fs.writeFileSync(path.join(prep.workspacePath, "dist", "bundle.js"), "bundle\n", "utf8");
+    fs.writeFileSync(path.join(prep.workspacePath, "dist", "notes.txt"), "notes\n", "utf8");
+    const params = {
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share" as const,
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    };
+
+    const refused = await wm.safeGcWorktree(params);
+    assert.equal(refused.status, "pending_manual");
+    assert.ok(refused.unknownIgnored?.includes("dist/notes.txt"));
+    assert.equal(fs.existsSync(path.join(prep.workspacePath, "dist", "README.md")), true);
+    assert.equal(fs.existsSync(path.join(prep.workspacePath, "dist", "bundle.js")), true);
+
+    fs.rmSync(path.join(prep.workspacePath, "dist", "notes.txt"));
+    const gc = await wm.safeGcWorktree(params);
+    assert.equal(gc.status, "clean", gc.reason);
+    assert.equal(fs.existsSync(path.join(repo, "dist", "README.md")), true);
+    assert.equal(fs.readFileSync(path.join(repo, "dist", "README.md"), "utf8"), "tracked\n");
+  });
+
+  it("refuses GC and reopen when .poly-swarm itself is a symlink to an outside directory", async () => {
+    const repo = await initTempRepo();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "poly-outside-poly-"));
+    tmpDirs.push(outside);
+    const clonePath = path.join(outside, "clones", "sw-polysym", "w1");
+    fs.mkdirSync(path.dirname(clonePath), { recursive: true });
+    await runGit(repo, ["clone", "--local", repo, clonePath]);
+    fs.writeFileSync(path.join(clonePath, "keep.txt"), "keep\n", "utf8");
+    fs.symlinkSync(outside, path.join(repo, ".poly-swarm"), "dir");
+
+    const wm = new WorkspaceManager();
+    const workspacePath = path.join(repo, ".poly-swarm", "clones", "sw-polysym", "w1");
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath,
+      mode: "branch",
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "pending_manual");
+    assert.match(gc.reason ?? "", /symbolic link|symlink/i);
+    assert.equal(fs.existsSync(path.join(clonePath, "keep.txt")), true);
+
+    await assert.rejects(
+      () =>
+        wm.ensureWorktreeExistsForReopen({
+          repoRoot: repo,
+          swarmId: "sw-polysym",
+          workerName: "w1",
+          mode: "branch",
+          baseBranch: "main",
+        }),
+      /symbolic link|symlink/i,
+    );
+    assert.equal(fs.existsSync(path.join(clonePath, "keep.txt")), true);
+  });
+
+  it("GCs a merged isolated clone even when its local main is stale", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-clone-lag", "w1", "branch");
+    fs.writeFileSync(path.join(prep.workspacePath, "lag.txt"), "lag\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "lag change");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "branch",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "clean", gc.reason);
+    assert.equal(fs.existsSync(prep.workspacePath), false);
+  });
+
+  it("shows only working-tree edits in the pending segment when HEAD is already merged", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-dirty-merged", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "c1.txt"), "c1\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "c1");
+    const first = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(first.ok, true, first.message);
+
+    fs.writeFileSync(path.join(prep.workspacePath, "c2.txt"), "c2\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "c2");
+    await runGit(repo, ["merge", "--no-ff", prep.worktreeBranch!, "-m", "merge c2 without receipt"]);
+
+    fs.writeFileSync(path.join(prep.workspacePath, "dirty.txt"), "dirty\n", "utf8");
+    const dual = await wm.collectReplayAndLiveDiff({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      baseBranch: "main",
+      receipts: [
+        { merge_oid: first.merge_oid!, parent1_oid: first.parent1_oid!, source_oid: first.source_oid },
+      ],
+    });
+    assert.equal(dual.mode, "dual");
+    assert.deepEqual(dual.files, ["dirty.txt"]);
+    assert.equal(dual.files.includes("c2.txt"), false);
+    assert.ok(dual.merged_files?.includes("c1.txt"));
+  });
+
+  it("keeps the merged-diff preview within 64 KiB including the truncation marker", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-bigdiff", "w1", "share");
+    const lines = Array.from({ length: 3000 }, (_, i) => `line ${i} 中文内容 padding padding`);
+    fs.writeFileSync(path.join(prep.workspacePath, "big.txt"), `${lines.join("\n")}\n`, "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "big change");
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+
+    const replayed = await wm.collectReplayAndLiveDiff({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      baseBranch: "main",
+      receipts: [
+        { merge_oid: merged.merge_oid!, parent1_oid: merged.parent1_oid!, source_oid: merged.source_oid },
+      ],
+    });
+    assert.equal(replayed.truncated, true);
+    assert.ok(Buffer.byteLength(replayed.patch_preview, "utf8") <= 64 * 1024);
+  });
+
+  it("rejects ignored files whose intermediate directory is a symlink", () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "poly-ancestor-symlink-"));
+    tmpDirs.push(workspace);
+    const realWorkspace = fs.realpathSync(workspace);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "poly-ancestor-outside-"));
+    tmpDirs.push(outside);
+    fs.writeFileSync(path.join(outside, "bundle.js"), "outside\n", "utf8");
+    fs.symlinkSync(outside, path.join(workspace, "dist"), "dir");
+
+    const check = assertIgnoredFileOnDisk(workspace, realWorkspace, "dist/bundle.js");
+    assert.equal(check.ok, false);
+    assert.match(check.reason ?? "", /symbolic link ancestor/);
+    assert.equal(fs.existsSync(path.join(outside, "bundle.js")), true);
+
+    fs.unlinkSync(path.join(workspace, "dist"));
+    fs.mkdirSync(path.join(workspace, "dist", "sub"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, "dist", "sub", "bundle.js"), "ok\n", "utf8");
+    assert.equal(assertIgnoredFileOnDisk(workspace, realWorkspace, "dist/sub/bundle.js").ok, true);
+  });
+
+  it("refuses to clean a locked worktree without deleting its ignored files first", async () => {
+    const repo = await initTempRepo();
+    await commitGitignore(repo, ["dist/"]);
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-locked", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "done.txt"), "done\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "done");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    fs.mkdirSync(path.join(prep.workspacePath, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(prep.workspacePath, "dist", "bundle.js"), "bundle\n", "utf8");
+
+    await runGit(repo, ["worktree", "lock", "--reason", "test lock", prep.workspacePath]);
+    const params = {
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share" as const,
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    };
+    const refused = await wm.safeGcWorktree(params);
+    assert.equal(refused.status, "pending_manual");
+    assert.match(refused.reason ?? "", /locked/i);
+    assert.equal(fs.existsSync(path.join(prep.workspacePath, "dist", "bundle.js")), true);
+
+    await runGit(repo, ["worktree", "unlock", prep.workspacePath]);
+    const gc = await wm.safeGcWorktree(params);
+    assert.equal(gc.status, "clean", gc.reason);
+  });
+
+  it("proves merge through the repository when the clone lacks the target ref", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-clone-ref", "w1", "branch");
+    fs.writeFileSync(path.join(prep.workspacePath, "ref.txt"), "ref\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "ref change");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    await runGit(repo, ["branch", "release", "main"]);
+    const cloneKnowsRelease = await runGit(prep.workspacePath, [
+      "show-ref",
+      "--verify",
+      "--quiet",
+      "refs/heads/release",
+    ]).then(
+      () => true,
+      () => false,
+    );
+    assert.equal(cloneKnowsRelease, false);
+
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "branch",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "refs/heads/release",
+    });
+    assert.equal(gc.status, "clean", gc.reason);
+  });
+
+  it("refuses to delete a clone that holds stashes or unmerged local branches", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-clone-refs", "w1", "branch");
+    fs.writeFileSync(path.join(prep.workspacePath, "base.txt"), "base\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "base change");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    const params = {
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "branch" as const,
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    };
+
+    await runGit(prep.workspacePath, ["update-ref", "refs/stash", "HEAD"]);
+    const stashed = await wm.safeGcWorktree(params);
+    assert.equal(stashed.status, "pending_manual");
+    assert.match(stashed.reason ?? "", /stash/i);
+    assert.equal(fs.existsSync(path.join(prep.workspacePath, "base.txt")), true);
+
+    await runGit(prep.workspacePath, ["update-ref", "-d", "refs/stash"]);
+    await runGit(prep.workspacePath, ["checkout", "-b", "side"]);
+    fs.writeFileSync(path.join(prep.workspacePath, "side.txt"), "side\n", "utf8");
+    await runGit(prep.workspacePath, ["add", "side.txt"]);
+    await runGit(prep.workspacePath, [
+      "-c",
+      "user.name=Poly Test",
+      "-c",
+      "user.email=poly@example.com",
+      "commit",
+      "-m",
+      "side work",
+    ]);
+    await runGit(prep.workspacePath, ["checkout", prep.worktreeBranch!]);
+
+    const extraBranch = await wm.safeGcWorktree(params);
+    assert.equal(extraBranch.status, "pending_manual");
+    assert.match(extraBranch.reason ?? "", /unmerged local branch/i);
+    const sideStillExists = await runGit(prep.workspacePath, [
+      "show-ref",
+      "--verify",
+      "--quiet",
+      "refs/heads/side",
+    ]).then(
+      () => true,
+      () => false,
+    );
+    assert.equal(sideStillExists, true);
+    assert.equal(fs.existsSync(prep.workspacePath), true);
+
+    await runGit(prep.workspacePath, ["branch", "-D", "side"]);
+    const gc = await wm.safeGcWorktree(params);
+    assert.equal(gc.status, "clean", gc.reason);
+  });
+
+  it("performs zero deletions when the workspace root is swapped for a symlink mid-flight", async () => {
+    const repo = await initTempRepo();
+    await commitGitignore(repo, ["*.tsbuildinfo"]);
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-root-swap", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "done.txt"), "done\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "done");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    fs.writeFileSync(path.join(prep.workspacePath, "tsconfig.tsbuildinfo"), "{}\n", "utf8");
+
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "poly-root-swap-"));
+    tmpDirs.push(outside);
+    fs.writeFileSync(path.join(outside, "tsconfig.tsbuildinfo"), "outside\n", "utf8");
+    const moved = `${prep.workspacePath}.moved`;
+    let swapped = false;
+
+    const result = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+      beforeDelete: () => {
+        fs.renameSync(prep.workspacePath, moved);
+        fs.symlinkSync(outside, prep.workspacePath, "dir");
+        swapped = true;
+      },
+    });
+    assert.equal(swapped, true);
+    assert.equal(result.status, "pending_manual");
+    assert.match(result.reason ?? "", /workspace root|real directory|drift|symbolic/i);
+    assert.equal(fs.existsSync(path.join(outside, "tsconfig.tsbuildinfo")), true);
+    assert.equal(fs.readFileSync(path.join(outside, "tsconfig.tsbuildinfo"), "utf8"), "outside\n");
+    assert.equal(fs.existsSync(path.join(moved, "tsconfig.tsbuildinfo")), true);
+  });
+
+  it("performs zero deletions when the worktree becomes locked after preflight", async () => {
+    const repo = await initTempRepo();
+    await commitGitignore(repo, ["dist/"]);
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-lock-mid", "w1", "share");
+    fs.writeFileSync(path.join(prep.workspacePath, "done.txt"), "done\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "done");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+    fs.mkdirSync(path.join(prep.workspacePath, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(prep.workspacePath, "dist", "bundle.js"), "bundle\n", "utf8");
+
+    const result = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+      beforeDelete: () => {
+        execFileSync("git", ["worktree", "lock", "--reason", "midflight", prep.workspacePath], {
+          cwd: repo,
+          stdio: "ignore",
+        });
+      },
+    });
+    assert.equal(result.status, "pending_manual");
+    assert.match(result.reason ?? "", /locked/i);
+    assert.equal(fs.existsSync(path.join(prep.workspacePath, "dist", "bundle.js")), true);
+    assert.equal(fs.readFileSync(path.join(prep.workspacePath, "dist", "bundle.js"), "utf8"), "bundle\n");
+
+    await runGit(repo, ["worktree", "unlock", prep.workspacePath]);
+    const gc = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "share",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+    });
+    assert.equal(gc.status, "clean", gc.reason);
+  });
+
+  it("performs zero deletions when an ignored-file-free clone's parent is swapped mid-flight", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-clone-parent-swap", "w1", "branch");
+    fs.writeFileSync(path.join(prep.workspacePath, "clean.txt"), "clean\n", "utf8");
+    await wm.commitAllIfDirty(prep.workspacePath, "clean change");
+    const seatHead = await headOid(prep.workspacePath);
+    const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
+      targetBranch: "main",
+    });
+    assert.equal(merged.ok, true, merged.message);
+
+    const swarmParent = path.dirname(prep.workspacePath);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "poly-parent-swap-"));
+    tmpDirs.push(outside);
+    const outsideWorker = path.join(outside, path.basename(prep.workspacePath));
+    fs.mkdirSync(outsideWorker, { recursive: true });
+    fs.writeFileSync(path.join(outsideWorker, "marker.txt"), "outside\n", "utf8");
+    const movedParent = `${swarmParent}.moved`;
+    let swapped = false;
+
+    const result = await wm.safeGcWorktree({
+      repoRoot: repo,
+      workspacePath: prep.workspacePath,
+      mode: "branch",
+      expectedBranch: prep.worktreeBranch,
+      expectedHeadOid: seatHead,
+      targetRef: "main",
+      beforeDelete: () => {
+        fs.renameSync(swarmParent, movedParent);
+        fs.symlinkSync(outside, swarmParent, "dir");
+        swapped = true;
+      },
+    });
+    assert.equal(swapped, true);
+    assert.equal(result.status, "pending_manual");
+    assert.match(result.reason ?? "", /symbolic link|escapes|identity/i);
+    assert.equal(fs.existsSync(path.join(outsideWorker, "marker.txt")), true);
+    assert.equal(fs.readFileSync(path.join(outsideWorker, "marker.txt"), "utf8"), "outside\n");
+    assert.equal(fs.existsSync(path.join(movedParent, path.basename(prep.workspacePath), "clean.txt")), true);
+  });
+
   it("aborts cleanly on merge conflict and returns conflict list", async () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
@@ -220,5 +1207,60 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     assert.ok(report.observedChanges?.includes("scratch.tmp"));
     assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "concurrent human edit\n");
     assert.equal(fs.readFileSync(path.join(repo, "scratch.tmp"), "utf8"), "keep me\n");
+  });
+
+  it("cleans real pnpm store files, package dotfiles, jose generate_secret assets, and shared repo node_modules symlinks while keeping outside symlinks and JSON secrets protected", async () => {
+    const repo = await initTempRepo();
+    await commitGitignore(repo, ["node_modules", "node_modules/", "dist/"]);
+    fs.mkdirSync(path.join(repo, "node_modules", "kept-pkg"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "node_modules", "kept-pkg", "index.js"), "repo\n", "utf8");
+
+    const wm = new WorkspaceManager();
+    const prepA = await wm.prepareWorkspace(repo, "sw-pnpm", "w1", "share");
+    fs.writeFileSync(path.join(prepA.workspacePath, "a.txt"), "a\n", "utf8");
+    await wm.commitAllIfDirty(prepA.workspacePath, "a");
+    const headA = await headOid(prepA.workspacePath);
+    await wm.mergeWorkerBranch(repo, prepA.worktreeBranch!, prepA.workspacePath, { targetBranch: "main" });
+
+    // Real pnpm metadata + nested package dotfile + nested JS/TS `*secret*.js` library files
+    fs.mkdirSync(path.join(prepA.workspacePath, "node_modules", ".pnpm", "isexe@2.0.0", "node_modules", "isexe"), { recursive: true });
+    fs.mkdirSync(path.join(prepA.workspacePath, "node_modules", ".pnpm", "jose@6.2.18", "node_modules", "jose", "dist", "types", "key"), { recursive: true });
+    fs.writeFileSync(path.join(prepA.workspacePath, "node_modules", ".pnpm-workspace-state-v1.json"), "{}\n", "utf8");
+    fs.writeFileSync(path.join(prepA.workspacePath, "node_modules", ".pnpm", "isexe@2.0.0", "node_modules", "isexe", ".npmignore"), "test\n", "utf8");
+    fs.writeFileSync(path.join(prepA.workspacePath, "node_modules", ".pnpm", "jose@6.2.18", "node_modules", "jose", "dist", "types", "key", "generate_secret.d.ts"), "export {};\n", "utf8");
+
+    // A secret JSON file in a package MUST still block GC
+    fs.mkdirSync(path.join(prepA.workspacePath, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(prepA.workspacePath, "node_modules", "pkg", "secret.json"), "{}\n", "utf8");
+    const blocked = await wm.safeGcWorktree({
+      repoRoot: repo, workspacePath: prepA.workspacePath, mode: "share",
+      expectedBranch: prepA.worktreeBranch, expectedHeadOid: headA, targetRef: "main",
+    });
+    assert.equal(blocked.status, "pending_manual");
+    assert.deepEqual(blocked.unknownIgnored, ["node_modules/pkg/secret.json"]);
+
+    fs.rmSync(path.join(prepA.workspacePath, "node_modules", "pkg", "secret.json"));
+    const cleanPnpm = await wm.safeGcWorktree({
+      repoRoot: repo, workspacePath: prepA.workspacePath, mode: "share",
+      expectedBranch: prepA.worktreeBranch, expectedHeadOid: headA, targetRef: "main",
+    });
+    assert.equal(cleanPnpm.status, "clean", cleanPnpm.reason);
+    assert.equal(fs.existsSync(prepA.workspacePath), false);
+
+    // Symlinked `<worktree>/node_modules -> <repoRoot>/node_modules` unlinks cleanly without touching repo node_modules
+    const prepB = await wm.prepareWorkspace(repo, "sw-pnpm", "w2", "share");
+    fs.writeFileSync(path.join(prepB.workspacePath, "b.txt"), "b\n", "utf8");
+    await wm.commitAllIfDirty(prepB.workspacePath, "b");
+    const headB = await headOid(prepB.workspacePath);
+    await wm.mergeWorkerBranch(repo, prepB.worktreeBranch!, prepB.workspacePath, { targetBranch: "main" });
+    fs.symlinkSync(path.join(repo, "node_modules"), path.join(prepB.workspacePath, "node_modules"), "dir");
+
+    const cleanSymlink = await wm.safeGcWorktree({
+      repoRoot: repo, workspacePath: prepB.workspacePath, mode: "share",
+      expectedBranch: prepB.worktreeBranch, expectedHeadOid: headB, targetRef: "main",
+    });
+    assert.equal(cleanSymlink.status, "clean", cleanSymlink.reason);
+    assert.equal(fs.existsSync(prepB.workspacePath), false);
+    assert.equal(fs.readFileSync(path.join(repo, "node_modules", "kept-pkg", "index.js"), "utf8"), "repo\n");
   });
 });

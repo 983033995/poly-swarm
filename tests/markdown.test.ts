@@ -63,4 +63,22 @@ describe("Markdown Renderer (XSS-safe)", () => {
     assert.ok(html.includes('<div class="md-code-lang">ts</div>'));
     assert.ok(html.includes('<pre class="md-pre"><code>const x = 1;</code></pre>'));
   });
+
+  it("renders mapped employee display names for @mentions while escaping HTML and preserving code spans", () => {
+    const html = renderMarkdown(
+      "请 @auto-dev 配合 @review-1 核对，保留 @all 和 @#main 以及 `inline @auto-dev`。",
+      {
+        mentionLabels: new Map([
+          ["auto-dev", "搬砖工-3号"],
+          ["review-1", "Terra <审校>"],
+        ]),
+      },
+    );
+    assert.ok(html.includes('<span class="md-mention" title="@auto-dev">@搬砖工-3号</span>'));
+    assert.ok(html.includes('<span class="md-mention" title="@review-1">@Terra &lt;审校&gt;</span>'));
+    assert.ok(html.includes('<span class="md-mention">@all</span>'));
+    assert.ok(html.includes('<span class="md-mention">@#main</span>'));
+    assert.ok(html.includes('<code class="inline-code">inline @auto-dev</code>'));
+    assert.equal(html.includes("<审校>"), false);
+  });
 });

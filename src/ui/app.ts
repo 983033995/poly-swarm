@@ -15,13 +15,17 @@ import type {
   CandidateEvaluation,
   CapabilityTag,
   ConversationArchivesPayload,
+  CustomAgentSummary,
   DashboardSnapshot,
   DispatchIdentityPatch,
   DispatchPolicyLayerConfig,
+  FinishBlockItem,
+  FinishSwarmOptions,
   PlannedGraphLink,
   PlannedGraphLinkKind,
   PromptMergeMode,
   RealBackendId,
+  RegisteredCompanyView,
   ResolvedDispatchPolicy,
   StaffAvatarId,
   StaffRosterMember,
@@ -33,18 +37,19 @@ import type {
   WorkerDetailPayload,
   WorkerEvent,
   WorkerRole,
+  WorkerState,
   WorkerSummary,
   WorkbenchTab,
   WorkspaceMode,
 } from "../shared/types.js";
-import { edgeKindCssClass, graphEventKey, projectDispatchReplay, renderDispatchGraphSvg, type GraphFilterMode } from "./graph_view.js";
+import { computeGraphFitZoom, edgeKindCssClass, graphEventKey, projectDispatchReplay, renderDispatchGraphSvg, type GraphDensityMode, type GraphEntryTag, type GraphFilterMode } from "./graph_view.js";
+import { renderFlowTimeline, selectTimelineEvents, TIMELINE_FILTERS, type TimelineFilter, type TimelineOptions } from "./flow_timeline.js";
 import { readBrowserWorkbench } from "./browser_workbench.js";
 import {
   BACKEND_COLORS,
   renderBrandLogoSvg,
   renderChatIdentityAvatar,
   renderEmployeeAvatarSvg,
-  renderMiniOfficeSvg,
 } from "./avatars_3d.js";
 import { applyPreferences, getLanguage, getPreferences, t, hydratePreferences } from "./i18n.js";
 import { esc, renderMarkdown } from "./markdown.js";
@@ -57,27 +62,44 @@ import {
   type MentionTrigger,
 } from "./mention_picker.js";
 import {
+  actorDisplayName,
+  buildLifecycleActionRequest,
+  buildMentionLabelMap,
   dashboardTarget,
+  duplicateWorkerDisplayNames,
   formatWorkerActivity,
   groupBlackboard,
   readSessionHints,
   graphEdgeKindLabel,
+  isBoardRiskResolved,
+  normalizeReviewTab,
   normalizeTab,
+  normalizeWorkbenchFilter,
+  parseFinishBlockedError,
   projectDeliverables,
   projectBlackboard,
   policyLayerBadgeClass,
   policyLayerLabel,
   policyLayerShortLabel,
   reconcileDraftAfterSave,
+  teamTaskRenderDigest,
+  workbenchRiskDigest,
+  workerAvatarId,
+  workerDisplayName,
+  workerHeadingLabel,
+  workerTitleWithSeat,
   type ArchiveSortKey,
   type BackendDraftState,
   type BlackboardSection,
   type PrimaryTab,
+  type ReviewTab,
 } from "./swarm_view_model.js";
 import {
   CHAT_EVENT_PAGE_SIZE,
   boardMessageLabel,
+  buttonAttrs,
   boardSenderLabel,
+  canRespondApproval,
   getChatEventsForTurn,
   renderBlackboardPanel,
   renderCompanyOverview,
@@ -87,8 +109,30 @@ import {
   renderSessionPeople,
   renderTeamSwitcher,
   renderTeamSummaryPreview,
+  shouldPaintBeforeDetail,
   type ChatEventPage,
+  type TraceTurnPageState,
 } from "./views_session.js";
+import {
+  DEFAULT_CHAT_CACHE_LIMITS,
+  DETAIL_EVENT_PAGE_SIZE,
+  MAX_LIVE_TURN_EVENTS,
+  clearChatEventCache,
+  compactDiffDigest,
+  computeWorkerDetailKey,
+  createPollScheduler,
+  executeBoundedTurnCatchUp,
+  executeChatEventsLoad,
+  executeTraceEventsNextPage,
+  nextPollDelay,
+  planPostFullLoadCatchUp,
+  planWorkerDetailSync,
+  reconcilePostDetailTurnEvents,
+  resumeSchedulerAfterTransition,
+  syncHiddenAwareViewportObserver,
+  type PendingCatchUp,
+  type TurnCatchUpController,
+} from "./polling.js";
 import {
   renderGlobalCompanies,
   renderAgyCompanyImport,
@@ -98,6 +142,13 @@ import {
   renderGlobalRules,
   renderStaffEditorModal,
   renderTeamCards,
+  customAgentIdFromSlug,
+  buildCompanyUpdateConfig,
+  buildCustomAgentPatch,
+  parseAgentArgs,
+  parseAgentEnv,
+  type CompanyEditorDraft,
+  type CustomAgentEditorDraft,
   type StaffEditorDraft,
   type AgyCompanyModelsState,
 } from "./views_global.js";
@@ -115,13 +166,14 @@ const AVATAR_META: Record<string, { letter: string; bg: string }> = {
   qoder: { letter: "Q", bg: "#576574" },
   trae: { letter: "T", bg: "#0EA5A4" },
   agy: { letter: "A", bg: "#2B6CB0" },
+  "claude-code": { letter: "C", bg: "#D97757" },
   mock: { letter: "M", bg: "#78716C" },
 };
 
 type TraceFilter = "all" | "thought" | "tool" | "text" | "error" | "system";
 type DetailViewMode = "chat" | "trace" | "config";
 type BoardTagFilter = "all" | "result" | "alert" | "brief";
-type WorkbenchFilter = "all" | "running" | "acceptance" | "risk" | "idle";
+type WorkbenchFilter = "all" | "running" | "todo" | "risk" | "idle";
 type GlobalTab = "hr" | "history" | "settings";
 type GlobalHrSection = "companies" | "staff" | "rules";
 
@@ -142,6 +194,7 @@ const mentionPopup: MentionPopupState = {
 const REAL_BACKENDS: RealBackendId[] = [
   "agy",
   "codex",
+  "claude-code",
   "cursor",
   "grok",
   "opencode",
@@ -171,6 +224,7 @@ interface UiState {
   boardSearchOpen: boolean;
   boardFiltersOpen: boolean;
   flowSection: "graph" | "timeline" | "deliverables";
+  timeline: TimelineOptions;
   historyBrowsingMode: boolean;
   historyDrawerOpen: boolean;
   surfaceMode: "workbench" | "global";
@@ -194,6 +248,7 @@ interface UiState {
   workerDetail: WorkerDetailPayload | null;
   selectedTurnId: string | null;
   turnEvents: WorkerEvent[];
+  tracePage: TraceTurnPageState | null;
   chatEventPages: Map<string, ChatEventPage>;
   traceFilter: TraceFilter;
   showPatch: boolean;
@@ -211,6 +266,7 @@ interface UiState {
   savingBackends: Set<RealBackendId>;
   savingAllConfigs: boolean;
   graphFilterMode: GraphFilterMode;
+  graphDensityMode: GraphDensityMode;
   selectedGraphNodeId: string | null;
   selectedGraphEdgeId: string | null;
   graphZoom: number;
@@ -223,10 +279,18 @@ interface UiState {
   globalHrSection: GlobalHrSection;
   selectedVendor: RealBackendId;
   workbenchFilter: WorkbenchFilter;
+  reviewTab: ReviewTab;
+  finishBlockedItems: FinishBlockItem[];
+  finishDiscardMode: boolean;
   workerDetailOpen: boolean;
   studioPeekWorker: string | null;
   staffEditorDraft: StaffEditorDraft | null;
   staffSaving: boolean;
+  companyFilterBackend: string;
+  companyEditorDraft: CompanyEditorDraft | null;
+  companySaving: boolean;
+  customAgentEditorDraft: CustomAgentEditorDraft | null;
+  customAgentSaving: boolean;
   selectedAgyCompany: string | null;
   agyCompanyDraft: { id: string; name: string; model: string; effort: string } | null;
   agyCompanySaving: boolean;
@@ -242,10 +306,12 @@ interface UiState {
   silentPost: boolean;
   graphReplayCount: number | null;
   teamDockOpen: boolean;
+  newWaveFormOpen: boolean;
   candidates: CandidateEvaluation[];
   candidatesLoading: boolean;
   candidateBackend: RealBackendId | null;
   candidateError: string | null;
+  approvalBusy: Set<string>;
   lastRenderDigest: string;
 }
 
@@ -270,6 +336,7 @@ const state: UiState = {
   boardSearchOpen: false,
   boardFiltersOpen: false,
   flowSection: "graph",
+  timeline: { filter: "all", actor: null, milestones: false, replayCount: null, playing: false, highlightedId: null },
   historyBrowsingMode: false,
   historyDrawerOpen: false,
   surfaceMode: "workbench",
@@ -293,6 +360,7 @@ const state: UiState = {
   workerDetail: null,
   selectedTurnId: null,
   turnEvents: [],
+  tracePage: null,
   chatEventPages: new Map(),
   traceFilter: "all",
   showPatch: false,
@@ -310,10 +378,11 @@ const state: UiState = {
   savingBackends: new Set<RealBackendId>(),
   savingAllConfigs: false,
   graphFilterMode: "actual",
+  graphDensityMode: "auto",
   selectedGraphNodeId: null,
   selectedGraphEdgeId: null,
   graphZoom: 1,
-  graphFitMode: false,
+  graphFitMode: true,
   policyEditScope: "global_ui",
   expandedIdentityId: null,
   newIdentityOpen: false,
@@ -322,10 +391,18 @@ const state: UiState = {
   globalHrSection: "companies",
   selectedVendor: "codex",
   workbenchFilter: "all",
+  reviewTab: "all",
+  finishBlockedItems: [],
+  finishDiscardMode: false,
   workerDetailOpen: false,
   studioPeekWorker: null,
   staffEditorDraft: null,
   staffSaving: false,
+  companyFilterBackend: "all",
+  companyEditorDraft: null,
+  companySaving: false,
+  customAgentEditorDraft: null,
+  customAgentSaving: false,
   selectedAgyCompany: null,
   agyCompanyDraft: null,
   agyCompanySaving: false,
@@ -341,10 +418,12 @@ const state: UiState = {
   silentPost: false,
   graphReplayCount: null,
   teamDockOpen: false,
+  newWaveFormOpen: false,
   candidates: [],
   candidatesLoading: false,
   candidateBackend: null,
   candidateError: null,
+  approvalBusy: new Set<string>(),
   lastRenderDigest: "",
 };
 
@@ -352,9 +431,9 @@ let mcpApp: App | null = null;
 let isMcpMode = false;
 let toastTimer: number | null = null;
 let graphReplayTimer: number | null = null;
+let timelineReplayTimer: number | null = null;
 let highlightTimer: number | null = null;
 let mentionBlurTimer: number | null = null;
-let pollInFlight = false;
 let candidateRequest = 0;
 let hostTheme: "dark" | "light" | undefined;
 let isImeComposing = false;
@@ -362,6 +441,16 @@ let lastInputAt = 0;
 let lastUserScrollAt = 0;
 let isRestoringScroll = false;
 let dashboardRequest = 0;
+let workerDetailRequest = 0;
+let turnEventsRequest = 0;
+let turnEventsTurnId: string | null = null;
+let turnFullLoadInFlightTurnId: string | null = null;
+let pendingCatchUp: PendingCatchUp | null = null;
+let lastSyncedDetailKey: string | null = null;
+let lastTrackedWorkerState: WorkerState | null = null;
+const chatEventCursors = new Map<string, number>();
+let workbenchDisposed = false;
+let visibilityListener: (() => void) | null = null;
 let preferencesBusy = false;
 let teamBusy = false;
 let pendingHandoff: string | null = null;
@@ -370,6 +459,99 @@ let dashboardRootId = "root";
 let embeddedSwarmId: string | null = null;
 const narrow = window.matchMedia("(max-width: 479px)");
 const wide = window.matchMedia("(min-width: 960px)");
+const reducedMotionMedia = window.matchMedia("(prefers-reduced-motion: reduce)");
+let hoveredGraphTarget: { kind: "node" | "edge"; id: string } | null = null;
+
+let graphResizeObserver: ResizeObserver | null = null;
+let observedGraphViewport: HTMLElement | null = null;
+let graphFitRafId: number | null = null;
+
+function isGraphMotionReduced(): boolean {
+  return !getPreferences().animatedAvatars || reducedMotionMedia.matches || document.documentElement.classList.contains("reduce-motion");
+}
+
+function readSvgViewBoxSize(svg: SVGSVGElement): { vw: number; vh: number } | null {
+  const vb = svg.viewBox?.baseVal;
+  if (vb && vb.width > 0 && vb.height > 0) return { vw: vb.width, vh: vb.height };
+  const parts = (svg.getAttribute("viewBox") || "").trim().split(/\s+/).map(Number);
+  if (parts.length === 4 && parts[2]! > 0 && parts[3]! > 0) return { vw: parts[2]!, vh: parts[3]! };
+  return null;
+}
+
+function syncGraphFitToDom(): void {
+  if (!state.graphFitMode || state.activeTab !== "graph" || state.flowSection !== "graph" || currentSurface() !== "workbench") {
+    return;
+  }
+  const wrap = document.querySelector<HTMLElement>(".graph-canvas-wrap");
+  const viewport = document.querySelector<HTMLElement>(".graph-canvas-viewport");
+  const svg = wrap?.querySelector<SVGSVGElement>(".graph-svg");
+  if (!wrap || !svg) return;
+  const vb = readSvgViewBoxSize(svg);
+  if (!vb) return;
+
+  const cs = window.getComputedStyle(wrap);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) + 4;
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) + 4;
+  const outerW = viewport?.clientWidth || wrap.clientWidth;
+  const maxBlockPx = parseFloat(cs.maxBlockSize);
+  const outerH = Number.isFinite(maxBlockPx) && maxBlockPx > 0 ? maxBlockPx : wrap.clientHeight;
+  if (outerW <= 0 || outerH <= 0) return;
+
+  const availWidth = Math.max(160, outerW - padX);
+  const availHeight = Math.max(160, outerH - padY);
+  const nextZoom = computeGraphFitZoom({ viewWidth: vb.vw, viewHeight: vb.vh, availWidth, availHeight });
+  const scaledW = String(Math.round(vb.vw * nextZoom));
+  const scaledH = String(Math.round(vb.vh * nextZoom));
+
+  if (Math.abs(nextZoom - state.graphZoom) >= 0.005 || svg.getAttribute("width") !== scaledW) {
+    state.graphZoom = nextZoom;
+    svg.setAttribute("width", scaledW);
+    svg.setAttribute("height", scaledH);
+    svg.classList.toggle("is-zoomed", nextZoom !== 1);
+    if (nextZoom !== 1) svg.classList.remove("is-compact");
+    const resetBtn = document.querySelector<HTMLButtonElement>('[data-action="graph-zoom-reset"]');
+    if (resetBtn) resetBtn.textContent = `${Math.round(nextZoom * 100)}%`;
+    state.lastRenderDigest = computeRenderDigest();
+  }
+}
+
+function ensureGraphViewportObserver(): void {
+  syncHiddenAwareViewportObserver<HTMLElement>({
+    isHidden: isWorkbenchHidden,
+    getViewport: () =>
+      typeof ResizeObserver === "undefined"
+        ? null
+        : document.querySelector<HTMLElement>(".graph-canvas-viewport"),
+    cleanup: () => {
+      if (graphFitRafId !== null) {
+        window.cancelAnimationFrame(graphFitRafId);
+        graphFitRafId = null;
+      }
+      if (graphResizeObserver) {
+        graphResizeObserver.disconnect();
+        graphResizeObserver = null;
+      }
+      observedGraphViewport = null;
+    },
+    observe: (viewport) => {
+      if (observedGraphViewport === viewport && graphResizeObserver) return;
+      if (!graphResizeObserver) {
+        graphResizeObserver = new ResizeObserver(() => {
+          if (!state.graphFitMode) return;
+          if (graphFitRafId !== null) window.cancelAnimationFrame(graphFitRafId);
+          graphFitRafId = window.requestAnimationFrame(() => {
+            graphFitRafId = null;
+            syncGraphFitToDom();
+          });
+        });
+      } else {
+        graphResizeObserver.disconnect();
+      }
+      observedGraphViewport = viewport;
+      graphResizeObserver.observe(viewport);
+    },
+  });
+}
 
 function avatarFor(backend: string): { letter: string; bg: string } {
   const current = AVATAR_META[backend] ?? AVATAR_META.mock!;
@@ -484,23 +666,29 @@ function currentSurface(): "workbench" | "global" {
 }
 
 function goGlobal(section: GlobalHrSection = "companies"): void {
+  stopTimelineReplay();
   if (state.historyBrowsingMode) {
     state.historySwarmId = state.historyTeamId = null;
     state.historyBrowsingMode = false;
-    state.workerDetailOpen = false;
-    state.workerDetail = null;
+    selectActiveWorker(null, { openDetail: false });
+    pollScheduler.bumpEpoch();
   }
   state.teamDockOpen = false;
   state.globalOverride = true;
   state.globalTab = "hr";
   state.globalHrSection = section;
   if (!state.modelsLoaded && !state.modelsLoading) void loadBackendModels(false);
+  pollScheduler.scheduleNext();
 }
 
 function applyTab(tab: WorkbenchTab): void {
   if (tab === "settings" && !isReadOnly()) goGlobal("rules");
   else state.activeTab = normalizeTab(tab);
-  if (state.activeTab !== "graph" || currentSurface() === "global") stopGraphReplay(true);
+  if (state.activeTab !== "graph" || currentSurface() === "global") {
+    stopGraphReplay(true);
+    stopTimelineReplay();
+  }
+  syncWorkbenchPollCadence();
 }
 
 function tr(zh: string, en: string): string {
@@ -529,6 +717,7 @@ function computeRenderDigest(): string {
       snap.agy_companies, snap.agy_company_usage, state.selectedAgyCompany, state.agyCompanyDraft,
       state.agyCompanySaving, state.agyImportOpen, state.agyImportLoading, state.agyImportFailed,
       state.agyCompanyModels,
+      snap.companies, snap.company_usage, state.companyFilterBackend, state.companyEditorDraft, state.companySaving,
       state.agyImportAccounts, [...state.agyImportPicked],
       state.archiveQuery, state.archiveRepoFilter, state.archiveSort, state.archiveViewMode,
       state.selectedArchiveConvId, state.archiveUnassignedOpen, state.archiveRenamingConvId,
@@ -546,14 +735,24 @@ function computeRenderDigest(): string {
   const workersSig = snap.workers
     .map(
       (w) =>
-        `${w.name}:${w.state}:${w.backend}:${w.model ?? ""}:${w.usage.turns}:${w.usage.total_tokens}:${w.latest_turn?.id ?? ""}:${w.latest_event?.id ?? ""}`,
+        `${w.name}:${w.staff_id ?? ""}:${w.display_name ?? ""}:${w.staff_avatar ?? ""}:${w.state}:${w.backend}:${w.model ?? ""}:${w.usage.turns}:${w.usage.total_tokens}:${w.latest_turn?.id ?? ""}:${w.latest_event?.id ?? ""}:${w.pending_approval_count ?? 0}:${w.seat_state ?? ""}:${w.deliverable_state ?? ""}:${w.merged_count ?? 0}:${w.assignment_state ?? ""}:${w.assignment_verdict ?? ""}`,
     )
     .join("|");
+  const risksSig = workbenchRiskDigest(snap);
+  const approvalsSig = JSON.stringify([
+    snap.pending_approval_count ?? 0,
+    (snap.pending_approvals ?? []).map((a) => `${a.id}:${a.status}:${a.decision ?? ""}:${a.resolved_at ?? 0}`),
+  ]);
+  const chatPagesSig = state.chatEventPages.size
+    ? [...state.chatEventPages.entries()]
+        .map(([k, v]) => `${k}:${v.events.length}:${v.events.at(-1)?.id ?? 0}:${v.loading ? 1 : 0}:${v.complete ? 1 : 0}`)
+        .join("|")
+    : "";
   const lastBoardSeq = snap.board_tail[snap.board_tail.length - 1]?.seq ?? 0;
   const lastEventId = state.turnEvents[state.turnEvents.length - 1]?.id ?? 0;
   const graphSummary = snap.dispatch_graph?.summary;
   const graphSig = snap.dispatch_graph
-    ? `${snap.dispatch_graph.nodes.length}:${snap.dispatch_graph.edges.length}:${snap.dispatch_graph.timeline.length}:${graphSummary?.review_pass_count ?? 0}:${graphSummary?.merge_count ?? 0}`
+    ? `${snap.dispatch_graph.nodes.length}:${snap.dispatch_graph.edges.length}:${snap.dispatch_graph.timeline.length}:${graphSummary?.review_pass_count ?? 0}:${graphSummary?.pending_review_count ?? 0}:${graphSummary?.review_fail_count ?? 0}:${graphSummary?.merge_count ?? 0}:${graphSummary?.planned_only_count ?? 0}`
     : "no-graph";
   const policySig = snap.dispatch_policy
     ? `${snap.dispatch_policy.layers.map((l) => `${l.layer}:${l.override_count}`).join(",")}:${Object.keys(snap.dispatch_policy.identities).length}:${snap.dispatch_policy.topology.length}:${snap.dispatch_policy.warnings.length}`
@@ -562,12 +761,14 @@ function computeRenderDigest(): string {
   return JSON.stringify([
     surf, state.canSendMessage, state.actionInFlight,
     snap.team, snap.teams, state.matchReason, state.historySwarmId, state.historyTeamId,
-    state.boardSearchOpen, state.boardFiltersOpen, state.flowSection,
+    state.boardSearchOpen, state.boardFiltersOpen, state.flowSection, state.timeline,
+    snap.staff_roster?.map(({ id, name, avatar }) => [id, name, avatar]),
     state.candidateIntent, state.historyFromGlobal,
     snap.swarm?.id ?? "",
     snap.swarm?.title ?? "",
     snap.swarm?.status ?? "",
     snap.swarm?.plan_json ?? "",
+    teamTaskRenderDigest(snap.team_task),
     snap.swarms, snap.swarm_summaries, snap.channels, snap.usage_by_worker, snap.usage_by_backend,
     snap.session_usage_breakdown, snap.session_usage_by_worker, snap.session_turn_usages,
     snap.secondment_history, snap.usage_totals, snap.effective_defaults,
@@ -595,11 +796,15 @@ function computeRenderDigest(): string {
     [...state.expandedKeys],
     state.toast ?? "",
     state.graphFilterMode,
+    state.graphDensityMode,
     state.selectedGraphNodeId ?? "",
     state.selectedGraphEdgeId ?? "",
     state.graphZoom,
     state.graphFitMode,
     state.workbenchFilter,
+    state.reviewTab,
+    state.finishBlockedItems.map((item) => `${item.worker_name}:${item.reason}`).join("|"),
+    state.finishDiscardMode,
     state.workerDetailOpen,
     state.studioPeekWorker ?? "",
     state.officeBannerExpanded,
@@ -608,18 +813,23 @@ function computeRenderDigest(): string {
     state.silentPost,
     state.graphReplayCount,
     state.teamDockOpen,
+    state.newWaveFormOpen,
     state.candidatesLoading,
     state.candidateBackend ?? "",
     state.candidateError ?? "",
     state.candidates,
+    approvalsSig,
+    state.approvalBusy.size,
     getPreferences(),
     snap.deliverables,
     snap.blackboard_messages?.map((m) => m.seq).join(",") ?? "",
     snap.read_only_reason ?? "",
-    state.workerDetail?.diff ? `${state.workerDetail.diff.head_sha ?? ""}:${state.workerDetail.diff.dirty}:${state.workerDetail.diff.files.join(",")}` : "",
+    compactDiffDigest(state.workerDetail?.diff),
     state.workerDetail?.turns.map((turn) => `${turn.id}:${turn.status}:${turn.ended_at ?? 0}`).join("|") ?? "",
+    chatPagesSig,
     draftsSig,
     workersSig,
+    risksSig,
     snap.board_tail.length,
     lastBoardSeq,
     state.turnEvents.length,
@@ -628,7 +838,7 @@ function computeRenderDigest(): string {
     snap.backend_configs ?? {},
     graphSig, snap.dispatch_graph?.timeline.at(-1),
     snap.workers.map((w) => [w.role, w.identity_id, w.capability, w.effort, w.needs_handoff, w.last_error, w.worktree_branch]),
-    policySig, snap.dispatch_policy, state.workerDetail?.diff,
+    policySig, snap.dispatch_policy,
   ]);
 }
 
@@ -681,6 +891,7 @@ function applySessionHints(input: unknown): void {
   const hints = readSessionHints(input);
   if (hints.conversationId && state.conversationId !== hints.conversationId) {
     if (state.conversationId || connected) {
+      pollScheduler.bumpEpoch();
       ++dashboardRequest;
       state.selectedSwarmId = state.selectedTeamId = null;
       state.historySwarmId = state.historyTeamId = null;
@@ -710,6 +921,8 @@ async function manageTeam(action: "attach" | "new_wave", teamId: string, swarmId
   if (action === "new_wave" && (!title || !current || current.team?.id !== teamId || !canManageCurrentTeam(current))) return;
   teamBusy = true;
   pendingHandoff = null;
+  let switchedScope = false;
+  pollScheduler.bumpEpoch();
   ++dashboardRequest;
   render();
   try {
@@ -731,6 +944,7 @@ async function manageTeam(action: "attach" | "new_wave", teamId: string, swarmId
     state.matchReason = "explicit_team";
     state.snapshot = result.snapshot;
     acceptSessionSnapshot(result.snapshot);
+    switchedScope = true;
     // Reflect the new team immediately, before waiting for a host acknowledgement.
     state.historyDrawerOpen = false;
     void syncFocusToServer({ swarm_id: result.swarm?.id ?? null, tab: "detail" });
@@ -755,6 +969,7 @@ async function manageTeam(action: "attach" | "new_wave", teamId: string, swarmId
   } finally {
     teamBusy = false;
     render();
+    resumeSchedulerAfterTransition(pollScheduler, switchedScope);
   }
 }
 
@@ -816,34 +1031,181 @@ async function mutateArchiveAction(
   }
 }
 
-async function refreshDashboard(fromPoll = false): Promise<void> {
-  const surf = currentSurface();
-  const request = ++dashboardRequest;
-  const scope = surf === "global" && state.globalHrSection === "rules" &&
-    state.globalTab === "hr" && state.policyEditScope !== "global_ui" && state.selectedSwarmId;
-  const target = dashboardTarget({
-    surface: surf,
-    swarmId: state.selectedSwarmId, teamId: state.selectedTeamId,
-    conversationId: state.conversationId, repoRoot: state.repoRoot,
-    historySwarmId: state.historySwarmId,
-  });
-  if (scope) {
-    target.args.swarm_id = scope;
-    delete target.args.conversation_id;
-    delete target.args.repo_root;
-  }
-  const query = new URLSearchParams(Object.entries(target.args).map(([k, v]) => [k, typeof v === "boolean" ? (v ? "1" : "0") : v])).toString();
-  const snap = await callBackendTool<DashboardSnapshot>(
-    "app_get_dashboard", target.args, { method: "GET", url: `/api/dashboard?${query}` },
+const MAX_CATCHUP_BATCHES = 2;
+
+function resetDetailSyncState(): void {
+  workerDetailRequest += 1;
+  turnEventsRequest += 1;
+  lastSyncedDetailKey = null;
+  lastTrackedWorkerState = null;
+  turnEventsTurnId = null;
+  turnFullLoadInFlightTurnId = null;
+  pendingCatchUp = null;
+  state.tracePage = null;
+}
+
+function isDetailPaneVisible(
+  surf: "workbench" | "global" = currentSurface(),
+  snap: DashboardSnapshot | null = state.snapshot,
+): boolean {
+  return Boolean(
+    !isWorkbenchHidden() &&
+      surf === "workbench" &&
+      state.activeTab === "detail" &&
+      (state.workerDetailOpen || wide.matches) &&
+      Boolean(snap?.swarm) &&
+      Boolean(state.selectedWorkerName),
   );
-  if (request !== dashboardRequest || surf !== currentSurface() || (fromPoll && shouldPausePolling(true))) return;
+}
+
+function hasPendingLiveTurnRecovery(): boolean {
+  if (!isDetailPaneVisible() || state.historyBrowsingMode) return false;
+  if (pendingCatchUp) return true;
+  if (!state.selectedTurnId || !state.selectedWorkerName) return false;
+  const worker = state.snapshot?.workers.find((w) => w.name === state.selectedWorkerName);
+  return Boolean(
+    worker?.latest_turn?.id === state.selectedTurnId && turnEventsTurnId !== state.selectedTurnId,
+  );
+}
+
+function syncWorkbenchPollCadence(): void {
+  if (!pollScheduler.isInFlight && (pollScheduler.hasTimer || hasPendingLiveTurnRecovery())) {
+    pollScheduler.scheduleNext();
+  }
+}
+
+function ensureWorkbenchPollArmed(): void {
+  syncWorkbenchPollCadence();
+}
+
+function selectActiveWorker(
+  workerName: string | null,
+  opts: { openDetail?: boolean; keepDetailOpen?: boolean } = {},
+): void {
+  const changed = state.selectedWorkerName !== workerName;
+  if (changed || workerName === null) {
+    state.selectedWorkerName = workerName;
+    state.workerDetail = null;
+    state.selectedTurnId = null;
+    state.turnEvents = [];
+    clearChatEventCache(state.chatEventPages, chatEventCursors);
+    state.showPatch = false;
+    resetDetailSyncState();
+  }
+  if (opts.openDetail !== undefined) {
+    state.workerDetailOpen = opts.openDetail;
+  } else if (changed && !opts.keepDetailOpen && workerName === null) {
+    state.workerDetailOpen = false;
+  }
+}
+
+async function selectAndLoadTurn(turnId: string, detailViewMode?: "trace"): Promise<void> {
+  if (detailViewMode) state.detailViewMode = detailViewMode;
+  state.selectedTurnId = turnId;
+  state.turnEvents = [];
+  turnEventsTurnId = null;
+  pendingCatchUp = null;
+  turnFullLoadInFlightTurnId = turnId;
+  state.tracePage = { turnId, loading: true, reachedEnd: false, windowed: false, cursorId: 0 };
+  render();
+  try {
+    await refreshTurnEvents(turnId, false);
+  } catch (err) {
+    if (state.tracePage?.turnId === turnId) {
+      state.tracePage = { ...state.tracePage, loading: false };
+    }
+    showToast(err instanceof Error ? err.message : String(err));
+  } finally {
+    ensureWorkbenchPollArmed();
+  }
+  render();
+}
+
+function isWorkbenchHidden(): boolean {
+  if (workbenchDisposed) return true;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return true;
+  if (embeddedSwarmId && document.getElementById(dashboardRootId)?.hidden) return true;
+  return false;
+}
+
+const pollScheduler = createPollScheduler<{
+  snap: DashboardSnapshot;
+  surf: "workbench" | "global";
+  request: number;
+}>({
+  isHidden: isWorkbenchHidden,
+  shouldDeferPoll,
+  getDelay: () =>
+    nextPollDelay(state.snapshot, {
+      hidden: isWorkbenchHidden(),
+      surface: currentSurface(),
+      readOnlyArchive: state.historyBrowsingMode,
+      hasPendingCatchUp: hasPendingLiveTurnRecovery(),
+    }),
+  fetch: async () => {
+    const surf = currentSurface();
+    const request = ++dashboardRequest;
+    const scope =
+      surf === "global" &&
+      state.globalHrSection === "rules" &&
+      state.globalTab === "hr" &&
+      state.policyEditScope !== "global_ui" &&
+      state.selectedSwarmId;
+    const target = dashboardTarget({
+      surface: surf,
+      swarmId: state.selectedSwarmId,
+      teamId: state.selectedTeamId,
+      conversationId: state.conversationId,
+      repoRoot: state.repoRoot,
+      historySwarmId: state.historySwarmId,
+    });
+    if (scope) {
+      target.args.swarm_id = scope;
+      delete target.args.conversation_id;
+      delete target.args.repo_root;
+    }
+    const query = new URLSearchParams(
+      Object.entries(target.args).map(([k, v]) => [k, typeof v === "boolean" ? (v ? "1" : "0") : v]),
+    ).toString();
+    const snap = await callBackendTool<DashboardSnapshot>(
+      "app_get_dashboard",
+      target.args,
+      { method: "GET", url: `/api/dashboard?${query}` },
+    );
+    return { snap, surf, request };
+  },
+  isCurrent: ({ surf, request }) => request === dashboardRequest && surf === currentSurface(),
+  apply: async ({ snap, surf, request }, ctx) => {
+    await applyDashboardPollResult(snap, surf, request, ctx);
+  },
+  onError: (err, ctx) => {
+    if (!ctx.fromPoll) showToast(String(err));
+  },
+});
+
+async function refreshDashboard(fromPoll = false, forceDetail = false): Promise<void> {
+  await pollScheduler.trigger({
+    fromPoll,
+    forceDetail,
+    skipNoopRender: fromPoll,
+  });
+}
+
+async function applyDashboardPollResult(
+  snap: DashboardSnapshot,
+  surf: "workbench" | "global",
+  request: number,
+  ctx: { epoch: number; fromPoll: boolean; forceDetail: boolean; skipNoopRender: boolean },
+): Promise<void> {
   acceptSessionSnapshot(snap);
 
   // Strict session isolation: only accept incoming focus updates belonging to THIS bound swarm_id.
   const incomingFocus = snap.ui_focus;
   let focusChangedWorker = false;
   if (
-    !state.historyBrowsingMode && surf === "workbench" && state.selectedSwarmId &&
+    !state.historyBrowsingMode &&
+    surf === "workbench" &&
+    state.selectedSwarmId &&
     incomingFocus &&
     incomingFocus.swarm_id === state.selectedSwarmId &&
     incomingFocus.seq > state.lastFocusSeq
@@ -852,52 +1214,245 @@ async function refreshDashboard(fromPoll = false): Promise<void> {
     if (incomingFocus.tab) {
       applyTab(incomingFocus.tab);
     }
-    if (incomingFocus.worker_name && incomingFocus.tab === "detail") state.workerDetailOpen = true;
     if (incomingFocus.worker_name && incomingFocus.worker_name !== state.selectedWorkerName) {
-      state.selectedWorkerName = incomingFocus.worker_name;
-      state.selectedTurnId = null;
-      state.turnEvents = [];
-      state.showPatch = false;
+      selectActiveWorker(incomingFocus.worker_name, {
+        openDetail: incomingFocus.tab === "detail" ? true : undefined,
+        keepDetailOpen: true,
+      });
       focusChangedWorker = true;
+    } else if (incomingFocus.worker_name && incomingFocus.tab === "detail") {
+      state.workerDetailOpen = true;
     }
   }
 
+  if (state.snapshot?.swarm?.id !== snap.swarm?.id) {
+    state.finishBlockedItems = [];
+    state.finishDiscardMode = false;
+  }
   state.snapshot = snap;
+  reconcileAgySelection();
 
   const visibleWorkers = state.showKilledWorkers
     ? snap.workers
     : snap.workers.filter((w) => w.state !== "killed");
   const candidateWorkers = visibleWorkers.length > 0 ? visibleWorkers : snap.workers;
 
-  if (
-    (!state.selectedWorkerName ||
-      !snap.workers.some((w) => w.name === state.selectedWorkerName)) &&
-    candidateWorkers.length > 0
-  ) {
-    state.selectedWorkerName = candidateWorkers[0]!.name;
-    state.selectedTurnId = null;
-    state.turnEvents = [];
-    focusChangedWorker = true;
+  if (!state.selectedWorkerName || !snap.workers.some((w) => w.name === state.selectedWorkerName)) {
+    if (candidateWorkers.length > 0) {
+      selectActiveWorker(candidateWorkers[0]!.name, { keepDetailOpen: true });
+      focusChangedWorker = true;
+    } else if (state.selectedWorkerName !== null) {
+      selectActiveWorker(null, { keepDetailOpen: true });
+    }
   }
 
-  if (surf === "workbench" && state.activeTab === "detail" && (state.workerDetailOpen || wide.matches) && snap.swarm && state.selectedWorkerName) {
-    await refreshWorkerDetail(snap.swarm.id, state.selectedWorkerName, focusChangedWorker);
+  const detailVisible = isDetailPaneVisible(surf, snap);
+  const selectedWorker = state.selectedWorkerName
+    ? snap.workers.find((w) => w.name === state.selectedWorkerName) ?? null
+    : null;
+  const liveTurnId = selectedWorker?.latest_turn?.id ?? null;
+  if (pendingCatchUp && (!selectedWorker || !liveTurnId || pendingCatchUp.turnId !== liveTurnId)) {
+    pendingCatchUp = null;
   }
+  const fallbackTailId =
+    state.workerDetail?.turns[0]?.id === liveTurnId
+      ? (state.workerDetail.latest_turn_events.at(-1)?.id ?? 0)
+      : 0;
+  const knownTurnEventTailId =
+    liveTurnId && (!state.selectedTurnId || state.selectedTurnId === liveTurnId)
+      ? (turnEventsTurnId === liveTurnId ? (state.turnEvents.at(-1)?.id ?? fallbackTailId) : fallbackTailId)
+      : 0;
+
+  const syncPlan = planWorkerDetailSync({
+    snapshot: snap,
+    selectedWorkerName: state.selectedWorkerName,
+    detailVisible,
+    currentDetail: state.workerDetail,
+    currentSwarmId: state.selectedSwarmId,
+    lastSyncedDetailKey,
+    previousWorkerState: lastTrackedWorkerState,
+    selectedTurnId: state.selectedTurnId,
+    knownTurnEventTailId,
+    forceDetail: ctx.forceDetail || focusChangedWorker,
+    pendingCatchUp,
+    turnEventsTurnId,
+    turnFullLoadInFlightTurnId,
+  });
+
+  const paintBeforeDetail = shouldPaintBeforeDetail(ctx.fromPoll, computeRenderDigest(), state.lastRenderDigest);
+  let paintedBeforeDetail = false;
+  if (detailVisible && (syncPlan.fetchDetail || syncPlan.fetchTurnEvents)) {
+    // Paint a changed approval state before the async detail fetch; skip it for no-op polls
+    // so an unchanged detail DOM (and focused approval button) is left intact.
+    if (paintBeforeDetail) {
+      render();
+      paintedBeforeDetail = true;
+    }
+    if (syncPlan.fetchDetail && snap.swarm && state.selectedWorkerName) {
+      await refreshWorkerDetail(snap.swarm.id, state.selectedWorkerName, focusChangedWorker, false, {
+        detailKey: syncPlan.detailKey,
+        expectedEpoch: ctx.epoch,
+      });
+    } else if (syncPlan.reloadTurnEvents && syncPlan.turnId && snap.swarm && state.selectedWorkerName) {
+      await refreshTurnEvents(syncPlan.turnId, false, {
+        expectedEpoch: ctx.epoch,
+        expectedSwarmId: snap.swarm.id,
+        expectedWorkerName: state.selectedWorkerName,
+        expectedWorkerState: syncPlan.nextWorkerState,
+      });
+    } else if (syncPlan.fetchTurnEvents && syncPlan.turnId && snap.swarm && state.selectedWorkerName) {
+      await fetchLiveTurnEventsDelta(syncPlan.turnId, syncPlan.afterEventId, {
+        isCatchUp: syncPlan.isCatchUp,
+        expectedEpoch: ctx.epoch,
+        expectedSwarmId: snap.swarm.id,
+        expectedWorkerName: state.selectedWorkerName,
+        expectedWorkerState: syncPlan.nextWorkerState,
+      });
+    }
+  } else if (detailVisible && syncPlan.nextWorkerState) {
+    lastTrackedWorkerState = syncPlan.nextWorkerState;
+  }
+
   if (surf === "global" && state.globalTab === "hr" && !state.modelsLoaded && !state.modelsLoading) {
     void loadBackendModels(false);
   }
-  if (request !== dashboardRequest || (fromPoll && shouldPausePolling(true))) return;
-  if (fromPoll && computeRenderDigest() === state.lastRenderDigest) {
+  if (request !== dashboardRequest || ctx.epoch !== pollScheduler.currentEpoch || isWorkbenchHidden()) return;
+  if (ctx.skipNoopRender && computeRenderDigest() === state.lastRenderDigest) return;
+  if (paintedBeforeDetail && computeRenderDigest() === state.lastRenderDigest) return;
+  render();
+}
+
+function makeWorkbenchCatchUpController(
+  turnId: string,
+  req: number,
+  guard: { expectedEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
+): TurnCatchUpController {
+  return {
+    getTurnEvents: () => state.turnEvents,
+    setTurnEvents: (events) => {
+      state.turnEvents = events;
+    },
+    getTurnEventsTurnId: () => turnEventsTurnId,
+    setTurnEventsTurnId: (id) => {
+      turnEventsTurnId = id;
+    },
+    getPendingCatchUp: () => pendingCatchUp,
+    setPendingCatchUp: (next) => {
+      pendingCatchUp = next;
+    },
+    isCurrent: () =>
+      !workbenchDisposed &&
+      req === turnEventsRequest &&
+      guard.expectedEpoch === pollScheduler.currentEpoch &&
+      state.selectedSwarmId === guard.expectedSwarmId &&
+      state.selectedWorkerName === guard.expectedWorkerName &&
+      state.selectedTurnId === turnId &&
+      turnFullLoadInFlightTurnId !== turnId,
+    fetchTurnEvents,
+    onTraceProgress: ({ turnId: targetTurnId, reachedEnd, windowed, cursorId }) => {
+      const prev = state.tracePage?.turnId === targetTurnId ? state.tracePage : null;
+      state.tracePage = {
+        turnId: targetTurnId,
+        loading: prev?.loading ?? false,
+        reachedEnd,
+        windowed: Boolean(prev?.windowed || windowed),
+        cursorId,
+      };
+    },
+  };
+}
+
+async function runBoundedTurnCatchUp(
+  turnId: string,
+  startAfterId: number,
+  targetEventId: number | null,
+  guard: { expectedEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
+): Promise<void> {
+  if (turnFullLoadInFlightTurnId === turnId) return;
+  const req = ++turnEventsRequest;
+  await executeBoundedTurnCatchUp(makeWorkbenchCatchUpController(turnId, req, guard), {
+    turnId,
+    startAfterId,
+    targetEventId,
+    maxBatches: MAX_CATCHUP_BATCHES,
+    maxEvents: MAX_LIVE_TURN_EVENTS,
+  });
+}
+
+async function fetchLiveTurnEventsDelta(
+  turnId: string,
+  afterEventId: number,
+  opts: {
+    isCatchUp: boolean;
+    expectedEpoch: number;
+    expectedSwarmId: string;
+    expectedWorkerName: string;
+    expectedWorkerState: WorkerState | null;
+  },
+): Promise<void> {
+  if (turnFullLoadInFlightTurnId === turnId) return;
+  if (!opts.isCatchUp) {
+    if (turnEventsTurnId !== turnId) return;
+    const req = ++turnEventsRequest;
+    const data = await fetchTurnEvents(turnId, afterEventId);
+    if (
+      workbenchDisposed ||
+      req !== turnEventsRequest ||
+      opts.expectedEpoch !== pollScheduler.currentEpoch ||
+      state.selectedSwarmId !== opts.expectedSwarmId ||
+      state.selectedWorkerName !== opts.expectedWorkerName ||
+      turnFullLoadInFlightTurnId === turnId ||
+      turnEventsTurnId !== turnId
+    ) {
+      return;
+    }
+    if (state.selectedTurnId !== turnId && state.selectedTurnId !== null) return;
+    if (state.selectedTurnId === null) state.selectedTurnId = turnId;
+    const existingTail = state.turnEvents.at(-1)?.id ?? 0;
+    const fresh = data.events.filter((ev) => ev.turn_id === turnId && ev.id > existingTail);
+    const combined = fresh.length > 0 ? [...state.turnEvents, ...fresh] : state.turnEvents;
+    if (fresh.length > 0) {
+      state.turnEvents = combined.slice(-MAX_LIVE_TURN_EVENTS);
+    }
+    const prevTrace = state.tracePage?.turnId === turnId ? state.tracePage : null;
+    state.tracePage = {
+      turnId,
+      loading: false,
+      reachedEnd: data.events.length < DETAIL_EVENT_PAGE_SIZE,
+      windowed: Boolean(prevTrace?.windowed || combined.length > MAX_LIVE_TURN_EVENTS),
+      cursorId: Math.max(prevTrace?.cursorId ?? 0, state.turnEvents.at(-1)?.id ?? 0),
+    };
+    if (opts.expectedWorkerState) lastTrackedWorkerState = opts.expectedWorkerState;
     return;
   }
-  render();
+
+  const targetEventId = pendingCatchUp?.turnId === turnId ? pendingCatchUp.targetEventId : null;
+  await runBoundedTurnCatchUp(turnId, afterEventId, targetEventId, {
+    expectedEpoch: opts.expectedEpoch,
+    expectedSwarmId: opts.expectedSwarmId,
+    expectedWorkerName: opts.expectedWorkerName,
+  });
+  if (
+    !workbenchDisposed &&
+    opts.expectedEpoch === pollScheduler.currentEpoch &&
+    state.selectedSwarmId === opts.expectedSwarmId &&
+    state.selectedWorkerName === opts.expectedWorkerName &&
+    opts.expectedWorkerState
+  ) {
+    lastTrackedWorkerState = opts.expectedWorkerState;
+  }
 }
 
 async function refreshWorkerDetail(
   swarmId: string,
   name: string,
   forceResetTurn = false,
+  _explicitTrigger = false,
+  syncMeta?: { detailKey?: string | null; expectedEpoch?: number },
 ): Promise<void> {
+  const req = ++workerDetailRequest;
+  const expectedEpoch = syncMeta?.expectedEpoch ?? pollScheduler.currentEpoch;
+  const prevState = lastTrackedWorkerState;
   const detail = await callBackendTool<WorkerDetailPayload>(
     "app_get_worker_detail",
     { swarm_id: swarmId, name },
@@ -906,18 +1461,74 @@ async function refreshWorkerDetail(
       url: `/api/worker?swarm_id=${encodeURIComponent(swarmId)}&name=${encodeURIComponent(name)}`,
     },
   );
-  if (state.selectedSwarmId !== swarmId || state.selectedWorkerName !== name) return;
-  state.workerDetail = detail;
   if (
+    workbenchDisposed ||
+    req !== workerDetailRequest ||
+    expectedEpoch !== pollScheduler.currentEpoch ||
+    state.selectedSwarmId !== swarmId ||
+    state.selectedWorkerName !== name
+  ) {
+    return;
+  }
+  const summaryWorker = state.snapshot?.workers.find((w) => w.name === name) ?? detail.worker;
+  state.workerDetail = detail;
+  lastSyncedDetailKey =
+    syncMeta?.detailKey ?? (state.snapshot ? computeWorkerDetailKey(state.snapshot, summaryWorker) : null);
+  lastTrackedWorkerState = summaryWorker.state;
+
+  const shouldResetTurn =
     forceResetTurn ||
     !state.selectedTurnId ||
-    !detail.turns.some((t) => t.id === state.selectedTurnId)
-  ) {
+    !detail.turns.some((t) => t.id === state.selectedTurnId);
+  if (shouldResetTurn) {
     state.selectedTurnId = detail.turns[0]?.id ?? null;
-    state.turnEvents = detail.latest_turn_events;
-  } else {
-    await refreshTurnEvents(state.selectedTurnId, true);
+    if (pendingCatchUp && pendingCatchUp.turnId !== state.selectedTurnId) {
+      pendingCatchUp = null;
+    }
   }
+  const selectedTurnId = state.selectedTurnId;
+  if (selectedTurnId && turnFullLoadInFlightTurnId === selectedTurnId) {
+    return;
+  }
+
+  if (!selectedTurnId) {
+    await reconcilePostDetailTurnEvents(
+      makeWorkbenchCatchUpController("", ++turnEventsRequest, {
+        expectedEpoch,
+        expectedSwarmId: swarmId,
+        expectedWorkerName: name,
+      }),
+      {
+        worker: summaryWorker,
+        detail,
+        selectedTurnId: null,
+        previousWorkerState: prevState,
+        forceResetTurn: true,
+        maxBatches: MAX_CATCHUP_BATCHES,
+        maxEvents: MAX_LIVE_TURN_EVENTS,
+      },
+    );
+    return;
+  }
+
+  const eventsReq = ++turnEventsRequest;
+  await reconcilePostDetailTurnEvents(
+    makeWorkbenchCatchUpController(selectedTurnId, eventsReq, {
+      expectedEpoch,
+      expectedSwarmId: swarmId,
+      expectedWorkerName: name,
+    }),
+    {
+      worker: summaryWorker,
+      detail,
+      selectedTurnId,
+      previousWorkerState: prevState,
+      forceResetTurn: shouldResetTurn,
+      maxBatches: MAX_CATCHUP_BATCHES,
+      maxEvents: MAX_LIVE_TURN_EVENTS,
+    },
+  );
+  ensureWorkbenchPollArmed();
 }
 
 function fetchTurnEvents(turnId: string, after: number): Promise<{ turn: TurnRecord | null; events: WorkerEvent[] }> {
@@ -931,41 +1542,173 @@ function fetchTurnEvents(turnId: string, after: number): Promise<{ turn: TurnRec
   );
 }
 
-async function refreshTurnEvents(turnId: string, incremental: boolean): Promise<void> {
-  const after = incremental ? state.turnEvents.at(-1)?.id ?? 0 : 0;
-  const data = await fetchTurnEvents(turnId, after);
-  if (state.selectedTurnId !== turnId) return;
-  if (incremental && after > 0) {
-    if (data.events.length > 0) {
-      state.turnEvents = [...state.turnEvents, ...data.events].slice(-1000);
-    }
-  } else {
-    state.turnEvents = data.events.slice(-1000);
+async function refreshTurnEvents(
+  turnId: string,
+  incremental: boolean,
+  recoveryOpts?: {
+    expectedEpoch: number;
+    expectedSwarmId: string;
+    expectedWorkerName: string;
+    expectedWorkerState: WorkerState | null;
+  },
+): Promise<void> {
+  const req = ++turnEventsRequest;
+  const expectedEpoch = recoveryOpts?.expectedEpoch ?? pollScheduler.currentEpoch;
+  const expectedSwarm = recoveryOpts?.expectedSwarmId ?? state.selectedSwarmId;
+  const expectedWorker = recoveryOpts?.expectedWorkerName ?? state.selectedWorkerName;
+  if (!incremental) {
+    turnFullLoadInFlightTurnId = turnId;
   }
+  const after = incremental && turnEventsTurnId === turnId ? state.turnEvents.at(-1)?.id ?? 0 : 0;
+  let loadedCount = 0;
+  let loadedTailId = 0;
+  let completedFullLoad = false;
+  try {
+    const data = await fetchTurnEvents(turnId, after);
+    if (
+      workbenchDisposed ||
+      req !== turnEventsRequest ||
+      expectedEpoch !== pollScheduler.currentEpoch ||
+      state.selectedSwarmId !== expectedSwarm ||
+      state.selectedWorkerName !== expectedWorker ||
+      state.selectedTurnId !== turnId
+    ) {
+      return;
+    }
+    const turnOnly = data.events.filter((ev) => ev.turn_id === turnId);
+    if (incremental && after > 0 && turnEventsTurnId === turnId) {
+      const existingTail = state.turnEvents.at(-1)?.id ?? 0;
+      const fresh = turnOnly.filter((ev) => ev.id > existingTail);
+      const combined = fresh.length > 0 ? [...state.turnEvents, ...fresh] : state.turnEvents;
+      if (fresh.length > 0) {
+        state.turnEvents = combined.slice(-MAX_LIVE_TURN_EVENTS);
+      }
+      const prevTrace = state.tracePage?.turnId === turnId ? state.tracePage : null;
+      state.tracePage = {
+        turnId,
+        loading: false,
+        reachedEnd: data.events.length < DETAIL_EVENT_PAGE_SIZE,
+        windowed: Boolean(prevTrace?.windowed || combined.length > MAX_LIVE_TURN_EVENTS),
+        cursorId: Math.max(prevTrace?.cursorId ?? 0, state.turnEvents.at(-1)?.id ?? 0),
+      };
+    } else {
+      state.turnEvents = turnOnly.slice(-MAX_LIVE_TURN_EVENTS);
+      turnEventsTurnId = turnId;
+      loadedCount = turnOnly.length;
+      loadedTailId = state.turnEvents.at(-1)?.id ?? 0;
+      completedFullLoad = true;
+      state.tracePage = {
+        turnId,
+        loading: false,
+        reachedEnd: data.events.length < DETAIL_EVENT_PAGE_SIZE,
+        windowed: turnOnly.length > MAX_LIVE_TURN_EVENTS,
+        cursorId: loadedTailId,
+      };
+      if (recoveryOpts?.expectedWorkerState) {
+        lastTrackedWorkerState = recoveryOpts.expectedWorkerState;
+      }
+    }
+  } finally {
+    if (!incremental && req === turnEventsRequest && turnFullLoadInFlightTurnId === turnId) {
+      turnFullLoadInFlightTurnId = null;
+    }
+    if (!incremental && state.tracePage?.turnId === turnId && state.tracePage.loading) {
+      state.tracePage = { ...state.tracePage, loading: false };
+    }
+  }
+
+  if (completedFullLoad && expectedSwarm && expectedWorker) {
+    const summaryWorker =
+      state.snapshot?.workers.find((w) => w.name === expectedWorker) ??
+      (state.workerDetail?.worker.name === expectedWorker ? state.workerDetail.worker : null);
+    const workerDetail =
+      state.workerDetail?.worker.name === expectedWorker ? state.workerDetail : null;
+    const gap = planPostFullLoadCatchUp({
+      worker: summaryWorker,
+      detail: workerDetail,
+      turnId,
+      loadedEventsCount: loadedCount,
+      loadedTailId,
+    });
+    if (gap.catchUpAfterId !== null) {
+      await runBoundedTurnCatchUp(turnId, gap.catchUpAfterId, gap.targetEventId, {
+        expectedEpoch,
+        expectedSwarmId: expectedSwarm,
+        expectedWorkerName: expectedWorker,
+      });
+    }
+  }
+}
+
+async function loadTraceEvents(turnId: string): Promise<void> {
+  const detail = state.workerDetail;
+  const turn = detail?.turns.find((row) => row.id === turnId);
+  if (!detail || !turn || detail.worker.name !== state.selectedWorkerName) return;
+  if (turnFullLoadInFlightTurnId === turnId) return;
+  state.selectedTurnId = turnId;
+  const req = ++turnEventsRequest;
+  const expectedSwarm = state.selectedSwarmId;
+  const expectedEpoch = pollScheduler.currentEpoch;
+  const seeded =
+    detail.events_by_turn?.[turnId] ??
+    (detail.turns[0]?.id === turnId ? detail.latest_turn_events : []);
+  await executeTraceEventsNextPage(
+    {
+      getTurnEvents: () => state.turnEvents,
+      setTurnEvents: (events) => {
+        state.turnEvents = events;
+      },
+      getTurnEventsTurnId: () => turnEventsTurnId,
+      setTurnEventsTurnId: (id) => {
+        turnEventsTurnId = id;
+      },
+      getTracePage: () => state.tracePage,
+      setTracePage: (next) => {
+        state.tracePage = next;
+      },
+      isCurrent: (page) =>
+        !workbenchDisposed &&
+        req === turnEventsRequest &&
+        expectedEpoch === pollScheduler.currentEpoch &&
+        state.selectedSwarmId === expectedSwarm &&
+        state.selectedWorkerName === detail.worker.name &&
+        state.selectedTurnId === turnId &&
+        state.tracePage === page &&
+        turnFullLoadInFlightTurnId !== turnId,
+      fetchTurnEvents,
+      onRender: render,
+      onError: (msg) => showToast(msg),
+    },
+    { turnId, initialEvents: seeded },
+  );
 }
 
 async function loadChatEvents(turnId: string): Promise<void> {
   const detail = state.workerDetail;
   const turn = detail?.turns.find((row) => row.id === turnId);
-  if (!detail || !turn || detail.worker.name !== state.selectedWorkerName || state.chatEventPages.get(turnId)?.loading) return;
-  const page: ChatEventPage = { events: getChatEventsForTurn(state, detail, turn), loading: true, complete: false };
-  state.chatEventPages.set(turnId, page);
-  const stillCurrent = () => state.chatEventPages.get(turnId) === page && state.selectedWorkerName === detail.worker.name;
-  render();
-  try {
-    // Bound a single click so unusually long turns can be loaded in batches.
-    for (let i = 0; i < 4 && !page.complete; i++) {
-      const { events } = await fetchTurnEvents(turnId, page.events.at(-1)?.id ?? 0);
-      if (!stillCurrent()) return;
-      page.events = [...page.events, ...events];
-      page.complete = events.length < CHAT_EVENT_PAGE_SIZE;
-    }
-  } catch (err) {
-    if (stillCurrent()) showToast(err instanceof Error ? err.message : String(err));
-  } finally {
-    page.loading = false;
-    if (stillCurrent()) render();
-  }
+  if (!detail || !turn || detail.worker.name !== state.selectedWorkerName) return;
+  const existingPage = state.chatEventPages.get(turnId);
+  const initialEvents = existingPage ? existingPage.events : getChatEventsForTurn(state, detail, turn);
+  const expectedSwarm = state.selectedSwarmId;
+  const expectedEpoch = pollScheduler.currentEpoch;
+  await executeChatEventsLoad(
+    {
+      pages: state.chatEventPages,
+      cursors: chatEventCursors,
+      isCurrent: (page) =>
+        !workbenchDisposed &&
+        expectedEpoch === pollScheduler.currentEpoch &&
+        state.selectedSwarmId === expectedSwarm &&
+        state.chatEventPages.get(turnId) === page &&
+        state.selectedWorkerName === detail.worker.name,
+      fetchTurnEvents,
+      onRender: render,
+      onError: (msg) => showToast(msg),
+    },
+    turnId,
+    initialEvents,
+    { ...DEFAULT_CHAT_CACHE_LIMITS, pageSize: CHAT_EVENT_PAGE_SIZE },
+  );
 }
 
 function getSavedBackendConfig(snap: DashboardSnapshot, id: RealBackendId): BackendConfigEntry {
@@ -1161,6 +1904,102 @@ async function runWorkerAction(payload: Record<string, unknown>): Promise<boolea
   }
 }
 
+type FinishDiscardRequest = NonNullable<FinishSwarmOptions["discardUnmerged"]>;
+
+async function runSwarmAction(
+  action: "finish" | "gc",
+  opts: { discard?: FinishDiscardRequest; summary?: string; skipGc?: boolean } = {},
+): Promise<void> {
+  const swarmId = state.snapshot?.swarm?.id;
+  if (!swarmId || state.actionInFlight) return;
+  if (isReadOnly() && action !== "gc") {
+    showToast(t("readonly"));
+    return;
+  }
+  state.actionInFlight = true;
+  const request = buildLifecycleActionRequest(action, swarmId, opts);
+  try {
+    const result = await callBackendTool<{
+      ok?: boolean;
+      finish_blocked?: FinishBlockItem[];
+      error?: string;
+      message?: string;
+    }>(request.tool, request.args, request.http);
+    if (Array.isArray(result?.finish_blocked) && result.finish_blocked.length > 0) {
+      state.finishBlockedItems = result.finish_blocked;
+      showToast(getLanguage() === "en"
+        ? "Close blocked by unmerged worktrees"
+        : "关停被阻断，请先处理未合入工作区");
+      return;
+    }
+    if (result?.ok === false) {
+      throw new Error(result.message || result.error || "Action failed");
+    }
+    state.finishBlockedItems = [];
+    state.finishDiscardMode = false;
+    showToast(t("actionComplete"));
+    await refreshDashboard();
+  } catch (err) {
+    const blocked = parseFinishBlockedError(err);
+    state.finishBlockedItems = blocked;
+    if (!blocked.length) state.finishDiscardMode = false;
+    showToast(blocked.length
+      ? (getLanguage() === "en"
+        ? "Close blocked by unmerged worktrees"
+        : "关停被阻断，请先处理未合入工作区")
+      : err instanceof Error ? err.message : String(err));
+  } finally {
+    state.actionInFlight = false;
+    render();
+  }
+}
+
+/** Single-seat retire/discard via the shared app_worker_action contract (confirm before discard). */
+async function runSeatLifecycleAction(action: "retire" | "discard", name: string): Promise<void> {
+  const snap = state.snapshot;
+  const swarmId = snap?.swarm?.id;
+  const worker = snap?.workers.find((candidate) => candidate.name === name);
+  if (!swarmId || !worker || state.actionInFlight) return;
+  if (isReadOnly()) {
+    showToast(t("readonly"));
+    return;
+  }
+  const zh = getLanguage() !== "en";
+  let reason = "";
+  let expectedSha: string | null = null;
+  if (action === "retire") {
+    if (!window.confirm(zh
+      ? `确认退役 @${name}？该席位将不再参与后续调度。`
+      : `Retire @${name}? This seat will no longer be scheduled.`)) return;
+    reason = zh ? "工作台手动退役" : "Retired from workbench";
+  } else {
+    const input = window.prompt(zh
+      ? `废弃 @${name} 的未合入交付，请填写原因：`
+      : `Discard @${name}'s unmerged deliverable. Reason:`, "");
+    reason = input?.trim() ?? "";
+    if (!reason) return;
+    expectedSha = snap?.deliverables?.[name]?.head_sha ?? null;
+    if (!window.confirm(zh
+      ? `确认废弃 @${name} 的交付（${expectedSha ? expectedSha.slice(0, 10) : "无 SHA"}）？此操作不可恢复。`
+      : `Discard @${name}'s deliverable at ${expectedSha ? expectedSha.slice(0, 10) : "no SHA"}? This cannot be undone.`)) return;
+  }
+  state.actionInFlight = true;
+  const request = buildLifecycleActionRequest(action, swarmId, { name, reason, expectedSha });
+  try {
+    const result = await callBackendTool<{ ok?: boolean; error?: string; message?: string }>(
+      request.tool, request.args, request.http,
+    );
+    if (result?.ok === false) throw new Error(result.message || result.error || "Action failed");
+    showToast(t("actionComplete"));
+    await refreshDashboard();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err));
+  } finally {
+    state.actionInFlight = false;
+    render();
+  }
+}
+
 async function openCandidates(name: string, intent: "switch" | "review"): Promise<void> {
   const snap = state.snapshot;
   const worker = snap?.workers.find((w) => w.name === name);
@@ -1201,15 +2040,15 @@ async function openCandidates(name: string, intent: "switch" | "review"): Promis
 
 function resetWorkerSelection(): void {
   stopGraphReplay(true);
+  stopTimelineReplay();
+  state.timeline = { filter: "all", actor: null, milestones: false, replayCount: null, playing: false, highlightedId: null };
+  hoveredGraphTarget = null;
   state.selectedGraphNodeId = state.selectedGraphEdgeId = null;
+  state.graphFitMode = true;
+  state.graphZoom = 1;
   state.flowSection = "graph";
-  state.selectedWorkerName = null;
-  state.workerDetailOpen = false;
+  selectActiveWorker(null, { openDetail: false });
   state.studioPeekWorker = null;
-  state.workerDetail = null;
-  state.selectedTurnId = null;
-  state.turnEvents = [];
-  state.chatEventPages.clear();
   state.boardChannelFilter = "main";
   state.boardTagFilter = "all";
   state.boardSenderFilter = null;
@@ -1256,18 +2095,25 @@ async function openFileInHost(absPath: string): Promise<void> {
   }
 }
 
+function firstDispatchPreviewPrompt(): string {
+  return tr("用 @Poly Swarm 只预览当前代码仓库的自动分配：如果要修一个小问题，能否配齐独立作者和跨厂商只读审校员？说明下一步，不要启动成员。",
+    "Use @Poly Swarm to preview automatic assignment for the current repository. For a small fix, can you pair an isolated writer with a read-only reviewer from another vendor? Explain the next step without starting any workers.");
+}
+
 function renderSessionEmptyCard(snap: DashboardSnapshot): string {
   const teams = snap.teams ?? [];
   return `<div class="tab-scroll-pane"><section class="panel-card session-empty">
-    ${renderMiniOfficeSvg([], { empty: true, compact: true })}
-    <h2>${esc(t("noProject"))}</h2><p class="muted">${esc(t("noProjectHint"))}</p>
+    <h2>${tr("先预览一次任务分配", "Preview your first assignment")}</h2>
+    <p class="muted">${tr("把下面的指令粘贴到已启用 Poly Swarm 的主聊天。预览会检查能否配齐作者和独立审校员，不启动成员。", "Paste this request into a chat with Poly Swarm enabled. Preview checks whether a writer and an independent reviewer can be paired without starting workers.")}</p>
+    <blockquote class="first-dispatch-prompt">${esc(firstDispatchPreviewPrompt())}</blockquote>
+    <button ${buttonAttrs("copy-first-dispatch-preview", "btn btn-primary")}>${tr("复制预览指令", "Copy preview request")}</button>
     <div class="pill-row">
-      <button type="button" class="btn btn-primary" data-action="go-global-hr">${esc(t("viewGlobalHr"))}</button>
-      <button type="button" class="btn" data-action="toggle-team-drawer">${esc(t("attachTeam"))}</button>
+      <button ${buttonAttrs("go-global-hr", "btn")}>${esc(t("viewGlobalHr"))}</button>
+      <button ${buttonAttrs("toggle-team-drawer", "btn")}>${esc(t("attachTeam"))}</button>
     </div>
     ${teams.length ? `<div class="project-history-grid">${renderTeamCards(teams.slice(0, 3), { busy: teamBusy, currentTeam: state.selectedTeamId, density: "rail", intent: "browse" })}</div>` : ""}
     <details><summary>${esc(t("historyProjects"))} (${esc(snap.swarms.length)})</summary>
-      <div class="history-list">${snap.swarms.map((group) => `<button type="button" class="history-item-btn" data-action="open-history-swarm" data-swarm-id="${esc(group.id)}">${esc(group.title)} <span class="badge">${esc(group.status)}</span></button>`).join("") || esc(t("noRecords"))}</div>
+      <div class="history-list">${snap.swarms.map((group) => `<button ${buttonAttrs("open-history-swarm", "history-item-btn")} data-swarm-id="${esc(group.id)}">${esc(group.title)} <span class="badge">${esc(group.status)}</span></button>`).join("") || esc(t("noRecords"))}</div>
     </details>
   </section></div>`;
 }
@@ -1281,8 +2127,10 @@ function renderDetail(snap: DashboardSnapshot): string {
       filter: state.workbenchFilter, officeExpanded: state.officeBannerExpanded,
       showOffice: prefs.showOfficeBanner, animated: prefs.animatedAvatars,
       selectedName: employee?.name ?? null, studioPeekWorker: state.studioPeekWorker, readOnly: isReadOnly(),
+      reviewTab: state.reviewTab, finishBlocked: state.finishBlockedItems,
+      finishDiscardMode: state.finishDiscardMode, canManageTeam: canManageCurrentTeam(snap),
     })}
-    ${employee ? renderEmployeeDetail({ ...state, readOnly: isReadOnly() }, employee, snap) : ""}
+    ${employee ? renderEmployeeDetail({ ...state, readOnly: isReadOnly(), busyApprovalIds: state.approvalBusy }, employee, snap) : ""}
   </div>`;
 }
 
@@ -1291,8 +2139,9 @@ function renderCandidateDrawer(): string {
   if (!name) return "";
   const review = state.candidateIntent === "review";
   const picked = state.candidates.find((c) => c.backend === state.candidateBackend && c.eligible);
+  const targetLabel = state.snapshot ? actorDisplayName(name, state.snapshot) : `@${name}`;
   return `<div class="drawer-scrim"><section class="panel-card candidate-drawer" role="dialog" aria-modal="true" aria-labelledby="candidate-title">
-    <div class="section-head"><h2 id="candidate-title" class="section-title">${esc(t(review ? "independentReview" : "reassign"))} · @${esc(name)}</h2><button type="button" class="btn" data-action="cancel-switch">${esc(t("cancel"))}</button></div>
+    <div class="section-head"><h2 id="candidate-title" class="section-title">${esc(t(review ? "independentReview" : "reassign"))} · ${esc(targetLabel)}</h2><button ${buttonAttrs("cancel-switch", "btn")}>${esc(t("cancel"))}</button></div>
     ${review ? "" : `<p class="muted">${esc(t("switchWarning"))}</p>`}
     ${state.candidatesLoading ? `<p>${tr("检查门禁中…", "Checking gates…")}</p>` : ""}
     ${state.candidateError ? `<p class="status-risk" role="alert">${esc(state.candidateError)}</p>` : ""}
@@ -1303,15 +2152,15 @@ function renderCandidateDrawer(): string {
       <div class="muted">${esc(c.model ?? "CLI")} · ${esc(c.effort ?? "—")}</div>
       <div class="${c.eligible ? "status-ok" : "status-risk"}">${c.eligible ? "✓" : "✕"} ${esc(t(c.eligible ? "eligible" : "rejected"))}${c.recommended ? ` · ${tr("推荐", "Recommended")}` : ""}</div>
       ${c.gate_failures.map((g) => `<small class="gate-reason">${esc(g.gate)} · ${esc(g.reason)}</small>`).join("")}</div>
-      ${!review && c.eligible ? `<button type="button" class="btn btn-sm-pad" data-action="pick-candidate" data-backend="${esc(c.backend)}" aria-pressed="${picked?.backend === c.backend}">${tr("选择", "Select")}</button>` : ""}
+      ${!review && c.eligible ? `<button ${buttonAttrs("pick-candidate")} data-backend="${esc(c.backend)}" aria-pressed="${picked?.backend === c.backend}">${tr("选择", "Select")}</button>` : ""}
       </article>`).join("")}</div>
-    ${review && !state.candidatesLoading && !state.candidateError && !state.candidates.some((c) => c.eligible) ? `<p class="status-risk">${esc(t("noIndependent"))}</p><button type="button" class="btn" data-action="copy-review-diagnostics">${tr("复制排查说明", "Copy review diagnostics")}</button>` : ""}
+    ${review && !state.candidatesLoading && !state.candidateError && !state.candidates.some((c) => c.eligible) ? `<p class="status-risk">${esc(t("noIndependent"))}</p><button ${buttonAttrs("copy-review-diagnostics", "btn")}>${tr("复制排查说明", "Copy review diagnostics")}</button>` : ""}
     ${!review && picked ? `<div class="candidate-form">
       <label>Model<input id="candidate-model" class="input-sm" value="${esc(picked.model ?? "")}"></label>
       <label>Effort<input id="candidate-effort" class="input-sm" value="${esc(picked.effort ?? "")}"></label>
       <label>${esc(t("handoffSummary"))}<input id="candidate-reason" class="input-sm"></label>
       <label>${esc(t("resumePrompt"))}<textarea id="candidate-resume" class="input-sm" rows="2"></textarea></label>
-      <button type="button" class="btn btn-primary" data-action="confirm-switch" data-worker="${esc(name)}" ${isReadOnly() || state.actionInFlight ? "disabled" : ""}>${esc(t("confirmReassign"))}</button>
+      <button ${buttonAttrs("confirm-switch", "btn btn-primary")} data-worker="${esc(name)}" ${isReadOnly() || state.actionInFlight ? "disabled" : ""}>${esc(t("confirmReassign"))}</button>
     </div>` : ""}
   </section></div>`;
 }
@@ -1321,15 +2170,19 @@ function renderBoard(snap: DashboardSnapshot): string {
   const channels = ["main", ...snap.channels.map((c) => c.name).filter((c) => c !== "main"), "*"];
   const query = state.boardSearchQuery.trim().toLowerCase();
   const extra = state.boardLocatedSeq == null ? [] : projectBlackboard(snap).filter((m) => m.seq === state.boardLocatedSeq && !snap.board_tail.some((row) => row.seq === m.seq));
+  const workers = new Map(snap.workers.map((w) => [w.name, w]));
+  const dups = duplicateWorkerDisplayNames(snap.workers, snap.staff_roster);
+  const mentionLabels = buildMentionLabelMap(snap.workers, snap.staff_roster);
   const msgs = [...extra, ...snap.board_tail].sort((a, b) => a.seq - b.seq).filter((m) => {
     if (state.boardChannelFilter !== "*" && state.boardChannelFilter !== m.channel) return false;
     if (state.boardSenderFilter && m.sender !== state.boardSenderFilter) return false;
     if (state.boardTagFilter === "result" && !["done", "review_pass"].includes(m.tag)) return false;
     if (state.boardTagFilter === "alert" && !["blocked", "review_fail", "stall"].includes(m.tag)) return false;
     if (state.boardTagFilter === "brief" && m.tag !== "brief") return false;
-    return !query || `${m.sender} ${m.channel} #${m.seq} ${m.text}`.toLowerCase().includes(query);
+    const senderWorker = workers.get(m.sender);
+    const senderDisplay = senderWorker ? workerDisplayName(senderWorker, snap.staff_roster) : "";
+    return !query || `${m.sender} ${senderDisplay} ${m.channel} #${m.seq} ${m.text}`.toLowerCase().includes(query);
   });
-  const workers = new Map(snap.workers.map((w) => [w.name, w]));
   const online = snap.workers.filter((w) => w.state === "working" || w.state === "waiting").length;
   const readOnly = isReadOnly();
   const disabled = readOnly ? "disabled" : "";
@@ -1337,21 +2190,26 @@ function renderBoard(snap: DashboardSnapshot): string {
   const groups = groupBlackboard(snap);
   const importantCount = groups.risks.length + groups.results.length + groups.briefs.length;
   const staffAvatar = (w: WorkerSummary, size: number) => {
-    const initials = w.name.split(/[-_]+/).filter(Boolean);
-    const mark = (initials.length > 1 ? initials.slice(0, 2).map((part) => part[0]).join("") : w.name.slice(0, 2)).toUpperCase();
-    return `<span class="chat-member-avatar" aria-hidden="true">${renderEmployeeAvatarSvg({ backend: w.backend, model: w.model, name: w.name, role: w.role, size })}<b>${esc(mark)}</b></span>`;
+    const disp = workerDisplayName(w, snap.staff_roster);
+    const initials = disp.replace(/^@/, "").split(/[-_\s]+/).filter(Boolean);
+    const mark = (initials.length > 1 ? initials.slice(0, 2).map((part) => part[0]).join("") : disp.replace(/^@/, "").slice(0, 2)).toUpperCase();
+    return `<span class="chat-member-avatar" aria-hidden="true">${renderEmployeeAvatarSvg({ backend: w.backend, avatar: workerAvatarId(w, snap.staff_roster), model: w.model, name: disp, role: w.role, size })}<b>${esc(mark)}</b></span>`;
   };
-  const senderRail = (name: string, icon: string, heading: string, caption: string, accent: string) =>
-    `<button type="button" class="chat-person" style="--speaker:${esc(accent)}" data-action="filter-board-sender" data-sender="${esc(name)}" aria-pressed="${state.boardSenderFilter === name}" title="${caption}">
+  const senderRail = (name: string, icon: string, heading: string, caption: string, accent: string, titleText?: string) =>
+    `<button type="button" class="chat-person" style="--speaker:${esc(accent)}" data-action="filter-board-sender" data-sender="${esc(name)}" aria-pressed="${state.boardSenderFilter === name}" title="${titleText ?? caption}">
       ${icon}<span class="chat-person-copy"><strong>${heading}</strong><small>${caption}</small></span></button>`;
   const roster = [
-    senderRail("coordinator", renderChatIdentityAvatar("coordinator", 27), boardSenderLabel("coordinator"),
+    senderRail("coordinator", renderChatIdentityAvatar("coordinator", 27), boardSenderLabel("coordinator", snap),
       tr("派发与决策", "Assignments and decisions"), "var(--accent-hi)"),
-    senderRail("user", renderChatIdentityAvatar("user", 27), boardSenderLabel("user"),
+    senderRail("user", renderChatIdentityAvatar("user", 27), boardSenderLabel("user", snap),
       tr("我的发言", "My messages"), "var(--ok)"),
-    ...snap.workers.map((w) => senderRail(w.name, staffAvatar(w, 27), boardSenderLabel(w.name),
-      esc(getLanguage() === "en" ? w.latest_turn?.output_text?.trim().slice(0, 88) || w.latest_event?.title || t(w.state) : formatWorkerActivity(w)),
-      BACKEND_COLORS[w.backend] ?? BACKEND_COLORS.mock!)),
+    ...snap.workers.map((w) => {
+      const heading = esc(workerHeadingLabel(w, snap.staff_roster, dups));
+      const caption = esc(getLanguage() === "en" ? w.latest_turn?.output_text?.trim().slice(0, 88) || w.latest_event?.title || t(w.state) : formatWorkerActivity(w));
+      return senderRail(w.name, staffAvatar(w, 27), heading, caption,
+        BACKEND_COLORS[w.backend] ?? BACKEND_COLORS.mock!,
+        esc(`${workerTitleWithSeat(w, snap.staff_roster)} · ${w.backend}`));
+    }),
   ].join("");
   const list = msgs.map((m, index) => {
     const sender = workers.get(m.sender);
@@ -1363,24 +2221,25 @@ function renderBoard(snap: DashboardSnapshot): string {
     const expanded = state.expandedBoardSeqs.has(m.seq);
     const long = m.text.length > 420 || m.text.split("\n").length > 8;
     const tag = mine && m.sender === "user" && m.tag === "update" ? { label: tr("发言", "Message"), tone: "" } : boardMessageLabel(m.tag);
-    const name = sender ? esc(`@${m.sender}`) : boardSenderLabel(m.sender);
+    const name = sender ? esc(workerHeadingLabel(sender, snap.staff_roster, dups)) : boardSenderLabel(m.sender, snap);
     const accent = mine ? m.sender === "user" ? "var(--ok)" : "var(--accent-hi)" : sender ? BACKEND_COLORS[sender.backend] ?? BACKEND_COLORS.mock! : "var(--tx-3)";
     const speaker = mine ? renderChatIdentityAvatar(m.sender === "user" ? "user" : "coordinator") : sender ? staffAvatar(sender, 34) :
       `<span class="chat-fallback-avatar" aria-hidden="true">${esc(m.sender.slice(0, 2).toUpperCase())}</span>`;
     return `<article class="board-item chat-message ${mine ? "is-user" : system ? "is-system" : "is-employee"}${continues ? " is-continuation" : ""}${state.highlightedSeq === m.seq ? " is-highlight" : ""}" data-seq="${esc(m.seq)}" tabindex="-1" aria-label="${name} · ${tag.label}" style="--speaker:${esc(accent)}">
       ${system ? "" : `<div class="chat-avatar-slot">${continues ? "" : speaker}</div>`}
       <div class="message-main">${continues ? "" : `<div class="board-meta">
-        ${sender ? `<button type="button" class="sender-link" data-action="open-worker-detail" data-worker="${esc(m.sender)}">${name}</button>
+        ${sender ? `<button ${buttonAttrs("open-worker-detail", "sender-link")} data-worker="${esc(m.sender)}" title="${esc(workerTitleWithSeat(sender, snap.staff_roster))}">${name}</button>
           <span class="chat-identity">${esc(roleLabel(sender.role, sender.capability))} · ${esc(sender.backend)}</span>` : `<strong>${name}</strong>`}
         <span class="badge ${tag.tone ? `badge-${tag.tone}` : ""}">${tag.label}</span>
+        ${isBoardRiskResolved(m, snap) ? `<span class="badge badge-resolved">${tr("已解决", "Resolved")}</span>` : ""}
         ${state.boardChannelFilter === "*" ? `<span class="badge">#${esc(m.channel)}</span>` : ""}
       </div>`}
       ${extra.some((item) => item.seq === m.seq) ? `<span class="chat-archived-source">${tr("从黑板定位 · 不在近期聊天窗口内", "From the coordination board · Outside the recent chat window")}</span>` : ""}
-      <div class="board-text md-body">${renderMarkdown(long && !expanded ? `${m.text.split("\n").slice(0, 8).join("\n").slice(0, 420)}…` : m.text)}</div>
-      ${long ? `<button type="button" class="link-btn" data-action="toggle-board-more" data-seq="${esc(m.seq)}">${expanded ? tr("收起", "Collapse") : tr("展开全文", "Read more")}</button>` : ""}
+      <div class="board-text md-body">${renderMarkdown(long && !expanded ? `${m.text.split("\n").slice(0, 8).join("\n").slice(0, 420)}…` : m.text, { mentionLabels })}</div>
+      ${long ? `<button ${buttonAttrs("toggle-board-more", "link-btn")} data-seq="${esc(m.seq)}">${expanded ? tr("收起", "Collapse") : tr("展开全文", "Read more")}</button>` : ""}
       <footer class="message-foot"><time>${esc(fmtTime(m.created_at))}</time><span>#${esc(m.seq)}</span>
         ${readOnly || system ? "" : `<button class="link-btn" type="button" data-action="quote-seq" data-seq="${esc(m.seq)}">${tr("引用", "Quote")}</button>`}
-        ${sendToChat ? `<button type="button" class="link-btn" data-action="send-to-chat" data-seq="${esc(m.seq)}">${esc(t("backToChat"))}</button>` : ""}</footer></div>
+        ${sendToChat ? `<button ${buttonAttrs("send-to-chat", "link-btn")} data-seq="${esc(m.seq)}">${esc(t("backToChat"))}</button>` : ""}</footer></div>
     </article>`;
   }).join("");
   return `<div class="group-chat-grid${state.blackboardOpen ? " has-blackboard" : ""}">
@@ -1388,12 +2247,12 @@ function renderBoard(snap: DashboardSnapshot): string {
       <header class="board-toolbar">
         <select id="board-channel-select" class="select-sm" aria-label="${esc(t("channel"))}">${channels.map((c) => `<option value="${esc(c)}" ${c === state.boardChannelFilter ? "selected" : ""}>${c === "*" ? esc(t("all")) : `# ${esc(c)}`}</option>`).join("")}</select>
         <span class="board-online"><i></i>${esc(online)} ${esc(t("online"))}</span>
-        <div class="board-tools"><button type="button" class="btn btn-icon" data-action="toggle-board-search" aria-label="${esc(t("searchMessages"))}" aria-expanded="${state.boardSearchOpen}">⌕</button>
-        <button type="button" class="btn btn-icon" data-action="toggle-board-filters" aria-label="${tr("标签筛选", "Filter by tag")}" aria-expanded="${state.boardFiltersOpen}">☷</button>
-        <button type="button" class="blackboard-toggle btn" data-action="toggle-blackboard" aria-controls="coordination-board" aria-expanded="${state.blackboardOpen}"><span aria-hidden="true">▤</span> ${tr("协作黑板", "Board")} <b>${esc(importantCount)}</b></button></div>
+        <div class="board-tools"><button ${buttonAttrs("toggle-board-search", "btn btn-icon")} aria-label="${esc(t("searchMessages"))}" aria-expanded="${state.boardSearchOpen}">⌕</button>
+        <button ${buttonAttrs("toggle-board-filters", "btn btn-icon")} aria-label="${tr("标签筛选", "Filter by tag")}" aria-expanded="${state.boardFiltersOpen}">☷</button>
+        <button ${buttonAttrs("toggle-blackboard", "blackboard-toggle btn")} aria-controls="coordination-board" aria-expanded="${state.blackboardOpen}"><span aria-hidden="true">▤</span> ${tr("协作黑板", "Board")} <b>${esc(importantCount)}</b></button></div>
       </header>
       <div class="chat-people" aria-label="${tr("按发言人筛选", "Filter by speaker")}">${roster}</div>
-      ${state.boardSenderFilter ? `<div class="chat-filter-notice"><span>${tr("仅看", "Only")} ${boardSenderLabel(state.boardSenderFilter)}</span><button type="button" class="link-btn" data-action="filter-board-sender">${tr("显示全部发言", "Show all speakers")}</button></div>` : ""}
+      ${state.boardSenderFilter ? `<div class="chat-filter-notice"><span>${tr("仅看", "Only")} ${boardSenderLabel(state.boardSenderFilter, snap)}</span><button ${buttonAttrs("filter-board-sender", "link-btn")}>${tr("显示全部发言", "Show all speakers")}</button></div>` : ""}
       ${state.boardSearchOpen || state.boardFiltersOpen ? `<div class="board-filter-bar">
         ${state.boardSearchOpen ? `<input id="board-search-input" class="input-sm board-search-input" autocomplete="off" aria-label="${esc(t("searchMessages"))}" placeholder="${esc(t("searchMessages"))}" value="${esc(state.boardSearchQuery)}">` : ""}
         ${state.boardFiltersOpen ? `<select id="board-tags" class="select-sm" aria-label="${tr("标签", "Tags")}">${([["all",esc(t("all"))],["result",tr("结论","Results")],["alert",esc(t("risk"))],["brief",tr("派发","Dispatch")]] as const).map(([id, label]) => `<option value="${id}" ${id === state.boardTagFilter ? "selected" : ""}>${label}</option>`).join("")}</select>` : ""}
@@ -1403,9 +2262,9 @@ function renderBoard(snap: DashboardSnapshot): string {
         <div class="segmented composer-modes" data-silent="${state.silentPost}" role="group" aria-label="${tr("发送方式", "Posting mode")}">${([["silent",true],["notify",false]] as const).map(([label, silent]) => `<button type="button" aria-pressed="${state.silentPost === silent}" data-action="set-post-mode" data-silent="${silent}" ${disabled}>${esc(t(label))}</button>`).join("")}</div>
         <div id="mention-popover" class="mention-popover hidden" role="listbox"></div>
         <div class="composer">
-          <button type="button" class="btn btn-icon" data-action="insert-at" ${disabled}>@</button>
+          <button ${buttonAttrs("insert-at", "btn btn-icon")} ${disabled}>@</button>
           <textarea id="board-input" class="input-sm composer-textarea" rows="1" ${disabled} placeholder="${esc(t(readOnly ? "readonly" : "messagePlaceholder"))}"></textarea>
-          <button type="button" class="btn btn-primary send-btn" data-action="post-board" ${disabled}>${esc(t("send"))}</button>
+          <button ${buttonAttrs("post-board", "btn btn-primary send-btn")} ${disabled}>${esc(t("send"))}</button>
         </div>
       </div>
     </section>
@@ -1419,25 +2278,46 @@ function renderFlow(snap: DashboardSnapshot): string {
   const goal = snap.plan?.goal.line || snap.team?.goal;
   return `<div class="tab-scroll-pane flow-pane">
     <nav class="segmented flow-tabs" aria-label="${esc(t("flow"))}">${sections.map(([section, label]) => `<button type="button" data-action="set-flow-section" data-section="${section}" aria-pressed="${state.flowSection === section}">${label}</button>`).join("")}</nav>
-    ${state.flowSection === "graph" ? renderGraph(snap) : state.flowSection === "timeline" ? renderFlowTimeline(snap) : renderDeliverablesPanel(snap, isReadOnly())}
+    ${state.flowSection === "graph" ? renderGraph(snap) : state.flowSection === "timeline" ? renderFlowTimeline(snap, state.timeline, isReadOnly()) : renderDeliverablesPanel(snap, isReadOnly())}
     ${snap.plan || goal ? `<details class="flow-goal"><summary><strong>${tr("任务目标与分解", "Objective and plan")}</strong>${goal ? `<span>${esc(goal)}</span>` : ""}</summary>
       ${snap.plan ? renderOkrPanel(snap) : ""}</details>` : ""}</div>`;
 }
 
-function renderFlowTimeline(snap: DashboardSnapshot): string {
-  const graph = snap.dispatch_graph;
-  const workersByName = new Map(snap.workers.map((worker) => [worker.name, worker]));
-  const timelineRows = [...(graph?.timeline ?? [])].reverse().slice(0, 40).map((ev) => {
-    const worker = workersByName.get(ev.from_node) ?? workersByName.get(ev.to_node);
-    return `<div class="graph-timeline-row">
-      ${worker ? renderEmployeeAvatarSvg({ backend: worker.backend, model: worker.model, name: worker.name, role: worker.role, size: 23 }) : ""}
-      <span class="badge ${edgeKindCssClass(ev.kind)}">${getLanguage() === "en" ? esc(ev.kind.replaceAll("_", " ")) : esc(graphEdgeKindLabel(ev.kind))}</span>
-      <span class="mono"><strong>${esc(ev.from_node)}</strong> → <strong>${esc(ev.to_node)}</strong></span>
-      ${ev.label ? `<span class="muted">${esc(ev.label)}</span>` : ""}
-      <span class="graph-timeline-meta">${ev.seq ? `<button type="button" class="md-seq-ref" data-action="scroll-seq" data-seq="${ev.seq}">#${ev.seq}</button>` : ""}
-      <time class="muted">${esc(fmtTime(ev.created_at))}</time></span></div>`;
-  }).join("");
-  return `<section class="panel-card timeline-panel"><h2 class="section-title">${esc(t("timeline"))}</h2><div class="graph-timeline-list">${timelineRows || esc(t("noRecords"))}</div></section>`;
+function stopTimelineReplay(): void {
+  if (timelineReplayTimer !== null) window.clearInterval(timelineReplayTimer);
+  timelineReplayTimer = null;
+  state.timeline.playing = false;
+  state.timeline.replayCount = null;
+}
+
+function timelineSelection() {
+  return selectTimelineEvents(state.snapshot?.dispatch_graph?.timeline ?? [], state.timeline).selected;
+}
+
+function scrollToTimelineEvent(id: number, focus = false): void {
+  window.requestAnimationFrame(() => {
+    const row = document.querySelector<HTMLElement>(`[data-timeline-event="${id}"]`);
+    if (focus) row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: focus ? "center" : "nearest", inline: "nearest" });
+  });
+}
+
+function advanceTimelineReplay(): void {
+  if (state.activeTab !== "graph" || state.flowSection !== "timeline" || currentSurface() !== "workbench") {
+    stopTimelineReplay();
+    return;
+  }
+  const selected = timelineSelection();
+  const next = (state.timeline.replayCount ?? 0) + 1;
+  if (next >= selected.length) {
+    stopTimelineReplay();
+    state.timeline.highlightedId = selected.at(-1)?.event.id ?? null;
+  } else {
+    state.timeline.replayCount = next;
+  }
+  render();
+  const id = selected[Math.min(next, selected.length) - 1]?.event.id;
+  if (id !== undefined) scrollToTimelineEvent(id);
 }
 
 function stopGraphReplay(exit = false): void {
@@ -1464,6 +2344,178 @@ function advanceGraphReplay(): void {
   renderGraphControlChange();
 }
 
+function buildGraphEntryTags(
+  snap: DashboardSnapshot,
+  graph: NonNullable<DashboardSnapshot["dispatch_graph"]>,
+  replaying: boolean,
+): GraphEntryTag[] {
+  const tags: GraphEntryTag[] = [];
+  if (!snap.swarm) return tags;
+  if (replaying) {
+    tags.push({
+      id: "entry-mode",
+      label: "REPLAY",
+      detail: getLanguage() === "en" ? "Event replay mode" : "事件回放模式",
+      tone: "light",
+    });
+  } else if (graph.backfilled) {
+    tags.push({
+      id: "entry-mode",
+      label: "HISTORY",
+      detail: getLanguage() === "en" ? "Reconstructed from history" : "历史轨迹重建",
+      tone: "dark",
+    });
+  } else if (snap.swarm.status === "done") {
+    tags.push({
+      id: "entry-mode",
+      label: "DONE",
+      detail: snap.swarm.title,
+      tone: "light",
+    });
+  } else {
+    tags.push({
+      id: "entry-mode",
+      label: "ON START",
+      detail: snap.swarm.title,
+      tone: "light",
+    });
+  }
+
+  const goalLine = snap.plan?.goal.line || snap.swarm.title;
+  if (goalLine) {
+    tags.push({
+      id: "entry-task",
+      label: "TASK",
+      detail: goalLine,
+      tone: "dark",
+    });
+  }
+
+  const policy = snap.dispatch_policy;
+  if (policy) {
+    const customLayerOverrides = policy.layers
+      .filter((l) => l.layer !== "builtin")
+      .reduce((sum, l) => sum + l.override_count, 0);
+    if (customLayerOverrides > 0 || policy.topology.length > 0) {
+      tags.push({
+        id: "entry-policy",
+        label: "POLICY",
+        detail: `${customLayerOverrides} overrides · ${policy.topology.length} links`,
+        tone: "light",
+      });
+    }
+  }
+
+  if (snap.swarm.base_branch) {
+    tags.push({
+      id: "entry-branch",
+      label: snap.swarm.base_branch.toUpperCase(),
+      detail: `base: ${snap.swarm.base_branch}`,
+      tone: "dark",
+    });
+  }
+  return tags;
+}
+
+function buildGraphWorkerActivities(
+  snap: DashboardSnapshot,
+  replaying: boolean,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (replaying) return out;
+  for (const w of snap.workers) {
+    if (w.state !== "working" || !w.latest_event) continue;
+    const label = w.latest_event.kind === "tool_call" && w.latest_event.title
+      ? w.latest_event.title
+      : formatWorkerActivity(w);
+    if (label) out.set(w.name, label);
+  }
+  return out;
+}
+
+function computeGraphStageProgress(
+  snap: DashboardSnapshot,
+  graph: NonNullable<DashboardSnapshot["dispatch_graph"]>,
+  source: NonNullable<DashboardSnapshot["dispatch_graph"]>,
+  replaying: boolean,
+): { label: string; pct: number } {
+  const total = source.timeline.length;
+  if (replaying) {
+    const pct = total > 0 ? Math.round((graph.timeline.length / total) * 100) : 0;
+    return { label: `REPLAY ${graph.timeline.length}/${total}`, pct };
+  }
+  const s = source.summary;
+  const activeCount = snap.workers.filter((w) => w.state === "working").length;
+  if (s.worker_count === 0) {
+    return { label: tr("01 调度就绪", "01 READY"), pct: 0 };
+  }
+  if (
+    snap.swarm?.status === "done" ||
+    (s.merge_count > 0 && activeCount === 0 && s.pending_review_count === 0 && s.review_fail_count === 0)
+  ) {
+    return { label: tr("03 验收集结", "03 CONVERGED"), pct: 100 };
+  }
+  const convergedCount = graph.nodes.filter(
+    (n) => n.kind === "worker" && (n.state === "merged" || n.review_status === "pass" || n.state === "completed"),
+  ).length;
+  const pct = Math.min(100, Math.round((convergedCount / Math.max(1, s.worker_count)) * 100));
+  if (activeCount > 0) {
+    return { label: tr("02 并行执行", "02 EXECUTING"), pct };
+  }
+  if (s.pending_review_count > 0 || s.review_pass_count > 0 || s.review_fail_count > 0) {
+    return { label: tr("03 审校收敛", "03 VERIFYING"), pct };
+  }
+  return { label: tr("01 派发协同", "01 DISPATCHED"), pct };
+}
+
+function renderGraphEventTickerHtml(
+  graph: NonNullable<DashboardSnapshot["dispatch_graph"]>,
+  snap: DashboardSnapshot,
+  replaying: boolean,
+  total: number,
+): string {
+  const recent = graph.timeline.slice(-3);
+  if (recent.length === 0) {
+    const emptyMsg = replaying
+      ? tr("回放起点 · 拖动进度条或点击「下一步」演进真实事件脉络", "Replay start · scrub or click Step to step through events")
+      : tr("暂无派发与协同事件记录", "No dispatch or collaboration events recorded yet");
+    return `<div class="graph-event-ticker is-empty" aria-label="${tr("近期事件带", "Recent events")}"><span class="muted">${emptyMsg}</span></div>`;
+  }
+  const workersByName = new Map(snap.workers.map((w) => [w.name, w]));
+  const rowsHtml = recent
+    .map((ev) => {
+      const actorWorker = workersByName.get(ev.from_node) ?? workersByName.get(ev.to_node);
+      const actorColor = actorWorker?.backend ? BACKEND_COLORS[actorWorker.backend] ?? "var(--info)" : "var(--tx-1)";
+      const kindLabel = getLanguage() === "en" ? ev.kind.replaceAll("_", " ") : graphEdgeKindLabel(ev.kind);
+      const fromLabel = actorDisplayName(ev.from_node, snap);
+      const toLabel = actorDisplayName(ev.to_node, snap);
+      const routeText = `${fromLabel} → ${toLabel}`;
+      const msgText = ev.label ? `${routeText} · ${ev.label}` : routeText;
+      const edgeId = `actual::${ev.from_node}::${ev.to_node}::${ev.kind}`;
+      const hasEdge = graph.edges.some((e) => e.id === edgeId);
+      return `<div class="graph-ticker-row">
+        <time class="graph-ticker-time">${esc(fmtTime(ev.created_at))}</time>
+        <span class="graph-ticker-kind badge ${edgeKindCssClass(ev.kind)}">${esc(kindLabel)}</span>
+        <span class="graph-ticker-msg" title="${esc(msgText)}">
+          <strong style="color:${esc(actorColor)}">${esc(fromLabel)}</strong>
+          <span class="graph-ticker-arrow">→</span>
+          <span>${esc(toLabel)}</span>
+          ${ev.label ? `<span class="graph-ticker-note">· ${esc(ev.label)}</span>` : ""}
+        </span>
+        <span class="graph-ticker-meta">
+          ${ev.seq ? `<button ${buttonAttrs("scroll-seq", "md-seq-ref")} data-seq="${esc(ev.seq)}">#${esc(ev.seq)} ↗</button>`
+            : hasEdge ? `<button ${buttonAttrs("select-graph-edge", "link-btn graph-ticker-edge-btn")} data-edge-id="${esc(edgeId)}">${tr("定位", "Focus")}</button>`
+            : `<span class="muted">-</span>`}
+        </span>
+      </div>`;
+    })
+    .join("");
+  return `<div class="graph-event-ticker" aria-label="${tr("近期事件带", "Recent events")}">
+    <div class="graph-ticker-rows">${rowsHtml}</div>
+    ${total > 3 ? `<div class="graph-ticker-foot"><span class="muted">${tr(`最近 ${recent.length} / ${total} 条真实轨迹`, `Latest ${recent.length} of ${total} events`)}</span><button ${buttonAttrs("set-flow-section", "link-btn")} data-section="timeline">${tr("完整时间线 ›", "Full timeline ›")}</button></div>` : ""}
+  </div>`;
+}
+
 function computeGraphCanvasRender(snap: DashboardSnapshot) {
   const source = snap.dispatch_graph!;
   const replaying = state.graphReplayCount !== null;
@@ -1485,39 +2537,48 @@ function computeGraphCanvasRender(snap: DashboardSnapshot) {
     !selectedNode && state.selectedGraphEdgeId
       ? graph.edges.find((e) => e.id === state.selectedGraphEdgeId && (mode === "all" || e.mode === mode)) ?? null
       : null;
-  return { source, replaying, graph, event, running, liveEdges, mode, selectedNode, selectedEdge };
+  const entryTags = buildGraphEntryTags(snap, graph, replaying);
+  const workerActivities = buildGraphWorkerActivities(snap, replaying);
+  const animated = !isGraphMotionReduced();
+  return { source, replaying, graph, event, running, liveEdges, mode, selectedNode, selectedEdge, entryTags, workerActivities, animated };
 }
 
 function renderGraph(snap: DashboardSnapshot): string {
   if (!snap.dispatch_graph) return `<div class="panel-card muted">${tr("暂无协同记录。", "No collaboration recorded yet.")}</div>`;
-  const { source, replaying, graph, event, running, liveEdges, mode, selectedNode, selectedEdge } = computeGraphCanvasRender(snap);
+  const { source, replaying, graph, event, running, liveEdges, mode, selectedNode, selectedEdge, entryTags, workerActivities, animated } = computeGraphCanvasRender(snap);
   const s = source.summary;
   const filterBtn = (filterMode: GraphFilterMode, label: string) =>
     `<button type="button" class="filter-pill ${state.graphFilterMode === filterMode ? "active" : ""}" data-action="set-graph-filter" data-graph-filter="${filterMode}" aria-pressed="${state.graphFilterMode === filterMode}">${label}</button>`;
+  const densityBtn = (density: GraphDensityMode, label: string) =>
+    `<button type="button" class="filter-pill ${state.graphDensityMode === density ? "active" : ""}" data-action="set-graph-density" data-graph-density="${density}" aria-pressed="${state.graphDensityMode === density}">${label}</button>`;
 
   let inspectorHtml = "";
   if (selectedNode) {
-    const inEdges = graph.edges.filter((e) => e.to === selectedNode.id);
-    const outEdges = graph.edges.filter((e) => e.from === selectedNode.id);
-    const formatEdgeChip = (e: typeof graph.edges[number], dir: "in" | "out") =>
-      `<button type="button" class="graph-io-chip badge ${edgeKindCssClass(e.kind)}" data-action="select-graph-edge" data-edge-id="${esc(e.id)}">${dir === "in" ? `${esc(e.from)} →` : `→ ${esc(e.to)}`} · ${esc(graphEdgeKindLabel(e.kind))}${e.mode === "planned" ? " (规划)" : ""}</button>`;
-    inspectorHtml = `<div class="panel-card graph-inspector">
+    const inEdges = graph.edges.filter((e) => e.to === selectedNode.id && (mode === "all" || e.mode === mode));
+    const outEdges = graph.edges.filter((e) => e.from === selectedNode.id && (mode === "all" || e.mode === mode));
+    const formatEdgeChip = (e: typeof graph.edges[number], dir: "in" | "out") => {
+      const peerLabel = dir === "in" ? actorDisplayName(e.from, snap) : actorDisplayName(e.to, snap);
+      return `<button type="button" class="graph-io-chip badge ${edgeKindCssClass(e.kind)}" data-action="select-graph-edge" data-edge-id="${esc(e.id)}">${dir === "in" ? `${esc(peerLabel)} →` : `→ ${esc(peerLabel)}`} · ${esc(graphEdgeKindLabel(e.kind))}${e.mode === "planned" ? " (规划)" : ""}</button>`;
+    };
+    const selectedLabel = selectedNode.kind === "worker" ? actorDisplayName(selectedNode.id, snap) : selectedNode.label;
+    inspectorHtml = `<aside class="graph-inspector" aria-label="${tr("节点详情检查器", "Node inspector")}">
       <div class="section-head">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <strong>${esc(selectedNode.label)}</strong>
+        <div class="graph-inspector-title">
+          <strong>${esc(selectedLabel)}</strong>
+          ${selectedNode.kind === "worker" && selectedLabel !== `@${selectedNode.id}` ? `<span class="badge">@${esc(selectedNode.id)}</span>` : ""}
           <span class="badge">${esc(selectedNode.kind)} · ${esc(selectedNode.state)}</span>
           ${selectedNode.policy_source ? `<span class="layer-pill ${policyLayerBadgeClass(selectedNode.policy_source)}">${esc(policyLayerLabel(selectedNode.policy_source))}</span>` : ""}
         </div>
-        <div style="display:flex;align-items:center;gap:6px;">
+        <div class="graph-inspector-actions">
           ${
             selectedNode.kind === "worker"
-              ? `<button type="button" class="btn btn-primary btn-sm-pad" data-action="jump-worker" data-worker="${esc(selectedNode.id)}">${tr("跳转会话 ↗", "Open session ↗")}</button>`
+              ? `<button ${buttonAttrs("jump-worker", "btn btn-primary btn-sm-pad")} data-worker="${esc(selectedNode.id)}">${tr("跳转会话 ↗", "Open session ↗")}</button>`
               : ""
           }
-          <button type="button" class="btn btn-sm-pad" data-action="graph-clear-selection" aria-label="${tr("关闭检查器", "Close inspector")}">×</button>
+          <button ${buttonAttrs("graph-clear-selection")} aria-label="${tr("关闭检查器", "Close inspector")}">×</button>
         </div>
       </div>
-      <div class="kv-grid" style="margin-bottom:8px;">
+      <div class="kv-grid">
         <div class="kv-cell"><span class="kv-label">${tr("调度身份:", "Identity:")}</span><span class="kv-val">${esc(selectedNode.identity_id || "-")}</span></div>
         <div class="kv-cell"><span class="kv-label">${tr("后端/模型:", "Backend / model:")}</span><span class="kv-val">${esc(selectedNode.backend || "-")}${selectedNode.model ? ` / ${esc(selectedNode.model)}` : ""}</span></div>
         <div class="kv-cell"><span class="kv-label">${tr("工作区:", "Workspace:")}</span><span class="kv-val">${esc(selectedNode.worktree_branch || selectedNode.workspace_mode || "-")}</span></div>
@@ -1527,27 +2588,27 @@ function renderGraph(snap: DashboardSnapshot): string {
         <div><span class="muted">${tr("入边", "Inbound")} (${inEdges.length}):</span> ${inEdges.length > 0 ? inEdges.map((e) => formatEdgeChip(e, "in")).join(" ") : `<span class="muted">${tr("无", "None")}</span>`}</div>
         <div><span class="muted">${tr("出边", "Outbound")} (${outEdges.length}):</span> ${outEdges.length > 0 ? outEdges.map((e) => formatEdgeChip(e, "out")).join(" ") : `<span class="muted">${tr("无", "None")}</span>`}</div>
       </div>
-    </div>`;
+    </aside>`;
   } else if (selectedEdge) {
-    inspectorHtml = `<div class="panel-card graph-inspector">
+    inspectorHtml = `<aside class="graph-inspector" aria-label="${tr("连线详情检查器", "Edge inspector")}">
       <div class="section-head">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <strong><button type="button" class="link-btn graph-node-jump" data-action="select-graph-node" data-node-id="${esc(selectedEdge.from)}">${esc(selectedEdge.from)}</button> → <button type="button" class="link-btn graph-node-jump" data-action="select-graph-node" data-node-id="${esc(selectedEdge.to)}">${esc(selectedEdge.to)}</button></strong>
+        <div class="graph-inspector-title">
+          <strong><button ${buttonAttrs("select-graph-node", "link-btn graph-node-jump")} data-node-id="${esc(selectedEdge.from)}">${esc(actorDisplayName(selectedEdge.from, snap))}</button> → <button ${buttonAttrs("select-graph-node", "link-btn graph-node-jump")} data-node-id="${esc(selectedEdge.to)}">${esc(actorDisplayName(selectedEdge.to, snap))}</button></strong>
           <span class="badge ${edgeKindCssClass(selectedEdge.kind)}">${esc(graphEdgeKindLabel(selectedEdge.kind))}</span>
           <span class="badge">${selectedEdge.mode === "planned" ? tr("预规划连线", "Planned") : `${tr("实际发生", "Actual")} ×${selectedEdge.count}`}</span>
           ${selectedEdge.source_layer ? `<span class="layer-pill ${policyLayerBadgeClass(selectedEdge.source_layer)}">${esc(policyLayerShortLabel(selectedEdge.source_layer))}</span>` : ""}
         </div>
-        <div style="display:flex;align-items:center;gap:6px;">
+        <div class="graph-inspector-actions">
           ${
             selectedEdge.seq
-              ? `<button type="button" class="btn btn-primary btn-sm-pad" data-action="scroll-seq" data-seq="${selectedEdge.seq}">${tr(`定位群聊 #${selectedEdge.seq} ↗`, `Locate #${selectedEdge.seq} ↗`)}</button>`
+              ? `<button ${buttonAttrs("scroll-seq", "btn btn-primary btn-sm-pad")} data-seq="${selectedEdge.seq}">${tr(`定位群聊 #${selectedEdge.seq} ↗`, `Locate #${selectedEdge.seq} ↗`)}</button>`
               : ""
           }
-          <button type="button" class="btn btn-sm-pad" data-action="graph-clear-selection" aria-label="${tr("关闭检查器", "Close inspector")}">×</button>
+          <button ${buttonAttrs("graph-clear-selection")} aria-label="${tr("关闭检查器", "Close inspector")}">×</button>
         </div>
       </div>
-      <div class="muted">${esc(selectedEdge.label || tr("无附加说明", "No additional notes"))}${selectedEdge.created_at ? ` · ${fmtTime(selectedEdge.created_at)}` : ""}</div>
-    </div>`;
+      <div class="muted graph-inspector-note">${esc(selectedEdge.label || tr("无附加说明", "No additional notes"))}${selectedEdge.created_at ? ` · ${fmtTime(selectedEdge.created_at)}` : ""}</div>
+    </aside>`;
   }
 
   const total = source.timeline.length;
@@ -1555,27 +2616,39 @@ function renderGraph(snap: DashboardSnapshot): string {
   const status = replaying ? tr("事件回放", "Event replay") : source.backfilled ? tr("历史重建", "Reconstructed history")
     : isReadOnly() ? tr("历史记录", "Recorded history") : tr("实时更新", "Live updates");
   const focusChipLabel = selectedNode
-    ? tr(`聚焦 ${selectedNode.id === "coordinator" ? "主会话" : `@${selectedNode.label}`}`, `Focus ${selectedNode.label}`)
+    ? (getLanguage() === "en"
+        ? `Focus ${selectedNode.kind === "worker" ? actorDisplayName(selectedNode.id, snap) : selectedNode.label}`
+        : `聚焦 ${selectedNode.kind === "worker" ? actorDisplayName(selectedNode.id, snap) : selectedNode.id === "coordinator" ? "主会话" : selectedNode.label}`)
     : selectedEdge
-      ? tr(`聚焦 ${selectedEdge.from} → ${selectedEdge.to}`, `Focus ${selectedEdge.from} → ${selectedEdge.to}`)
+      ? (getLanguage() === "en"
+          ? `Focus ${actorDisplayName(selectedEdge.from, snap)} → ${actorDisplayName(selectedEdge.to, snap)}`
+          : `聚焦 ${actorDisplayName(selectedEdge.from, snap)} → ${actorDisplayName(selectedEdge.to, snap)}`)
       : "";
   const zoomPct = Math.round(state.graphZoom * 100);
+  const stageProgress = computeGraphStageProgress(snap, graph, source, replaying);
 
   return `<section class="flow-graph">
     <div class="panel-card graph-stage-card">
       <header class="graph-command-bar">
-        <div><span class="graph-caption">${tr("本轮调度记录", "DISPATCH TELEMETRY")}</span><h2>${tr("协同脉络", "Collaboration")}</h2></div>
-        <span class="graph-source${status === tr("实时更新", "Live updates") && activeCount ? " is-live" : ""}"><i></i>${status}</span>
-      </header>
-      <div class="graph-controls">
-        ${replaying ? `<div class="graph-replay-label">${tr("事件回放", "Replay")} <b>${graph.timeline.length} / ${total}</b></div>`
-          : `<div class="filter-pills" role="group" aria-label="${tr("显示连线", "Show connections")}">
-            ${filterBtn("actual", tr("实际", "Actual"))}${filterBtn("all", tr("叠加", "Overlay"))}${filterBtn("planned", tr("规划", "Planned"))}</div>`}
-        <div class="graph-player">
-          ${total ? `<button type="button" class="btn btn-sm-pad" data-action="graph-replay">${graphReplayTimer !== null ? tr("Ⅱ 暂停", "Ⅱ Pause") : replaying && graph.timeline.length < total ? tr("▷ 继续", "▷ Resume") : tr("▷ 回放", "▷ Replay")}</button>` : ""}
-          ${replaying ? `<button type="button" class="btn btn-sm-pad" data-action="graph-step" ${graph.timeline.length >= total ? "disabled" : ""}>${tr("下一步", "Step")}</button><button type="button" class="btn btn-sm-pad" data-action="graph-replay-exit">${tr("退出", "Exit")}</button>` : ""}
+        <div class="graph-title-wrap">
+          <span class="graph-caption">${tr("DISPATCH NEURAL MESH · 本轮调度脉络", "DISPATCH NEURAL MESH")}</span>
+          <div class="graph-title-row">
+            <h2>${tr("协同脉络", "Collaboration")}</h2>
+            <span class="graph-source${status === tr("实时更新", "Live updates") && activeCount ? " is-live" : ""}"><i></i>${status}</span>
+          </div>
         </div>
-      </div>
+        <div class="graph-controls">
+          ${replaying ? `<div class="graph-replay-label">${tr("事件回放", "Replay")} <b>${graph.timeline.length} / ${total}</b></div>`
+            : `<div class="filter-pills" role="group" aria-label="${tr("显示连线", "Show connections")}">
+              ${filterBtn("actual", tr("实际", "Actual"))}${filterBtn("all", tr("叠加", "Overlay"))}${filterBtn("planned", tr("规划", "Planned"))}</div>
+              <div class="filter-pills graph-density-pills" role="group" aria-label="${tr("节点密度", "Node density")}">
+              ${densityBtn("auto", tr("自动", "Auto"))}${densityBtn("card", tr("卡片", "Cards"))}${densityBtn("pill", tr("胶囊", "Pills"))}</div>`}
+          <div class="graph-player">
+            ${total ? `<button ${buttonAttrs("graph-replay")}>${graphReplayTimer !== null ? tr("Ⅱ 暂停", "Ⅱ Pause") : replaying && graph.timeline.length < total ? tr("▷ 继续", "▷ Resume") : tr("▷ 回放", "▷ Replay")}</button>` : ""}
+            ${replaying ? `<button ${buttonAttrs("graph-step")} ${graph.timeline.length >= total ? "disabled" : ""}>${tr("下一步", "Step")}</button><button ${buttonAttrs("graph-replay-exit")}>${tr("退出", "Exit")}</button>` : ""}
+          </div>
+        </div>
+      </header>
       <div class="graph-hud-strip" aria-label="${replaying ? tr("回放遥测条", "Replay telemetry") : tr("本轮概况", "Wave overview")}">
         ${
           replaying
@@ -1583,7 +2656,7 @@ function renderGraph(snap: DashboardSnapshot): string {
                 ${
                   event
                     ? `<span class="badge ${edgeKindCssClass(event.kind)}">${getLanguage() === "en" ? esc(event.kind.replaceAll("_", " ")) : esc(graphEdgeKindLabel(event.kind))}</span>
-                      <span class="graph-event-route">${esc(boardSenderLabel(event.from_node))} → ${esc(boardSenderLabel(event.to_node))}</span>
+                      <span class="graph-event-route">${esc(actorDisplayName(event.from_node, snap))} → ${esc(actorDisplayName(event.to_node, snap))}</span>
                       ${event.seq ? `<button class="md-seq-ref" type="button" data-action="scroll-seq" data-seq="${esc(event.seq)}">#${esc(event.seq)} ↗</button>` : ""}
                       <time class="muted">${esc(fmtTime(event.created_at))}</time>`
                     : `<span class="muted">${tr("从本轮第一条记录开始", "Starting at the first recorded event")}</span>`
@@ -1592,55 +2665,72 @@ function renderGraph(snap: DashboardSnapshot): string {
               <div class="graph-hud-scrubber">
                 <input type="range" class="graph-replay-range" data-graph-scrub min="0" max="${total}" value="${graph.timeline.length}" aria-label="${tr("拖动回放进度", "Scrub replay progress")}" />
                 <span class="graph-scrub-count">${graph.timeline.length} / ${total}</span>
+                <div class="graph-progress-track" aria-hidden="true"><div class="graph-progress-fill" style="width:${stageProgress.pct}%"></div></div>
               </div>`
             : `<div class="graph-hud-kpis">
-                <span><b>${s.worker_count}</b><i>${tr("成员", "Members")}</i></span>
-                <span class="${activeCount > 0 ? "is-active" : ""}"><b>${activeCount}</b><i>${tr("执行中", "Running")}</i></span>
-                <span><b>${total}</b><i>${tr("记录", "Events")}</i></span>
+                <span class="kpi-cell ${activeCount > 0 ? "is-active" : ""}"><b>${activeCount}</b><i>${tr("ACTIVE 执行中", "ACTIVE")}</i></span>
+                <span class="kpi-cell ${s.pending_review_count > 0 ? "is-warn" : ""}"><b>${s.pending_review_count}</b><i>${tr("待审 REVIEW", "REVIEW")}</i></span>
+                <span class="kpi-cell"><b>${s.worker_count}</b><i>${tr("成员 AGENTS", "AGENTS")}</i></span>
+                <span class="kpi-cell"><b>${total}</b><i>${tr("记录 EVENTS", "EVENTS")}</i></span>
+                <span class="kpi-cell ${s.review_pass_count > 0 ? "is-ok" : ""}"><b>${s.review_pass_count}</b><i>${tr("通过 PASS", "PASS")}</i></span>
+                ${s.review_fail_count > 0 ? `<span class="kpi-cell is-err"><b>${s.review_fail_count}</b><i>${tr("打回 FAIL", "FAIL")}</i></span>` : ""}
+                <span class="kpi-cell ${s.merge_count > 0 ? "is-ok" : ""}"><b>${s.merge_count}</b><i>${tr("合并 MERGED", "MERGED")}</i></span>
               </div>
-              <span class="graph-hud-sep" aria-hidden="true"></span>
-              <div class="graph-hud-pills">
-                <span><i class="dot" style="background:var(--ok);"></i>${tr("通过", "Accepted")} <b>${s.review_pass_count}</b></span>
-                <span><i class="dot" style="background:var(--info);"></i>${tr("待审", "Pending")} <b>${s.pending_review_count}</b></span>
-                <span><i class="dot" style="background:var(--err);"></i>${tr("打回", "Returned")} <b>${s.review_fail_count}</b></span>
-                <span><i class="dot" style="background:var(--ok);"></i>${tr("合并", "Merged")} <b>${s.merge_count}</b></span>
+              <div class="graph-stage-progress">
+                <span class="graph-stage-label">${stageProgress.label}</span>
+                <div class="graph-progress-track" aria-hidden="true"><div class="graph-progress-fill" style="width:${stageProgress.pct}%"></div></div>
               </div>`
         }
       </div>
-      <div class="graph-canvas-shell">
-        <span class="graph-corner graph-corner-tl" aria-hidden="true"></span>
-        <span class="graph-corner graph-corner-tr" aria-hidden="true"></span>
-        <span class="graph-corner graph-corner-bl" aria-hidden="true"></span>
-        <span class="graph-corner graph-corner-br" aria-hidden="true"></span>
-        ${focusChipLabel ? `<button type="button" class="graph-focus-chip" data-action="graph-clear-selection" title="${tr("清除聚焦", "Clear focus")}"><span>${esc(focusChipLabel)}</span><span class="graph-focus-clear">× ${tr("清除", "Clear")}</span></button>` : ""}
-        <div class="graph-viewport-hud" role="group" aria-label="${tr("画布缩放控制", "Canvas zoom controls")}">
-          <button type="button" data-action="graph-zoom-out" title="${tr("缩小", "Zoom out")}" aria-label="${tr("缩小", "Zoom out")}">−</button>
-          <button type="button" data-action="graph-zoom-reset" title="${tr("重置为 100%", "Reset zoom to 100%")}">${zoomPct}%</button>
-          <button type="button" data-action="graph-zoom-in" title="${tr("放大", "Zoom in")}" aria-label="${tr("放大", "Zoom in")}">+</button>
-          <button type="button" data-action="graph-zoom-fit" aria-pressed="${state.graphFitMode}" title="${tr("自适应视口", "Fit to viewport")}">${tr("适应", "Fit")}</button>
+      <div class="graph-canvas-shell${inspectorHtml ? " has-inspector" : ""}">
+        <div class="graph-canvas-viewport">
+          <span class="graph-corner graph-corner-tl" aria-hidden="true"></span>
+          <span class="graph-corner graph-corner-tr" aria-hidden="true"></span>
+          <span class="graph-corner graph-corner-bl" aria-hidden="true"></span>
+          <span class="graph-corner graph-corner-br" aria-hidden="true"></span>
+          <div class="graph-canvas-hud-top">
+            ${focusChipLabel ? `<button ${buttonAttrs("graph-clear-selection", "graph-focus-chip")} title="${tr("清除聚焦", "Clear focus")}"><span>${esc(focusChipLabel)}</span><span class="graph-focus-clear">× ${tr("清除", "Clear")}</span></button>` : `<span aria-hidden="true"></span>`}
+            <div class="graph-viewport-hud" role="group" aria-label="${tr("画布缩放控制", "Canvas zoom controls")}">
+              <button type="button" data-action="graph-zoom-out" title="${tr("缩小", "Zoom out")}" aria-label="${tr("缩小", "Zoom out")}">−</button>
+              <button type="button" data-action="graph-zoom-reset" title="${tr("重置为 100%", "Reset zoom to 100%")}">${zoomPct}%</button>
+              <button type="button" data-action="graph-zoom-in" title="${tr("放大", "Zoom in")}" aria-label="${tr("放大", "Zoom in")}">+</button>
+              <button type="button" data-action="graph-zoom-fit" aria-pressed="${state.graphFitMode}" title="${tr("自适应视口", "Fit to viewport")}">${tr("适应", "Fit")}</button>
+            </div>
+          </div>
+          <div class="graph-canvas-wrap" tabindex="0" aria-label="${tr("协同画布，可滚动或拖拽查看", "Scrollable and pannable collaboration canvas")}">
+            ${renderDispatchGraphSvg(graph, {
+              filterMode: mode,
+              selectedNodeId: selectedNode?.id,
+              selectedEdgeId: selectedEdge?.id,
+              activeEdgeIds: liveEdges,
+              pulseNodeIds: running,
+              zoom: state.graphZoom,
+              density: state.graphDensityMode,
+              animated,
+              replaying,
+              baseBranch: snap.swarm?.base_branch ?? null,
+              entryTags,
+              workerActivities,
+              reserveEdges: replaying ? source.edges : undefined,
+            })}
+          </div>
+          <div class="graph-hint-pill" aria-hidden="true">${tr("悬停或聚焦节点突出对应链路 · 点击胶囊查看详情 · 拖拽可平移", "Hover or focus to highlight route · Click node/edge to inspect · Drag to pan")}</div>
         </div>
-        <div class="graph-canvas-wrap" tabindex="0" aria-label="${tr("协同画布，可滚动或拖拽查看", "Scrollable and pannable collaboration canvas")}">
-          ${renderDispatchGraphSvg(graph, {
-            filterMode: mode,
-            selectedNodeId: selectedNode?.id,
-            selectedEdgeId: selectedEdge?.id,
-            activeEdgeIds: liveEdges,
-            pulseNodeIds: running,
-            zoom: state.graphZoom,
-          })}
-        </div>
+        ${inspectorHtml}
       </div>
+      ${renderGraphEventTickerHtml(graph, snap, replaying, total)}
       <div class="graph-legend">
-        <span><i class="legend-line" style="background:var(--info);"></i>${tr("派发 / 交接", "Dispatch / handoff")}</span>
-        <span><i class="legend-line" style="background:var(--ok);"></i>${tr("通过 / 合并", "Accept / merge")}</span>
-        <span><i class="legend-line" style="background:var(--warn);"></i>${tr("审校 / 切换", "Review / switch")}</span>
-        <span><i class="legend-line" style="background:var(--err);"></i>${tr("打回", "Returned")}</span>
+        <span><i class="legend-line" style="background:var(--graph-mesh-cyan);"></i>${tr("派发 / 交接", "Dispatch / handoff")}</span>
+        <span><i class="legend-line" style="background:var(--graph-mesh-ok);"></i>${tr("通过 / 合并", "Accept / merge")}</span>
+        <span><i class="legend-line" style="background:var(--graph-mesh-warn);"></i>${tr("审校 / 切换", "Review / switch")}</span>
+        <span><i class="legend-line" style="background:var(--graph-mesh-err);"></i>${tr("打回", "Returned")}</span>
+        <span><i class="legend-line" style="background:var(--graph-mesh-violet);"></i>${tr("依赖 / 汇报", "Depends / reports")}</span>
         <span><i class="legend-line is-dashed"></i>${tr("规划", "Planned")}</span>
-        <button type="button" class="link-btn graph-settings-link" data-action="go-settings">${tr("配置拓扑 ›", "Configure topology ›")}</button>
+        ${mode !== "planned" ? `<span><i class="legend-line is-guide"></i>${tr("汇聚指引（非合并记录）", "Convergence guide (no merge recorded)")}</span>` : ""}
+        <button ${buttonAttrs("go-settings", "link-btn graph-settings-link")}>${tr("配置拓扑 ›", "Configure topology ›")}</button>
       </div>
     </div>
-    ${inspectorHtml}
-    </section>`;
+  </section>`;
 }
 
 function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): string {
@@ -1649,13 +2739,15 @@ function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): strin
   const workingCount = workers.filter((w) => w.state === "working").length;
   const hasBottomComposer = state.activeTab === "detail" && state.workerDetailOpen && state.detailViewMode === "chat";
   const extraCount = Math.max(0, workers.length - 4);
+  const dups = duplicateWorkerDisplayNames(workers, snap.staff_roster);
   const stack = workers
     .slice(0, 4)
     .map((w) =>
       renderEmployeeAvatarSvg({
         backend: w.backend,
+        avatar: workerAvatarId(w, snap.staff_roster),
         model: w.model,
-        name: w.name,
+        name: workerDisplayName(w, snap.staff_roster),
         role: w.role,
         size: 22,
         animated: false,
@@ -1672,7 +2764,7 @@ function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): strin
     ? `<section class="team-dock-popover" role="dialog" aria-label="${tr("团队成员", "Team members")}">
         <header class="team-dock-head">
           <span>${esc(workers.length)} ${tr("位团队成员", "team members")}</span>
-          <button type="button" class="btn btn-icon" data-action="close-team-dock" aria-label="${esc(t("cancel"))}">×</button>
+          <button ${buttonAttrs("close-team-dock", "btn btn-icon")} aria-label="${esc(t("cancel"))}">×</button>
         </header>
         <div class="team-dock-list">
           ${workers
@@ -1685,10 +2777,10 @@ function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): strin
                   : w.state === "waiting"
                     ? t("idle")
                     : t(w.state);
-              return `<button type="button" class="team-dock-row ${state.selectedWorkerName === w.name ? "active" : ""}" data-action="dock-jump-worker" data-worker="${esc(w.name)}">
-                ${renderEmployeeAvatarSvg({ backend: w.backend, model: w.model, name: w.name, role: w.role, size: 28, animated: false })}
+              return `<button type="button" class="team-dock-row ${state.selectedWorkerName === w.name ? "active" : ""}" data-action="dock-jump-worker" data-worker="${esc(w.name)}" title="${esc(workerTitleWithSeat(w, snap.staff_roster))}">
+                ${renderEmployeeAvatarSvg({ backend: w.backend, avatar: workerAvatarId(w, snap.staff_roster), model: w.model, name: workerDisplayName(w, snap.staff_roster), role: w.role, size: 28, animated: false })}
                 <span class="team-dock-copy">
-                  <strong>@${esc(w.name)}</strong>
+                  <strong>${esc(workerHeadingLabel(w, snap.staff_roster, dups))}</strong>
                   <small>${esc(w.backend)} · ${esc(model)} · ${esc(roleText)}</small>
                 </span>
                 <span class="team-dock-state st-${esc(w.state)}">${esc(statusText)}</span>
@@ -1700,7 +2792,7 @@ function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): strin
     : "";
   return `<div class="floating-team-dock ${hasBottomComposer ? "above-composer" : ""}">
     ${popover}
-    <button type="button" class="team-dock-pill" data-action="toggle-team-dock" aria-expanded="${state.teamDockOpen}">
+    <button ${buttonAttrs("toggle-team-dock", "team-dock-pill")} aria-expanded="${state.teamDockOpen}">
       <span class="team-dock-avatars" aria-hidden="true">${stack}${extraCount > 0 ? `<span class="team-dock-more">+${esc(extraCount)}</span>` : ""}</span>
       <span class="team-dock-label">${esc(workers.length)} ${tr("位团队成员", "team members")}</span>
       <span class="team-dock-meta">${esc(metaText)}</span>
@@ -1714,9 +2806,9 @@ function renderTeamDrawer(snap: DashboardSnapshot): string {
   const currentTeam = snap.team?.id;
   const otherTeams = (snap.teams ?? []).filter((entry) => entry.team.id !== currentTeam);
   return `<div class="drawer-scrim"><section class="panel-card team-drawer" role="dialog" aria-modal="true" aria-labelledby="team-drawer-title">
-    <header class="section-head"><h2 id="team-drawer-title">${esc(t("switchTeam"))}</h2><button type="button" class="btn btn-icon" data-action="toggle-team-drawer" aria-label="${esc(t("cancel"))}">×</button></header>
-    ${pendingHandoff ? `<div class="panel-card handoff-note"><p>${tr("宿主未接收团队上下文。可以复制后粘贴到主对话。", "The host did not receive the team context. Copy it into the main chat.")}</p><button type="button" class="btn" data-action="copy-handoff">${esc(t("copyHandoff"))}</button></div>` : ""}
-    ${renderTeamSummaryPreview(snap, { history: state.historyBrowsingMode, canManage: canManageCurrentTeam(snap), busy: teamBusy })}
+    <header class="section-head"><h2 id="team-drawer-title">${esc(t("switchTeam"))}</h2><button ${buttonAttrs("toggle-team-drawer", "btn btn-icon")} aria-label="${esc(t("cancel"))}">×</button></header>
+    ${pendingHandoff ? `<div class="panel-card handoff-note"><p>${tr("宿主未接收团队上下文。可以复制后粘贴到主对话。", "The host did not receive the team context. Copy it into the main chat.")}</p><button ${buttonAttrs("copy-handoff", "btn")}>${esc(t("copyHandoff"))}</button></div>` : ""}
+    ${renderTeamSummaryPreview(snap, { history: state.historyBrowsingMode, canManage: canManageCurrentTeam(snap), busy: teamBusy, newWaveOpen: state.newWaveFormOpen })}
     <section class="team-other" aria-labelledby="team-other-title">
       <h3 id="team-other-title">${tr("切换到其他团队", "Switch to another team")}</h3>
       <p class="muted">${otherTeams.length ? tr("只读回看不会改变本会话的团队关联。", "Viewing history does not change this chat’s team.") : tr("暂无其他团队。", "There are no other teams.")}</p>
@@ -1740,6 +2832,7 @@ const ALL_SCROLL_SELECTORS = [
   ".campus-stage-card",
   ".campus-inspector",
   ".graph-canvas-wrap",
+  ".mesh-tl-bars",
   ".team-drawer",
   ".team-dock-list",
   ".board-list",
@@ -1907,9 +3000,14 @@ function render(boardJumpSeq?: number): void {
           currentConversationId: state.conversationId,
           currentTeamId: state.selectedTeamId,
         })
-      : state.globalTab === "settings" ? renderGlobalPreferences(snap, preferencesBusy)
+      : state.globalTab === "settings" ? renderGlobalPreferences(snap, preferencesBusy, {
+          editorDraft: state.customAgentEditorDraft,
+          saving: state.customAgentSaving,
+        })
       : state.globalHrSection === "companies" ? renderGlobalCompanies(snap, {
           selectedVendor: state.selectedVendor,
+          companyFilterBackend: state.companyFilterBackend,
+          companyEditorDraft: state.companyEditorDraft,
           selectedAgyCompany: state.selectedAgyCompany,
           agyCompanyDraft: state.agyCompanyDraft,
           agyCompanySaving: state.agyCompanySaving,
@@ -1928,18 +3026,18 @@ function render(boardJumpSeq?: number): void {
     : state.activeTab === "board" ? renderBoard(snap)
     : snap.swarm ? renderSessionPeople(snap) : renderSessionEmptyCard(snap);
 
-  root.innerHTML = `<div class="app-shell mode-detail company-app ${global ? "is-global-surface" : ""}">
+  const shellHtml = `<div class="app-shell mode-detail company-app ${global ? "is-global-surface" : ""}">
     <header class="topbar ${global ? "global-topbar" : ""}">
       <div class="brand-group">
         ${renderBrandLogoSvg()}<span class="brand-title">Poly Swarm</span>
         ${global ? globalPillNav : state.historyBrowsingMode ? `<span class="swarm-current-pill">${esc(snap.team?.name ?? snap.swarm?.title ?? t("projectHistory"))}</span>` : renderTeamSwitcher(snap, state.selectedTeamId, teamBusy)}
         <div class="brand-controls">
           ${global ? globalLivePill : ""}
-          ${state.historyBrowsingMode ? `<button type="button" class="btn btn-sm-pad" data-action="exit-history-mode">${state.historyFromGlobal ? tr("← 返回历史", "← Back to history") : esc(t("backSession"))}</button>`
-            : global ? canBackToSession ? `<button type="button" class="btn btn-sm-pad" data-action="back-session"><span class="label-wide">${esc(t("backSession"))}</span><span class="label-narrow">${esc(t("backShort"))}</span></button>` : ""
-            : `<button type="button" class="btn btn-sm-pad" data-action="go-global-hr">${esc(t("globalHr"))}</button>`}
-          <button type="button" class="btn btn-sm-pad" data-action="toggle-language" aria-label="${esc(t("language"))}">${getLanguage() === "en" ? "EN / 中" : "中 / EN"}</button>
-          <button type="button" class="btn btn-icon" data-action="refresh-now" title="${esc(t("refresh"))}">↻</button>
+          ${state.historyBrowsingMode ? `<button ${buttonAttrs("exit-history-mode")}>${state.historyFromGlobal ? tr("← 返回历史", "← Back to history") : esc(t("backSession"))}</button>`
+            : global ? canBackToSession ? `<button ${buttonAttrs("back-session")}><span class="label-wide">${esc(t("backSession"))}</span><span class="label-narrow">${esc(t("backShort"))}</span></button>` : ""
+            : `<button ${buttonAttrs("go-global-hr")}>${esc(t("globalHr"))}</button>`}
+          <button ${buttonAttrs("toggle-language")} aria-label="${esc(t("language"))}">${getLanguage() === "en" ? "EN / 中" : "中 / EN"}</button>
+          <button ${buttonAttrs("refresh-now", "btn btn-icon")} title="${esc(t("refresh"))}">↻</button>
         </div>
       </div>${mainNav}
     </header>
@@ -1951,6 +3049,8 @@ function render(boardJumpSeq?: number): void {
       busy: state.staffSaving,
       loadingModels: state.modelsLoading,
       agyCompanies: snap.agy_companies,
+      companies: snap.companies,
+      customAgents: snap.custom_agents,
       agyCompanyModels: state.staffEditorDraft?.company_id ? state.agyCompanyModels[state.staffEditorDraft.company_id] : undefined,
       identities: snap.dispatch_policy?.identities,
     })}${renderAgyCompanyImport({
@@ -1959,6 +3059,9 @@ function render(boardJumpSeq?: number): void {
       picked: state.agyImportPicked,
     })}${renderFloatingTeamDock(snap, global)}${state.toast ? `<div class="toast" role="status">${esc(state.toast)}</div>` : ""}
   </div>`;
+  root.innerHTML = shellHtml;
+  syncGraphFitToDom();
+  ensureGraphViewportObserver();
   state.lastRenderDigest = computeRenderDigest();
   bindDomEvents();
   restoreInputStates(saved);
@@ -2076,11 +3179,12 @@ function renderMentionPopover(): void {
     .map((item, idx) => {
       const active = idx === mentionPopup.activeIndex;
       const worker = state.snapshot?.workers.find((w) => `@${w.name}` === item.insertText);
+      const disp = worker ? workerDisplayName(worker, state.snapshot?.staff_roster) : item.label;
       return `<button type="button" class="mention-option ${active ? "active" : ""}" role="option" aria-selected="${active}" data-mention-idx="${idx}">
-        ${worker ? renderEmployeeAvatarSvg({ backend: worker.backend, model: worker.model, name: worker.name, role: worker.role, size: 32 }) : `<span class="avatar-circle avatar-sm">#</span>`}
+        ${worker ? renderEmployeeAvatarSvg({ backend: worker.backend, avatar: workerAvatarId(worker, state.snapshot?.staff_roster), model: worker.model, name: disp, role: worker.role, size: 32 }) : `<span class="avatar-circle avatar-sm">#</span>`}
         <span class="mention-opt-text">
           <span class="mention-opt-label">${esc(item.label)}</span>
-          <span class="mention-opt-sub">${worker ? `<i class="dot ${stateDotClass(worker.state)}"></i> ${esc(roleLabel(worker.role, worker.capability))} · ${esc(worker.backend)} · ${esc(worker.model ?? "CLI")}` : esc(t("channel"))}</span>
+          <span class="mention-opt-sub">${worker ? `<i class="dot ${stateDotClass(worker.state)}"></i> @${esc(worker.name)} · ${esc(roleLabel(worker.role, worker.capability))} · ${esc(worker.backend)} · ${esc(worker.model ?? "CLI")}` : esc(t("channel"))}</span>
         </span>
       </button>`;
     })
@@ -2122,6 +3226,7 @@ function refreshMentionFromInput(inp: HTMLInputElement | HTMLTextAreaElement): v
   const allCandidates = buildMentionCandidates({
     workers: snap.workers,
     channels: snap.channels,
+    staffRoster: snap.staff_roster,
     effectiveDefaults: snap.effective_defaults,
     avatarFor,
     stateLabel: (status) => t(status === "working" ? "running" : status),
@@ -2158,18 +3263,21 @@ function selectMentionCandidate(index: number): void {
 
 async function jumpToWorker(swarmId: string, worker: string): Promise<void> {
   state.activeTab = "detail";
-  state.workerDetailOpen = true;
   state.detailViewMode = "chat";
-  state.workerDetail = null;
-  if (state.selectedWorkerName !== worker) state.chatEventPages.clear();
-  state.selectedWorkerName = worker;
-  state.selectedTurnId = null;
-  state.turnEvents = [];
-  state.showPatch = false;
+  if (state.selectedWorkerName !== worker) {
+    selectActiveWorker(worker, { openDetail: true });
+  } else {
+    state.workerDetailOpen = true;
+    state.workerDetail = null;
+    state.selectedTurnId = null;
+    state.turnEvents = [];
+    state.showPatch = false;
+    resetDetailSyncState();
+  }
   render();
   await syncFocusToServer({ swarm_id: swarmId, worker_name: worker, tab: "detail" });
   try {
-    await refreshWorkerDetail(swarmId, worker, true);
+    await refreshWorkerDetail(swarmId, worker, true, true);
     render();
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err));
@@ -2177,6 +3285,7 @@ async function jumpToWorker(swarmId: string, worker: string): Promise<void> {
 }
 
 function scrollToBoardSeq(seq: number): void {
+  stopTimelineReplay();
   state.activeTab = "board";
   state.userSelectedTab = true;
   if (![...(state.snapshot?.board_tail ?? []), ...(state.snapshot?.blackboard_messages ?? [])].some((m) => m.seq === seq)) {
@@ -2265,7 +3374,8 @@ function syncStaffDraftFromDom(): void {
   const val = (id: string) => (document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value;
   const name = val("staff-edit-name");
   const title = val("staff-edit-title");
-  const selected = val("staff-edit-backend");
+  const backendVal = val("staff-edit-backend");
+  const companyVal = val("staff-edit-company");
   const model = val("staff-edit-model");
   const effort = val("staff-edit-effort");
   const role = val("staff-edit-role") as WorkerRole | undefined;
@@ -2275,14 +3385,8 @@ function syncStaffDraftFromDom(): void {
   const enabledEl = document.getElementById("staff-edit-enabled") as HTMLInputElement | null;
   if (name !== undefined) d.name = name;
   if (title !== undefined) d.title = title;
-  const company = state.snapshot?.agy_companies?.find((entry) => entry.id === selected);
-  if (company) {
-    d.backend = "agy";
-    d.company_id = company.id;
-  } else if (selected && REAL_BACKENDS.includes(selected as RealBackendId)) {
-    d.backend = selected as RealBackendId;
-    d.company_id = "";
-  }
+  if (backendVal) d.backend = backendVal as RealBackendId;
+  if (companyVal !== undefined) d.company_id = companyVal || "";
   if (model !== undefined) d.model = model;
   if (effort !== undefined) d.effort = effort;
   if (role) d.role = role;
@@ -2290,6 +3394,32 @@ function syncStaffDraftFromDom(): void {
   if (identity !== undefined) d.identity_id = identity;
   if (bio !== undefined) d.bio = bio;
   if (enabledEl) d.enabled = enabledEl.checked;
+}
+
+function reconcileAgySelection(): void {
+  if (!state.selectedAgyCompany) return;
+  const snap = state.snapshot;
+  const inAgy = snap?.agy_companies?.some((entry) => entry.id === state.selectedAgyCompany) ?? false;
+  const visibleInRegistry = snap?.companies
+    ? snap.companies.some(
+        (entry) =>
+          entry.id === state.selectedAgyCompany &&
+          (state.companyFilterBackend === "all" || entry.backend === state.companyFilterBackend),
+      )
+    : true;
+  if (!inAgy || !visibleInRegistry) {
+    state.selectedAgyCompany = null;
+    state.agyCompanyDraft = null;
+  }
+}
+
+/** Registered company lookup for staff binding, accepting either the generic registry or legacy AGY views. */
+function findStaffCompany(id: string | undefined): { id: string; backend: string } | null {
+  if (!id) return null;
+  const registered = state.snapshot?.companies?.find((entry) => entry.id === id);
+  if (registered) return { id: registered.id, backend: registered.backend };
+  const legacy = state.snapshot?.agy_companies?.find((entry) => entry.id === id);
+  return legacy ? { id: legacy.id, backend: "agy" } : null;
 }
 
 async function loadAgyCompanyAccounts(): Promise<void> {
@@ -2303,6 +3433,7 @@ async function loadAgyCompanyAccounts(): Promise<void> {
     );
     state.agyImportAccounts = res.agy_accounts;
     if (state.snapshot) state.snapshot.agy_companies = res.agy_companies;
+    reconcileAgySelection();
   } catch {
     state.agyImportAccounts = [];
     state.agyImportFailed = true;
@@ -2341,17 +3472,107 @@ async function mutateAgyCompany(payload: Record<string, unknown>, onSuccess: (co
   ++dashboardRequest;
   render();
   try {
-    const res = await callBackendTool<{ agy_companies: AgyCompanyView[] }>(
+    const res = await callBackendTool<{ agy_companies: AgyCompanyView[]; companies?: RegisteredCompanyView[] }>(
       "app_agy_companies", payload, { method: "POST", url: "/api/agy-companies", body: payload },
     );
-    if (state.snapshot) state.snapshot.agy_companies = res.agy_companies;
+    if (state.snapshot) {
+      state.snapshot.agy_companies = res.agy_companies;
+      if (Array.isArray(res.companies)) state.snapshot.companies = res.companies;
+    }
     onSuccess(res.agy_companies);
+    reconcileAgySelection();
   } catch (err) {
     showToast(String(err));
   } finally {
     state.agyCompanySaving = false;
     render();
   }
+}
+
+async function mutateCompanies(payload: Record<string, unknown>, onSuccess: (companies: RegisteredCompanyView[]) => void): Promise<void> {
+  if (state.companySaving) return;
+  state.companySaving = true;
+  ++dashboardRequest;
+  render();
+  try {
+    const body = { ...payload, action_token: state.snapshot?.ui_action_token };
+    const res = await callBackendTool<{ companies: RegisteredCompanyView[]; agy_companies?: AgyCompanyView[] }>(
+      "app_companies", payload, { method: "POST", url: "/api/companies", body },
+    );
+    if (state.snapshot) {
+      if (Array.isArray(res.companies)) state.snapshot.companies = res.companies;
+      if (Array.isArray(res.agy_companies)) state.snapshot.agy_companies = res.agy_companies;
+    }
+    onSuccess(res.companies ?? []);
+    reconcileAgySelection();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err));
+  } finally {
+    state.companySaving = false;
+    render();
+  }
+}
+
+async function mutateCustomAgents(payload: Record<string, unknown>, onSuccess: (agents: CustomAgentSummary[]) => void): Promise<void> {
+  if (state.customAgentSaving) return;
+  state.customAgentSaving = true;
+  render();
+  try {
+    const body = { ...payload, action_token: state.snapshot?.ui_action_token };
+    const res = await callBackendTool<{ custom_agents: CustomAgentSummary[] }>(
+      "app_custom_agents", payload, { method: "POST", url: "/api/custom-agents", body },
+    );
+    if (state.snapshot && Array.isArray(res.custom_agents)) state.snapshot.custom_agents = res.custom_agents;
+    onSuccess(res.custom_agents ?? []);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err));
+  } finally {
+    state.customAgentSaving = false;
+    render();
+  }
+}
+
+function readDomValue(selector: string): string {
+  const el = document.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(selector);
+  return el?.value ?? "";
+}
+
+function syncCompanyEditorFromDom(): void {
+  const draft = state.companyEditorDraft;
+  if (!draft) return;
+  draft.name = readDomValue('[data-company-field="name"]').trim();
+  draft.backend = readDomValue('[data-company-field="backend"]');
+  draft.profile_dir = readDomValue('[data-company-field="profile_dir"]').trim();
+  draft.env_file = readDomValue('[data-company-field="env_file"]').trim();
+  draft.default_model = readDomValue('[data-company-field="default_model"]').trim();
+  draft.default_effort = readDomValue('[data-company-field="default_effort"]');
+  const enabled = document.querySelector<HTMLInputElement>('[data-company-field="enabled"]');
+  draft.enabled = enabled?.checked ?? draft.enabled;
+  const clearProfileDir = document.querySelector<HTMLInputElement>('[data-company-field="clearProfileDir"]');
+  const clearEnvFile = document.querySelector<HTMLInputElement>('[data-company-field="clearEnvFile"]');
+  draft.clearProfileDir = clearProfileDir?.checked ?? draft.clearProfileDir ?? false;
+  draft.clearEnvFile = clearEnvFile?.checked ?? draft.clearEnvFile ?? false;
+}
+
+function syncCustomAgentEditorFromDom(): void {
+  const draft = state.customAgentEditorDraft;
+  if (!draft) return;
+  const slug = readDomValue('[data-agent-field="slug"]').trim();
+  if (draft.mode === "create" && slug) draft.id = customAgentIdFromSlug(slug);
+  draft.label = readDomValue('[data-agent-field="label"]').trim();
+  draft.command = readDomValue('[data-agent-field="command"]').trim();
+  draft.args = readDomValue('[data-agent-field="args"]');
+  draft.env = readDomValue('[data-agent-field="env"]');
+  draft.default_model = readDomValue('[data-agent-field="default_model"]').trim();
+  draft.default_effort = readDomValue('[data-agent-field="default_effort"]').trim();
+  const strict = document.querySelector<HTMLInputElement>('[data-agent-field="supports_strict_readonly"]');
+  const enabled = document.querySelector<HTMLInputElement>('[data-agent-field="enabled"]');
+  const clearArgs = document.querySelector<HTMLInputElement>('[data-agent-field="clearArgs"]');
+  const clearEnv = document.querySelector<HTMLInputElement>('[data-agent-field="clearEnv"]');
+  draft.supports_strict_readonly = strict?.checked ?? draft.supports_strict_readonly;
+  draft.enabled = enabled?.checked ?? draft.enabled;
+  draft.clearArgs = clearArgs?.checked ?? draft.clearArgs ?? false;
+  draft.clearEnv = clearEnv?.checked ?? draft.clearEnv ?? false;
 }
 
 async function mutateStaffRoster(payload: Record<string, unknown>, toastMsg: string): Promise<void> {
@@ -2440,6 +3661,25 @@ function bindDomEvents(): void {
       syncStaffDraftFromDom();
       const d = state.staffEditorDraft;
       if (!d) return;
+      // Drop a company that no longer belongs to the newly selected backend.
+      const bound = findStaffCompany(d.company_id);
+      if (bound && bound.backend !== d.backend) d.company_id = "";
+      const catalogFirst = state.backendModels[d.backend]?.[0]?.id ?? "";
+      d.model = d.company_id ? "" : catalogFirst || state.snapshot?.backend_configs?.[d.backend]?.defaultModel || "";
+      if (d.company_id) d.effort = "";
+      render();
+      if (d.company_id) void loadAgyCompanyModels(d.company_id);
+      else if (!state.modelsLoaded && !state.modelsLoading) void loadBackendModels(false);
+    });
+  }
+  const staffCompanySel = document.getElementById("staff-edit-company") as HTMLSelectElement | null;
+  if (staffCompanySel) {
+    staffCompanySel.addEventListener("change", () => {
+      syncStaffDraftFromDom();
+      const d = state.staffEditorDraft;
+      if (!d) return;
+      const bound = findStaffCompany(d.company_id);
+      if (bound) d.backend = bound.backend as RealBackendId;
       const catalogFirst = state.backendModels[d.backend]?.[0]?.id ?? "";
       d.model = d.company_id ? "" : catalogFirst || state.snapshot?.backend_configs?.[d.backend]?.defaultModel || "";
       if (d.company_id) d.effort = "";
@@ -2451,11 +3691,6 @@ function bindDomEvents(): void {
   for (const id of ["staff-edit-role", "staff-edit-identity"]) {
     document.getElementById(id)?.addEventListener("change", () => {
       syncStaffDraftFromDom();
-      const draft = state.staffEditorDraft;
-      if (id === "staff-edit-role" && draft?.identity_id) {
-        const identity = state.snapshot?.dispatch_policy?.identities[draft.identity_id];
-        if (identity && identity.base_role !== draft.role) draft.identity_id = "";
-      }
       render();
       document.getElementById(id)?.focus({ preventScroll: true });
     });
@@ -2723,9 +3958,10 @@ function bindDomEvents(): void {
         tab: nextTab,
       });
       if (nextTab === "detail" && (state.workerDetailOpen || wide.matches) && state.snapshot?.swarm && state.selectedWorkerName) {
-        await refreshWorkerDetail(state.snapshot.swarm.id, state.selectedWorkerName);
+        await refreshWorkerDetail(state.snapshot.swarm.id, state.selectedWorkerName, false, true);
       }
       render();
+      if (!pollScheduler.isInFlight) pollScheduler.scheduleNext();
     });
   });
 
@@ -2740,11 +3976,12 @@ function bindDomEvents(): void {
     }
     btn.addEventListener("click", async () => {
       const action = btn.dataset.action;
+      if (action === "copy-first-dispatch-preview") { await copyText(firstDispatchPreviewPrompt()); return; }
       const worker = btn.dataset.worker;
       const swarmId = state.snapshot?.swarm?.id;
 
       if (action === "refresh-now") {
-        await refreshDashboard();
+        await refreshDashboard(false, true);
         return;
       }
       if (action === "select-vendor" && btn.dataset.vendor) {
@@ -2759,7 +3996,12 @@ function bindDomEvents(): void {
         state.selectedAgyCompany = btn.dataset.company;
         state.selectedVendor = "agy";
         render();
-        void loadAgyCompanyModels(btn.dataset.company);
+        const companyId = btn.dataset.company;
+        void loadAgyCompanyModels(companyId);
+        window.requestAnimationFrame(() => {
+          if (state.selectedAgyCompany !== companyId) return;
+          document.querySelector(".campus-page .campus-inspector")?.scrollIntoView({ block: "start", inline: "nearest" });
+        });
         return;
       }
       if (action === "refresh-agy-company-models" && btn.dataset.company) {
@@ -2785,6 +4027,9 @@ function bindDomEvents(): void {
       if (action === "add-agy-companies" && state.agyImportPicked.size) {
         const ids = [...state.agyImportPicked];
         await mutateAgyCompany({ op: "add", account_ids: ids }, (companies) => {
+          if (state.companyFilterBackend !== "all" && state.companyFilterBackend !== "agy") {
+            state.companyFilterBackend = "all";
+          }
           state.selectedAgyCompany = companies.find((entry) => entry.id === `agy-${ids[0]}`)?.id ?? null;
           state.selectedVendor = "agy";
           state.agyCompanyDraft = null;
@@ -2808,6 +4053,159 @@ function bindDomEvents(): void {
         } }, () => {
           if (edit && state.agyCompanyDraft?.id === company.id) state.agyCompanyDraft = null;
           showToast(tr("已保存公司配置", "Company settings saved"));
+        });
+        return;
+      }
+      if (action === "filter-company-backend") {
+        state.companyFilterBackend = btn.dataset.backend ?? "all";
+        reconcileAgySelection();
+        render();
+        return;
+      }
+      if (action === "open-company-editor") {
+        state.companyEditorDraft = {
+          mode: "create", id: "", backend: state.companyFilterBackend === "all" ? "codex" : state.companyFilterBackend,
+          name: "", profile_dir: "", env_file: "", default_model: "", default_effort: "", enabled: true,
+          clearProfileDir: false, clearEnvFile: false,
+        };
+        render();
+        document.getElementById("company-editor-name")?.focus();
+        return;
+      }
+      if (action === "edit-company" && btn.dataset.company) {
+        const entry = state.snapshot?.companies?.find((item) => item.id === btn.dataset.company);
+        if (!entry) return;
+        state.companyEditorDraft = {
+          mode: "edit", id: entry.id, backend: entry.backend, name: entry.name,
+          profile_dir: "", env_file: "", default_model: entry.default_model ?? "",
+          default_effort: entry.default_effort ?? "", enabled: entry.enabled,
+          existingProfileHint: entry.profile_hint ?? null,
+          existingHasProfileDir: entry.has_profile_dir, existingHasEnvFile: entry.has_env_file,
+          clearProfileDir: false, clearEnvFile: false,
+        };
+        render();
+        document.getElementById("company-editor-name")?.focus();
+        return;
+      }
+      if (action === "close-company-editor") {
+        state.companyEditorDraft = null;
+        render();
+        return;
+      }
+      if (action === "save-company" && state.companyEditorDraft) {
+        syncCompanyEditorFromDom();
+        const d = state.companyEditorDraft;
+        if (!d.name.trim()) {
+          showToast(tr("请填写公司名称", "Company name is required"));
+          document.getElementById("company-editor-name")?.focus();
+          return;
+        }
+        let payload: Record<string, unknown>;
+        if (d.mode === "create") {
+          payload = {
+            op: "upsert",
+            company: {
+              backend: d.backend, name: d.name, profile_dir: d.profile_dir || null,
+              env_file: d.env_file || null, default_model: d.default_model || null,
+              default_effort: d.default_effort || null, enabled: d.enabled,
+            },
+          };
+        } else {
+          // Only send paths the user actually changed. Omitting the key tells the server to keep
+          // the stored value; explicit null clears it; a string replaces it.
+          payload = { op: "update", id: d.id, config: buildCompanyUpdateConfig(d) };
+        }
+        await mutateCompanies(payload, () => {
+          if (d.id && state.agyCompanyDraft?.id === d.id) state.agyCompanyDraft = null;
+          state.companyEditorDraft = null;
+          showToast(tr("已保存公司配置", "Company settings saved"));
+        });
+        return;
+      }
+      if ((action === "toggle-company-enabled" || action === "clear-company-cooldown" || action === "delete-company") && btn.dataset.company) {
+        const id = btn.dataset.company;
+        if (action === "delete-company" && !window.confirm(tr("确认删除这家注册公司？历史用量不会被改写。", "Delete this registered company? Historical usage is preserved."))) return;
+        const payload = action === "toggle-company-enabled"
+          ? { op: "update", id, config: { enabled: btn.getAttribute("aria-pressed") !== "true" } }
+          : action === "clear-company-cooldown"
+            ? { op: "clear_cooldown", id }
+            : { op: "delete", id };
+        await mutateCompanies(payload, () => {
+          if (state.agyCompanyDraft?.id === id) state.agyCompanyDraft = null;
+          showToast(action === "delete-company" ? tr("已删除公司", "Company deleted") : tr("操作已完成", "Done"));
+        });
+        return;
+      }
+      if (action === "open-custom-agent-editor") {
+        state.customAgentEditorDraft = {
+          mode: "create", id: "custom:agent", label: "", command: "", args: "", env: "",
+          default_model: "", default_effort: "", supports_strict_readonly: false, enabled: true,
+          clearArgs: false, clearEnv: false,
+        };
+        render();
+        document.getElementById("custom-agent-slug")?.focus();
+        return;
+      }
+      if (action === "edit-custom-agent" && btn.dataset.agent) {
+        const entry = state.snapshot?.custom_agents?.find((item) => item.id === btn.dataset.agent);
+        if (!entry) return;
+        // Never prefill command/args/env with redacted values: an unchanged save must preserve them.
+        state.customAgentEditorDraft = {
+          mode: "edit", id: entry.id, label: entry.label, command: "", args: "", env: "",
+          default_model: entry.default_model ?? "", default_effort: entry.default_effort ?? "",
+          supports_strict_readonly: entry.supports_strict_readonly, enabled: entry.enabled,
+          existingCommandBasename: entry.command_basename, existingArgsCount: entry.args_count,
+          existingEnvKeys: entry.env_keys ?? [], clearArgs: false, clearEnv: false,
+        };
+        render();
+        document.getElementById("custom-agent-label")?.focus();
+        return;
+      }
+      if (action === "close-custom-agent-editor") {
+        state.customAgentEditorDraft = null;
+        render();
+        return;
+      }
+      if (action === "save-custom-agent" && state.customAgentEditorDraft) {
+        syncCustomAgentEditorFromDom();
+        const d = state.customAgentEditorDraft;
+        const isCreate = d.mode === "create";
+        if (!d.label.trim() || (isCreate && !d.command.trim())) {
+          showToast(tr("请填写显示名称和可执行命令", "Label and command are required"));
+          return;
+        }
+        if (isCreate) {
+          const agent = {
+            id: d.id, label: d.label, command: d.command,
+            args: parseAgentArgs(d.args), env: parseAgentEnv(d.env),
+            default_model: d.default_model || null, default_effort: d.default_effort || null,
+            supports_strict_readonly: d.supports_strict_readonly, enabled: d.enabled,
+          };
+          await mutateCustomAgents({ op: "upsert", agent }, () => {
+            state.customAgentEditorDraft = null;
+            showToast(tr("已保存自定义 Agent", "Custom agent saved"));
+          });
+          return;
+        }
+        // Incremental edit: only include command/args/env when the user actually changed them.
+        // Malformed input must keep the stored config: show the error and send nothing.
+        let patch: Record<string, unknown>;
+        try {
+          patch = buildCustomAgentPatch(d);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err));
+          return;
+        }
+        await mutateCustomAgents({ op: "update", id: d.id, agent: patch }, () => {
+          state.customAgentEditorDraft = null;
+          showToast(tr("已保存自定义 Agent", "Custom agent saved"));
+        });
+        return;
+      }
+      if (action === "delete-custom-agent" && btn.dataset.agent) {
+        if (!window.confirm(tr("确认删除该自定义 Agent？", "Delete this custom agent?"))) return;
+        await mutateCustomAgents({ op: "delete", id: btn.dataset.agent }, () => {
+          showToast(tr("已删除自定义 Agent", "Custom agent deleted"));
         });
         return;
       }
@@ -2843,6 +4241,7 @@ function bindDomEvents(): void {
       }
       if (action === "toggle-team-drawer") {
         state.historyDrawerOpen = !state.historyDrawerOpen;
+        if (!state.historyDrawerOpen) state.newWaveFormOpen = false;
         render();
         return;
       }
@@ -2967,8 +4366,9 @@ function bindDomEvents(): void {
         state.activeTab = "detail";
         state.historySwarmId = open ? btn.dataset.swarmId! : null;
         state.historyTeamId = open ? btn.dataset.teamId ?? null : null;
+        pollScheduler.bumpEpoch();
         resetWorkerSelection();
-        await refreshDashboard().catch((err) => showToast(String(err)));
+        await refreshDashboard(false, true).catch((err) => showToast(String(err)));
         return;
       }
       if (action === "toggle-language" || action === "pref-language") {
@@ -3078,16 +4478,114 @@ function bindDomEvents(): void {
       }
       if (action === "set-flow-section") {
         state.flowSection = btn.dataset.section === "deliverables" || btn.dataset.section === "timeline" ? btn.dataset.section : "graph";
-        if (state.flowSection !== "graph") stopGraphReplay(true);
+        if (state.flowSection !== "timeline") stopTimelineReplay();
+        if (state.flowSection !== "graph") {
+          stopGraphReplay(true);
+          hoveredGraphTarget = null;
+        }
         render();
+        return;
+      }
+      if (action?.startsWith("timeline-")) {
+        const timeline = state.timeline;
+        if (action === "timeline-jump") {
+          const id = Number(btn.dataset.eventId);
+          if (!Number.isSafeInteger(id) || !document.querySelector(`[data-timeline-event="${id}"]`)) return;
+          stopTimelineReplay();
+          timeline.highlightedId = id;
+          render();
+          scrollToTimelineEvent(id, true);
+          return;
+        }
+        timeline.highlightedId = null;
+        if (action === "timeline-replay") {
+          if (timeline.playing) stopTimelineReplay();
+          else {
+            const count = timelineSelection().length;
+            if (!count) return;
+            timeline.playing = true;
+            timeline.replayCount = 0;
+            timelineReplayTimer = window.setInterval(advanceTimelineReplay, Math.max(160, Math.min(520, 24_000 / count)));
+            advanceTimelineReplay();
+          }
+          render();
+          document.querySelector<HTMLButtonElement>('[data-action="timeline-replay"]')?.focus({ preventScroll: true });
+          return;
+        }
+        stopTimelineReplay();
+        const filter = btn.dataset.filter as TimelineFilter | undefined;
+        if (action === "timeline-filter" && filter && TIMELINE_FILTERS.includes(filter)) timeline.filter = filter;
+        else if (action === "timeline-milestones") timeline.milestones = !timeline.milestones;
+        else if (action === "timeline-actor") timeline.actor = timeline.actor === btn.dataset.actor ? null : btn.dataset.actor ?? null;
+        else if (action === "timeline-clear-actor") timeline.actor = null;
+        render();
+        const next = [...document.querySelectorAll<HTMLButtonElement>(".mesh-timeline button")].find((candidate) =>
+          candidate.dataset.action === action && candidate.dataset.filter === btn.dataset.filter && candidate.dataset.actor === btn.dataset.actor);
+        (next ?? document.querySelector<HTMLButtonElement>('[data-action="timeline-filter"][aria-pressed="true"]'))?.focus({ preventScroll: true });
         return;
       }
       if (action === "toggle-board-search") { state.boardSearchOpen = !state.boardSearchOpen; if (!state.boardSearchOpen) state.boardSearchQuery = ""; render(); document.getElementById("board-search-input")?.focus(); return; }
       if (action === "toggle-board-filters") { state.boardFiltersOpen = !state.boardFiltersOpen; render(); return; }
       if (action === "set-workbench-filter" && btn.dataset.filter) {
-        const next = btn.dataset.filter as WorkbenchFilter;
+        const next = normalizeWorkbenchFilter(btn.dataset.filter);
         state.workbenchFilter = next === state.workbenchFilter ? "all" : next;
         render();
+        return;
+      }
+      if (action === "set-review-tab") {
+        state.reviewTab = normalizeReviewTab(btn.dataset.reviewTab);
+        render();
+        return;
+      }
+      if (action === "open-new-wave") {
+        state.teamDockOpen = false;
+        state.historyDrawerOpen = true;
+        state.newWaveFormOpen = true;
+        render();
+        document.getElementById("team-wave-title")?.focus();
+        return;
+      }
+      if (action === "finish-swarm") {
+        state.finishDiscardMode = false;
+        await runSwarmAction("finish");
+        return;
+      }
+      if (action === "finish-swarm-discard" || action === "start-finish-discard") {
+        state.finishDiscardMode = true;
+        // Preflight first so the user sees exactly which isolated worktrees would be discarded.
+        if (state.finishBlockedItems.length === 0) await runSwarmAction("finish");
+        else render();
+        return;
+      }
+      if (action === "cancel-finish-discard") {
+        state.finishDiscardMode = false;
+        render();
+        return;
+      }
+      if (action === "confirm-finish-discard") {
+        const picks = [...document.querySelectorAll<HTMLInputElement>('input[name="finish-discard-worker"]:checked')];
+        const reason = document.querySelector<HTMLInputElement>("#finish-discard-reason")?.value.trim() ?? "";
+        if (picks.length === 0 || !reason) {
+          showToast(getLanguage() === "en"
+            ? "Select at least one seat and enter a reason."
+            : "请至少勾选一个工位并填写原因。");
+          return;
+        }
+        await runSwarmAction("finish", {
+          discard: picks.map((pick) => ({
+            worker_name: pick.value,
+            expected_head: pick.dataset.expectedHead || null,
+            reason,
+          })),
+        });
+        return;
+      }
+      if (action === "gc-swarm") {
+        await runSwarmAction("gc");
+        return;
+      }
+      if ((action === "retire-worker" || action === "discard-worker") && worker) {
+        await runSeatLifecycleAction(action === "retire-worker" ? "retire" : "discard", worker);
         return;
       }
       if (action === "toggle-office") { state.officeBannerExpanded = !state.officeBannerExpanded; render(); return; }
@@ -3161,36 +4659,20 @@ function bindDomEvents(): void {
         return;
       }
       if (action === "graph-zoom-fit") {
-        const wrap = document.querySelector<HTMLElement>(".graph-canvas-wrap");
-        const svg = wrap?.querySelector<SVGSVGElement>(".graph-svg");
-        if (wrap && svg) {
-          const vb = svg.viewBox?.baseVal;
-          let vw = vb && vb.width > 0 ? vb.width : 0;
-          let vh = vb && vb.height > 0 ? vb.height : 0;
-          if (!vw || !vh) {
-            const parts = (svg.getAttribute("viewBox") || "").trim().split(/\s+/).map(Number);
-            if (parts.length === 4 && parts[2]! > 0 && parts[3]! > 0) {
-              vw = parts[2]!;
-              vh = parts[3]!;
-            }
-          }
-          if (vw > 0 && vh > 0) {
-            const cw = Math.max(180, wrap.clientWidth - 28);
-            const ch = Math.max(160, wrap.clientHeight - 28);
-            state.graphZoom = Math.max(0.5, Math.min(1.25, Number(Math.min(cw / vw, ch / vh).toFixed(2))));
-            state.graphFitMode = true;
-            renderGraphControlChange();
-          }
-        }
+        state.graphFitMode = true;
+        syncGraphFitToDom();
+        renderGraphControlChange();
         return;
       }
       if (action === "graph-clear-selection") {
+        hoveredGraphTarget = null;
         state.selectedGraphNodeId = state.selectedGraphEdgeId = null;
         render();
         return;
       }
       if (action === "select-graph-edge" && btn.dataset.edgeId) {
         stopGraphReplay();
+        hoveredGraphTarget = null;
         state.selectedGraphNodeId = null;
         state.selectedGraphEdgeId = btn.dataset.edgeId;
         render();
@@ -3198,13 +4680,91 @@ function bindDomEvents(): void {
       }
       if (action === "select-graph-node" && btn.dataset.nodeId) {
         stopGraphReplay();
+        hoveredGraphTarget = null;
         state.selectedGraphEdgeId = null;
         state.selectedGraphNodeId = btn.dataset.nodeId;
         render();
         return;
       }
       if (action === "set-post-mode") { state.silentPost = btn.dataset.silent === "true"; render(); document.getElementById("board-input")?.focus(); return; }
-      if (action === "close-worker-detail") { state.workerDetailOpen = false; render(); return; }
+      if (action === "close-worker-detail") { state.workerDetailOpen = false; render(); syncWorkbenchPollCadence(); return; }
+      if (action === "respond-approval" && btn.dataset.approvalId && btn.dataset.swarmId) {
+        const approvalId = btn.dataset.approvalId;
+        const approvalSwarmId = btn.dataset.swarmId;
+        const workerName = btn.dataset.worker ?? state.selectedWorkerName ?? "";
+        const decision = btn.dataset.decision === "allow_once" || btn.dataset.decision === "reject_once" ? btn.dataset.decision : null;
+        if (!decision) return;
+        if (!canRespondApproval(
+          state.snapshot,
+          { swarmId: approvalSwarmId, workerName, approvalId, decision },
+          { readOnly: isReadOnly(), busyApprovalIds: state.approvalBusy },
+        )) {
+          showToast(tr("审批已失效，请刷新后再试。", "Approval is no longer available; please refresh."));
+          render();
+          void refreshDashboard();
+          return;
+        }
+        state.approvalBusy.add(approvalId);
+        render();
+        try {
+          await callBackendTool<{ ok?: boolean }>(
+            "app_respond_approval",
+            { swarm_id: approvalSwarmId, approval_id: approvalId, decision },
+            {
+              method: "POST",
+              url: "/api/approvals/respond",
+              body: {
+                swarm_id: approvalSwarmId,
+                approval_id: approvalId,
+                decision,
+                action_token: state.snapshot?.ui_action_token,
+              },
+            },
+          );
+          showToast(tr("已响应审批请求。", "Approval response sent."));
+          await refreshDashboard();
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err));
+        } finally {
+          state.approvalBusy.delete(approvalId);
+          render();
+        }
+        return;
+      }
+      if (action === "takeover" && worker && state.snapshot && !isReadOnly()) {
+        const target = state.snapshot.workers.find((w) => w.name === worker);
+        const command = target?.takeover?.supported ? target.takeover.command : null;
+        if (!command) return;
+        let copied = false;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(command);
+            copied = true;
+          }
+        } catch {
+          copied = false;
+        }
+        if (!copied) {
+          let ta: HTMLTextAreaElement | null = null;
+          try {
+            ta = document.createElement("textarea");
+            ta.value = command;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            copied = document.execCommand("copy");
+          } catch {
+            copied = false;
+          } finally {
+            ta?.remove();
+          }
+        }
+        showToast(`${t(copied ? "takeoverCopied" : "takeoverCopyFailed")} · ${command}`);
+        render();
+        return;
+      }
       if (action === "follow-up" && !isReadOnly()) {
         state.detailViewMode = "chat";
         render();
@@ -3256,17 +4816,31 @@ function bindDomEvents(): void {
       if (action === "go-graph") {
         state.activeTab = "graph";
         state.userSelectedTab = true;
+        if (btn.dataset.section === "deliverables") {
+          state.flowSection = "deliverables";
+          stopTimelineReplay();
+          stopGraphReplay(true);
+          hoveredGraphTarget = null;
+        }
         await syncFocusToServer({
           swarm_id: state.selectedSwarmId,
           worker_name: state.selectedWorkerName,
           tab: "graph",
         });
         render();
+        if (btn.dataset.section === "deliverables") document.querySelector<HTMLElement>("#delivery-evidence-title")?.focus();
         return;
       }
       if (action === "set-graph-filter" && btn.dataset.graphFilter) {
         state.graphFilterMode = btn.dataset.graphFilter as GraphFilterMode;
+        hoveredGraphTarget = null;
         state.selectedGraphNodeId = state.selectedGraphEdgeId = null;
+        render();
+        return;
+      }
+      if (action === "set-graph-density" && btn.dataset.graphDensity) {
+        state.graphDensityMode = btn.dataset.graphDensity as GraphDensityMode;
+        hoveredGraphTarget = null;
         render();
         return;
       }
@@ -3559,10 +5133,7 @@ function bindDomEvents(): void {
       if (action === "open-worker-turn" && worker && swarmId && btn.dataset.turn) {
         state.studioPeekWorker = null;
         await jumpToWorker(swarmId, worker);
-        state.detailViewMode = "trace";
-        state.selectedTurnId = btn.dataset.turn;
-        await refreshTurnEvents(btn.dataset.turn, false);
-        render();
+        await selectAndLoadTurn(btn.dataset.turn, "trace");
         return;
       }
       if (action === "set-board-filter" && btn.dataset.boardFilter) {
@@ -3624,17 +5195,22 @@ function bindDomEvents(): void {
       if (action === "set-detail-mode" && btn.dataset.mode) {
         state.detailViewMode = btn.dataset.mode as DetailViewMode;
         render();
+        if (state.detailViewMode === "config" && state.snapshot?.swarm && state.selectedWorkerName) {
+          await refreshWorkerDetail(state.snapshot.swarm.id, state.selectedWorkerName, false, true).catch((err) => showToast(String(err)));
+          render();
+        }
         return;
       }
       if (action === "load-chat-events" && btn.dataset.turn) {
         await loadChatEvents(btn.dataset.turn);
         return;
       }
+      if (action === "load-trace-events" && btn.dataset.turn) {
+        await loadTraceEvents(btn.dataset.turn);
+        return;
+      }
       if (action === "inspect-turn-trace" && btn.dataset.turn) {
-        state.detailViewMode = "trace";
-        state.selectedTurnId = btn.dataset.turn;
-        await refreshTurnEvents(btn.dataset.turn, false);
-        render();
+        await selectAndLoadTurn(btn.dataset.turn, "trace");
         return;
       }
       if (action === "toggle-raw-chunks") {
@@ -3658,17 +5234,23 @@ function bindDomEvents(): void {
         state.detailViewMode = "config";
         state.showPatch = true;
         render();
+        if (state.snapshot?.swarm && state.selectedWorkerName) {
+          await refreshWorkerDetail(state.snapshot.swarm.id, state.selectedWorkerName, false, true).catch((err) => showToast(String(err)));
+          render();
+        }
         return;
       }
       if (action === "toggle-patch") {
         state.showPatch = !state.showPatch;
         render();
+        if (state.showPatch && state.snapshot?.swarm && state.selectedWorkerName) {
+          await refreshWorkerDetail(state.snapshot.swarm.id, state.selectedWorkerName, false, true).catch((err) => showToast(String(err)));
+          render();
+        }
         return;
       }
       if (action === "select-turn" && btn.dataset.turn) {
-        state.selectedTurnId = btn.dataset.turn;
-        await refreshTurnEvents(btn.dataset.turn, false);
-        render();
+        await selectAndLoadTurn(btn.dataset.turn);
         return;
       }
       if (action === "open-file" && btn.dataset.file && btn.dataset.ws) {
@@ -3718,12 +5300,13 @@ function bindDomEvents(): void {
         const seq = Number(btn.dataset.seq);
         const msg = [...state.snapshot.board_tail, ...(state.snapshot.blackboard_messages ?? [])].find((m) => m.seq === seq);
         if (msg) {
+          const senderLabel = actorDisplayName(msg.sender, state.snapshot);
           await mcpApp.sendMessage({
             role: "user",
             content: [
               {
                 type: "text",
-                text: `关于 Poly Swarm 群聊 #${msg.seq} (${msg.sender}): ${msg.text}`,
+                text: `关于 Poly Swarm 群聊 #${msg.seq} (${senderLabel}): ${msg.text}`,
               },
             ],
           });
@@ -3733,27 +5316,133 @@ function bindDomEvents(): void {
     });
   });
 
+  const applyGraphHoverHighlight = (scope: ParentNode = document) => {
+    const svg = scope.querySelector<SVGSVGElement>(".graph-svg");
+    if (!svg) return;
+    const nodeEls = [...svg.querySelectorAll<SVGGElement>("[data-graph-node]")];
+    const edgeEls = [...svg.querySelectorAll<SVGGElement>("[data-graph-edge]")];
+    if (!hoveredGraphTarget) {
+      svg.classList.remove("is-hover-active");
+      nodeEls.forEach((n) => n.classList.remove("is-hover-focus", "is-hover-dim"));
+      edgeEls.forEach((e) => e.classList.remove("is-hover-focus", "is-hover-dim"));
+      return;
+    }
+
+    const exists = hoveredGraphTarget.kind === "node"
+      ? nodeEls.some((n) => n.dataset.graphNode === hoveredGraphTarget!.id)
+      : edgeEls.some((e) => e.dataset.graphEdge === hoveredGraphTarget!.id);
+    if (!exists) {
+      hoveredGraphTarget = null;
+      svg.classList.remove("is-hover-active");
+      nodeEls.forEach((n) => n.classList.remove("is-hover-focus", "is-hover-dim"));
+      edgeEls.forEach((e) => e.classList.remove("is-hover-focus", "is-hover-dim"));
+      return;
+    }
+
+    const focusNodes = new Set<string>();
+    const focusEdges = new Set<string>();
+    if (hoveredGraphTarget.kind === "node") {
+      focusNodes.add(hoveredGraphTarget.id);
+      for (const edgeEl of edgeEls) {
+        const from = edgeEl.dataset.edgeFrom;
+        const to = edgeEl.dataset.edgeTo;
+        if (from === hoveredGraphTarget.id || to === hoveredGraphTarget.id) {
+          if (edgeEl.dataset.graphEdge) focusEdges.add(edgeEl.dataset.graphEdge);
+          if (from) focusNodes.add(from);
+          if (to) focusNodes.add(to);
+        }
+      }
+    } else {
+      focusEdges.add(hoveredGraphTarget.id);
+      const targetEdge = edgeEls.find((e) => e.dataset.graphEdge === hoveredGraphTarget!.id);
+      if (targetEdge?.dataset.edgeFrom) focusNodes.add(targetEdge.dataset.edgeFrom);
+      if (targetEdge?.dataset.edgeTo) focusNodes.add(targetEdge.dataset.edgeTo);
+    }
+
+    svg.classList.add("is-hover-active");
+    svg.querySelectorAll<SVGPathElement>("[data-convergence-from]").forEach((guide) => {
+      guide.classList.toggle("is-hover-focus", hoveredGraphTarget?.id === "repo" || focusNodes.has(guide.dataset.convergenceFrom ?? ""));
+    });
+    nodeEls.forEach((n) => {
+      const hit = Boolean(n.dataset.graphNode && focusNodes.has(n.dataset.graphNode));
+      n.classList.toggle("is-hover-focus", hit);
+      n.classList.toggle("is-hover-dim", !hit);
+    });
+    edgeEls.forEach((e) => {
+      const hit = Boolean(e.dataset.graphEdge && focusEdges.has(e.dataset.graphEdge));
+      e.classList.toggle("is-hover-focus", hit);
+      e.classList.toggle("is-hover-dim", !hit);
+    });
+  };
+
   const bindGraphSvgElements = (scope: ParentNode = document) => {
     scope.querySelectorAll<SVGGElement>("[data-graph-node], [data-graph-edge]").forEach((el) => {
+      const { graphNode, graphEdge } = el.dataset;
+      const hoverTarget = graphNode
+        ? { kind: "node" as const, id: graphNode }
+        : graphEdge
+          ? { kind: "edge" as const, id: graphEdge }
+          : null;
       const activate = (keyboard = false) => {
         stopGraphReplay();
-        const { graphNode, graphEdge } = el.dataset;
+        hoveredGraphTarget = null;
         state.selectedGraphNodeId = graphNode && state.selectedGraphNodeId !== graphNode ? graphNode : null;
         state.selectedGraphEdgeId = graphEdge && state.selectedGraphEdgeId !== graphEdge ? graphEdge : null;
         render();
         if (keyboard) [...document.querySelectorAll<SVGGElement>("[data-graph-node], [data-graph-edge]")]
           .find((item) => item.dataset.graphNode === graphNode && item.dataset.graphEdge === graphEdge)?.focus({ preventScroll: true });
       };
+      el.addEventListener("mouseenter", () => {
+        if (!hoverTarget) return;
+        hoveredGraphTarget = hoverTarget;
+        applyGraphHoverHighlight(scope);
+      });
+      el.addEventListener("mouseleave", () => {
+        if (hoverTarget && hoveredGraphTarget?.kind === hoverTarget.kind && hoveredGraphTarget.id === hoverTarget.id) {
+          hoveredGraphTarget = null;
+          applyGraphHoverHighlight(scope);
+        }
+      });
+      el.addEventListener("focus", () => {
+        if (!hoverTarget) return;
+        hoveredGraphTarget = hoverTarget;
+        applyGraphHoverHighlight(scope);
+      });
+      el.addEventListener("blur", () => {
+        if (hoverTarget && hoveredGraphTarget?.kind === hoverTarget.kind && hoveredGraphTarget.id === hoverTarget.id) {
+          hoveredGraphTarget = null;
+          applyGraphHoverHighlight(scope);
+        }
+      });
       el.addEventListener("click", () => activate());
       el.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           activate(true);
+        } else if (event.key === "Escape" && (state.selectedGraphNodeId || state.selectedGraphEdgeId)) {
+          event.preventDefault();
+          hoveredGraphTarget = null;
+          state.selectedGraphNodeId = state.selectedGraphEdgeId = null;
+          render();
+          document.querySelector<HTMLElement>(".graph-canvas-wrap")?.focus({ preventScroll: true });
         }
       });
     });
+    applyGraphHoverHighlight(scope);
   };
   bindGraphSvgElements(document);
+
+  const flowGraphEl = document.querySelector<HTMLElement>(".flow-graph");
+  if (flowGraphEl) {
+    flowGraphEl.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && (state.selectedGraphNodeId || state.selectedGraphEdgeId)) {
+        event.preventDefault();
+        hoveredGraphTarget = null;
+        state.selectedGraphNodeId = state.selectedGraphEdgeId = null;
+        render();
+      }
+    });
+  }
 
   const graphScrub = document.querySelector<HTMLInputElement>("input[data-graph-scrub]");
   if (graphScrub) {
@@ -3768,9 +5457,14 @@ function bindDomEvents(): void {
       if (countEl) countEl.textContent = `${nextCount} / ${total}`;
       const replayLabelB = document.querySelector<HTMLElement>(".graph-replay-label b");
       if (replayLabelB) replayLabelB.textContent = `${nextCount} / ${total}`;
+      const progressFill = document.querySelector<HTMLElement>(".graph-hud-scrubber .graph-progress-fill");
+      if (progressFill) {
+        const pct = total > 0 ? Math.round((nextCount / total) * 100) : 0;
+        progressFill.style.width = `${pct}%`;
+      }
       const wrap = document.querySelector<HTMLElement>(".graph-canvas-wrap");
       if (wrap && snap?.dispatch_graph) {
-        const { graph, running, liveEdges, mode, selectedNode, selectedEdge, event } = computeGraphCanvasRender(snap);
+        const { source, graph, running, liveEdges, mode, selectedNode, selectedEdge, event, entryTags, workerActivities, animated } = computeGraphCanvasRender(snap);
         wrap.innerHTML = renderDispatchGraphSvg(graph, {
           filterMode: mode,
           selectedNodeId: selectedNode?.id,
@@ -3778,16 +5472,34 @@ function bindDomEvents(): void {
           activeEdgeIds: liveEdges,
           pulseNodeIds: running,
           zoom: state.graphZoom,
+          density: state.graphDensityMode,
+          animated,
+          replaying: true,
+          baseBranch: snap.swarm?.base_branch ?? null,
+          entryTags,
+          workerActivities,
+          reserveEdges: source.edges,
         });
         bindGraphSvgElements(wrap);
+        syncGraphFitToDom();
         const eventEl = document.querySelector<HTMLElement>(".graph-hud-event");
         if (eventEl) {
           eventEl.innerHTML = event
             ? `<span class="badge ${edgeKindCssClass(event.kind)}">${getLanguage() === "en" ? esc(event.kind.replaceAll("_", " ")) : esc(graphEdgeKindLabel(event.kind))}</span>
-              <span class="graph-event-route">${esc(boardSenderLabel(event.from_node))} → ${esc(boardSenderLabel(event.to_node))}</span>
+              <span class="graph-event-route">${esc(actorDisplayName(event.from_node, snap))} → ${esc(actorDisplayName(event.to_node, snap))}</span>
               ${event.seq ? `<button class="md-seq-ref" type="button" data-action="scroll-seq" data-seq="${esc(event.seq)}">#${esc(event.seq)} ↗</button>` : ""}
               <time class="muted">${esc(fmtTime(event.created_at))}</time>`
             : `<span class="muted">${tr("从本轮第一条记录开始", "Starting at the first recorded event")}</span>`;
+        }
+        const tickerEl = document.querySelector<HTMLElement>(".graph-event-ticker");
+        if (tickerEl) {
+          tickerEl.outerHTML = renderGraphEventTickerHtml(graph, snap, true, source.timeline.length);
+          document.querySelectorAll<HTMLButtonElement>('.graph-event-ticker [data-action="scroll-seq"]').forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const seq = Number(btn.dataset.seq);
+              if (Number.isInteger(seq) && seq > 0) scrollToBoardSeq(seq);
+            });
+          });
         }
       }
     });
@@ -3849,6 +5561,7 @@ function bindDomEvents(): void {
       if (allowClear && !wasMoved && (state.selectedGraphNodeId || state.selectedGraphEdgeId)) {
         const target = e.target as Element | null;
         if (!target?.closest("[data-graph-node], [data-graph-edge], button, input")) {
+          hoveredGraphTarget = null;
           state.selectedGraphNodeId = state.selectedGraphEdgeId = null;
           render();
         }
@@ -3871,16 +5584,82 @@ function bindDomEvents(): void {
   }
 }
 
-function shouldPausePolling(ignoreInFlight = false): boolean {
-  if ((embeddedSwarmId && document.getElementById(dashboardRootId)?.hidden) ||
-      teamBusy || (!ignoreInFlight && pollInFlight) || preferencesBusy || isImeComposing || state.actionInFlight ||
-      state.switchTargetWorker !== null || mentionPopup.open || state.savingPolicy ||
-      state.savingAllConfigs || state.savingBackends.size > 0 || state.agyCompanySaving || state.agyImportOpen ||
-      state.staffEditorDraft !== null || Date.now() - lastInputAt < 800 ||
-      Date.now() - lastUserScrollAt < 1200) return true;
+function shouldDeferPoll(): boolean {
+  if (
+    teamBusy ||
+    preferencesBusy ||
+    isImeComposing ||
+    state.actionInFlight ||
+    state.switchTargetWorker !== null ||
+    mentionPopup.open ||
+    state.savingPolicy ||
+    state.savingAllConfigs ||
+    state.savingBackends.size > 0 ||
+    state.agyCompanySaving ||
+    state.agyImportOpen ||
+    state.staffEditorDraft !== null ||
+    Date.now() - lastInputAt < 800 ||
+    Date.now() - lastUserScrollAt < 1200
+  ) {
+    return true;
+  }
   const active = document.activeElement;
-  return Boolean(active?.matches("input, textarea, select, [contenteditable=true]") ||
-    active?.closest(".identity-editor, #topo-add-form, [data-layer-backend-card]"));
+  return Boolean(
+    active?.matches("input, textarea, select, [contenteditable=true]") ||
+      active?.closest(".identity-editor, #topo-add-form, [data-layer-backend-card]"),
+  );
+}
+
+function cleanupGraphObservers(): void {
+  if (graphFitRafId !== null) {
+    window.cancelAnimationFrame(graphFitRafId);
+    graphFitRafId = null;
+  }
+  stopGraphReplay(true);
+  stopTimelineReplay();
+  if (graphResizeObserver) {
+    graphResizeObserver.disconnect();
+    graphResizeObserver = null;
+  }
+  observedGraphViewport = null;
+}
+
+export function disposeEmbeddedWorkbench(): void {
+  workbenchDisposed = true;
+  pollScheduler.dispose();
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (highlightTimer !== null) {
+    window.clearTimeout(highlightTimer);
+    highlightTimer = null;
+  }
+  if (mentionBlurTimer !== null) {
+    window.clearTimeout(mentionBlurTimer);
+    mentionBlurTimer = null;
+  }
+  cleanupGraphObservers();
+  if (visibilityListener) {
+    document.removeEventListener("visibilitychange", visibilityListener);
+    visibilityListener = null;
+  }
+  dashboardRequest += 1;
+  candidateRequest += 1;
+  resetDetailSyncState();
+}
+
+export function setEmbeddedWorkbenchHidden(
+  hidden: boolean,
+  opts?: { forceDetail?: boolean; skipNoopRender?: boolean },
+): void {
+  if (workbenchDisposed) return;
+  if (hidden) {
+    cleanupGraphObservers();
+    pollScheduler.setHidden(true);
+  } else {
+    pollScheduler.setHidden(isWorkbenchHidden(), opts);
+  }
 }
 
 type EmbeddedWorkbench = { app: App; rootId: string; swarmId: string };
@@ -3888,6 +5667,7 @@ type EmbeddedWorkbench = { app: App; rootId: string; swarmId: string };
 export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<void> {
   const firstOpen = embeddedSwarmId === null;
   if (!firstOpen && embeddedSwarmId !== input.swarmId) {
+    pollScheduler.bumpEpoch();
     ++dashboardRequest;
     state.selectedSwarmId = input.swarmId;
     state.selectedTeamId = state.historySwarmId = state.historyTeamId = null;
@@ -3897,14 +5677,27 @@ export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<v
     resetWorkerSelection();
   }
   embeddedSwarmId = input.swarmId;
+  workbenchDisposed = false;
   hostTheme = input.app.getHostContext()?.theme ?? hostTheme;
   if (firstOpen) await startDashboard(input);
-  else if (connected) await refreshDashboard().catch((err) => showToast(String(err)));
+  else if (connected) {
+    setEmbeddedWorkbenchHidden(false, { forceDetail: true, skipNoopRender: false });
+  }
 }
 
 export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void> {
   if (embedded) dashboardRootId = embedded.rootId;
+  workbenchDisposed = false;
   applyPreferences();
+  if (!visibilityListener) {
+    visibilityListener = () => {
+      if (workbenchDisposed) return;
+      const hidden = isWorkbenchHidden();
+      if (hidden) cleanupGraphObservers();
+      pollScheduler.setHidden(hidden);
+    };
+    document.addEventListener("visibilitychange", visibilityListener);
+  }
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !state.blackboardOpen || !(event.target instanceof Element)
       || !event.target.closest("#coordination-board")) return;
@@ -3935,11 +5728,14 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     }
   });
   wide.addEventListener("change", () => {
-    if (embedded && document.getElementById(dashboardRootId)?.hidden) return;
+    if (isWorkbenchHidden()) return;
     render();
-    void refreshDashboard().catch((err) => showToast(String(err)));
+    void refreshDashboard(false, false).catch((err) => showToast(String(err)));
   });
   window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => applyPreferences(hostTheme));
+  reducedMotionMedia.addEventListener("change", () => {
+    if (state.activeTab === "graph" && state.flowSection === "graph") render();
+  });
   const browser = embedded ? null : readBrowserWorkbench();
   isMcpMode = browser?.isMcp ?? true;
   if (browser && !browser.isMcp) {
@@ -3964,6 +5760,7 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     const consumeResult = (snap: DashboardSnapshot) => {
       if (snap.active_conversation_id && state.conversationId && snap.active_conversation_id !== state.conversationId) return;
       if (state.historyBrowsingMode && !snap.swarm) return;
+      pollScheduler.bumpEpoch();
       ++dashboardRequest;
       if (snap.surface === "global") {
         state.surfaceMode = "global";
@@ -3983,23 +5780,33 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
       if (state.surfaceMode !== "global" && snap.ui_focus?.swarm_id && snap.ui_focus.swarm_id === snap.swarm?.id) {
         state.lastFocusSeq = Math.max(state.lastFocusSeq, snap.ui_focus.seq);
         if (snap.ui_focus.worker_name) {
-          state.selectedWorkerName = snap.ui_focus.worker_name;
-          state.workerDetailOpen = snap.ui_focus.tab === "detail";
+          if (state.selectedWorkerName !== snap.ui_focus.worker_name) {
+            selectActiveWorker(snap.ui_focus.worker_name, {
+              openDetail: snap.ui_focus.tab === "detail",
+              keepDetailOpen: true,
+            });
+          } else if (snap.ui_focus.tab === "detail") {
+            state.workerDetailOpen = true;
+          }
         }
         if (!state.globalOverride && snap.ui_focus.tab) applyTab(snap.ui_focus.tab);
       }
       state.snapshot = snap;
+      reconcileAgySelection();
       render();
     };
     let pending: DashboardSnapshot | null = null;
     app.ontoolinput = ({ arguments: args }) => {
       applySessionHints(args);
       if (!args) return;
+      let epochBumped = false;
       if (args.surface === "global") {
         state.surfaceMode = "global";
         state.globalOverride = false;
       }
       if (typeof args.swarm_id === "string" && args.swarm_id) {
+        pollScheduler.bumpEpoch();
+        epochBumped = true;
         ++dashboardRequest;
         if (state.selectedSwarmId !== args.swarm_id) resetWorkerSelection();
         state.historyBrowsingMode = state.historyDrawerOpen = state.globalOverride = false;
@@ -4008,6 +5815,8 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
         state.selectedSwarmId = args.swarm_id;
       }
       if (typeof args.team_id === "string" && args.team_id) {
+        pollScheduler.bumpEpoch();
+        epochBumped = true;
         ++dashboardRequest;
         if (!args.swarm_id && state.selectedTeamId !== args.team_id) {
           state.selectedSwarmId = null;
@@ -4016,12 +5825,18 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
         state.selectedTeamId = args.team_id;
       }
       if (typeof args.worker_name === "string" && args.worker_name) {
-        state.selectedWorkerName = args.worker_name;
-        state.workerDetailOpen = true;
+        if (state.selectedWorkerName !== args.worker_name) {
+          selectActiveWorker(args.worker_name, { openDetail: true });
+        } else {
+          state.workerDetailOpen = true;
+        }
       }
       if (typeof args.tab === "string") {
         applyTab(args.tab as WorkbenchTab);
         state.userSelectedTab = true;
+      }
+      if (epochBumped && connected && !isWorkbenchHidden()) {
+        pollScheduler.scheduleNext();
       }
     };
 
@@ -4031,8 +5846,14 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
         if (snap && Array.isArray(snap.backends)) pending = snap;
         return;
       }
-      if (snap && Array.isArray(snap.backends)) consumeResult(snap);
-      void refreshDashboard().catch((err) => showToast(String(err)));
+      if (snap && Array.isArray(snap.backends) && !isWorkbenchHidden()) consumeResult(snap);
+      void pollScheduler.trigger({ fromPoll: false, skipNoopRender: true }).catch((err) => showToast(String(err)));
+    };
+
+    app.ontoolcancelled = () => {
+      if (connected && !isWorkbenchHidden()) {
+        pollScheduler.scheduleNext();
+      }
     };
 
     app.onhostcontextchanged = (ctx) => {
@@ -4043,8 +5864,13 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
       applyPreferences(hostTheme);
       if (connected && (previous !== state.conversationId || previousRepo !== state.repoRoot)) {
-        void refreshDashboard().catch((err) => showToast(String(err)));
+        void refreshDashboard(false, true).catch((err) => showToast(String(err)));
       }
+    };
+
+    app.onteardown = async () => {
+      disposeEmbeddedWorkbench();
+      return {};
     };
 
     await app.connect();
@@ -4065,21 +5891,18 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     if (pendingSnap) consumeResult(pendingSnap);
   }
   connected = true;
-  try {
-    const result = await callBackendTool<{ ui_preferences: UiPreferencesRecord }>(
-      "app_preferences", { op: "get" }, { method: "GET", url: "/api/preferences" },
-    );
-    applyServerPreferences(result.ui_preferences);
-  } catch (err) {
-    console.error("[poly-swarm ui] preferences:", err);
+  if (!isWorkbenchHidden()) {
+    try {
+      const result = await callBackendTool<{ ui_preferences: UiPreferencesRecord }>(
+        "app_preferences", { op: "get" }, { method: "GET", url: "/api/preferences" },
+      );
+      applyServerPreferences(result.ui_preferences);
+    } catch (err) {
+      console.error("[poly-swarm ui] preferences:", err);
+    }
   }
-  await refreshDashboard().catch((err) => showToast(String(err)));
-
-  window.setInterval(() => {
-    if (shouldPausePolling()) return;
-    pollInFlight = true;
-    refreshDashboard(true).catch(() => {}).finally(() => { pollInFlight = false; });
-  }, 800);
+  await refreshDashboard(false, true).catch((err) => showToast(String(err)));
+  pollScheduler.scheduleNext();
 }
 
 export function reportDashboardError(err: unknown): void {

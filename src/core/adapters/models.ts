@@ -5,7 +5,7 @@ import { buildAugmentedPath, type BackendOverrideConfig } from "../config.js";
 
 const execFileAsync = promisify(execFile);
 
-const STATIC_FALLBACK_MODELS: Record<Exclude<BackendId, "mock">, BackendModelOption[]> = {
+const STATIC_FALLBACK_MODELS: Partial<Record<Exclude<BackendId, "mock">, BackendModelOption[]>> = {
   agy: [
     { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
     { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" },
@@ -15,6 +15,13 @@ const STATIC_FALLBACK_MODELS: Record<Exclude<BackendId, "mock">, BackendModelOpt
     { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
     { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" },
     { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" },
+  ],
+  "claude-code": [
+    { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+    { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+    { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
+    { id: "claude-opus-4-5", label: "Claude Opus 4.5" },
+    { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
   ],
   codex: [
     { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
@@ -283,5 +290,9 @@ export function getStaticFallbackModels(
   backend: Exclude<BackendId, "mock">,
   override?: BackendOverrideConfig,
 ): BackendModelOption[] {
+  if (backend.startsWith("custom:")) {
+    // Custom agents have no static catalog; only a configured default is safe.
+    return mergeModelOptions([], [], override?.defaultModel, null);
+  }
   return mergeModelOptions([], STATIC_FALLBACK_MODELS[backend] ?? [], override?.defaultModel, null);
 }

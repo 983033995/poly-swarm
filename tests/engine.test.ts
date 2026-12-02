@@ -4,13 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import type { AdapterRunInput, WorkerAdapter } from "../src/core/adapters/base.js";
+import type { AdapterRunInput, AdapterRunResult, WorkerAdapter } from "../src/core/adapters/base.js";
 import { AdapterRegistry, REAL_BACKEND_IDS } from "../src/core/adapters/registry.js";
 import { AgyAccounts } from "../src/core/agy_accounts.js";
-import type { BackendId } from "../src/shared/types.js";
+import { buildTerminalTakeover, shellSingleQuote } from "../src/core/terminal_takeover.js";
+import type { ApprovalOptionItem, BackendId, SwarmRecord, WorkerRecord } from "../src/shared/types.js";
 import { loadPolySwarmConfig, type PolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB } from "../src/core/db.js";
-import { PolySwarmEngine, truncateUtf8Bytes } from "../src/core/engine.js";
+import { PolySwarmEngine, WORKBENCH_HEARTBEAT_TTL_MS, truncateUtf8Bytes } from "../src/core/engine.js";
+import { resolveDispatchPolicy, resolveWorkerDispatch } from "../src/core/policy.js";
+import { EAST_ASIAN_AVATAR_IDS } from "../src/shared/avatars.js";
 import { StallWatchdog } from "../src/core/watchdog.js";
 import { WorkflowRunner } from "../src/core/workflow.js";
 import { runGit, WorkspaceManager } from "../src/core/worktree.js";
@@ -32,6 +35,163 @@ async function initTempRepo(): Promise<string> {
   await runGit(dir, ["add", "-A"]);
   await runGit(dir, ["commit", "-m", "init"]);
   return dir;
+}
+
+interface MockApprovalDirective {
+  approvals?: Array<{
+    title: string;
+    actionKind?: string;
+    preview?: string;
+    toolName?: string;
+    rawTargetPaths?: string[];
+    options?: ApprovalOptionItem[];
+  }>;
+}
+
+function stripApprovalsFromPrompt(prompt: string, directive: MockApprovalDirective): string {
+  const rest: MockApprovalDirective = { ...directive };
+  delete rest.approvals;
+  const json = JSON.stringify(rest);
+  const marker = "[MOCK:";
+  const idx = prompt.lastIndexOf(marker);
+  if (idx < 0) return json;
+  const start = prompt.indexOf("{", idx);
+  if (start < 0) return json;
+  let depth = 0;
+  let end = -1;
+  for (let i = start; i < prompt.length; i += 1) {
+    if (prompt[i] === "{") depth += 1;
+    else if (prompt[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  if (end < 0) return json;
+  return `${prompt.slice(0, start)}${json}${prompt.slice(end)}`;
+}
+
+function parseMockJson(prompt: string): MockApprovalDirective {
+  const marker = "[MOCK:";
+  const idx = prompt.lastIndexOf(marker);
+  if (idx < 0) return {};
+  const start = prompt.indexOf("{", idx);
+  if (start < 0) return {};
+  let depth = 0;
+  let end = -1;
+  for (let i = start; i < prompt.length; i += 1) {
+    if (prompt[i] === "{") depth += 1;
+    else if (prompt[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  if (end < 0) return {};
+  try {
+    return JSON.parse(prompt.slice(start, end)) as MockApprovalDirective;
+  } catch {
+    return {};
+  }
+}
+
+function installApprovalMock(engine: PolySwarmEngine): void {
+  const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+  const orig = registry.get.bind(registry);
+  registry.get = ((id: BackendId): WorkerAdapter => {
+    const real = orig(id);
+    if (id !== "mock") return real;
+    return {
+      ...real,
+      async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+        const directive = parseMockJson(input.prompt);
+        if (directive.approvals?.length && input.approvalBridge) {
+          for (const item of directive.approvals) {
+            const options = item.options ?? [
+              { option_id: "allow-once", label: "Allow once", kind: "allow_once" },
+              { option_id: "reject-once", label: "Reject", kind: "reject_once" },
+            ];
+            const resolution = await input.approvalBridge.requestApproval({
+              rpcId: `rpc-${item.title}`,
+              connectionId: "mock-conn",
+              toolName: item.toolName ?? "Bash",
+              actionKind: item.actionKind ?? "execute",
+              title: item.title,
+              preview: item.preview ?? item.title,
+              rawTargetPaths: item.rawTargetPaths,
+              options,
+            }, input.signal);
+            input.onEvent({ kind: "tool_result", title: item.title, content: resolution.decision });
+            if (resolution.decision !== "allow_once") {
+              return {
+                ok: false,
+                outputText: "",
+                sessionId: input.sessionId ?? "mock-denied",
+                errorKind: resolution.decision === "cancelled" ? "cancelled" : "permission_denied",
+                errorMessage: `approval ${resolution.decision}`,
+                usage: { accuracy: "exact", input_tokens: 1, output_tokens: 0, total_tokens: 1, cost_usd: 0 },
+                durationMs: 1,
+                toolCallsCount: 1,
+                exitCode: 1,
+              };
+            }
+            input.approvalBridge.markDelivery?.(resolution.approvalId, "sent");
+          }
+          return real.runTurn({
+            ...input,
+            approvalBridge: undefined,
+            prompt: stripApprovalsFromPrompt(input.prompt, directive),
+          });
+        }
+        return real.runTurn(input);
+      },
+    };
+  }) as AdapterRegistry["get"];
+}
+
+function takeoverSwarm(repo: string): SwarmRecord {
+  return {
+    id: "swarm-takeover",
+    title: "takeover",
+    repo_root: repo,
+    base_branch: "main",
+    status: "active",
+    plan_json: null,
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+function takeoverWorker(repo: string, patch: Partial<WorkerRecord> = {}): WorkerRecord {
+  return {
+    id: "worker-takeover",
+    swarm_id: "swarm-takeover",
+    name: "dev",
+    role: "author",
+    capability: "author",
+    backend: "codex",
+    model: null,
+    effort: null,
+    state: "waiting",
+    workspace_mode: "share",
+    workspace_path: repo,
+    worktree_branch: null,
+    session_id: "ses-1",
+    needs_handoff: 0,
+    auto_fallback: 0,
+    review_of: null,
+    channels_json: "[]",
+    last_read_seq: 0,
+    last_post_seq: 0,
+    last_error: null,
+    created_at: 1,
+    updated_at: 1,
+    ...patch,
+  };
 }
 
 async function waitForCondition(fn: () => boolean, timeoutMs = 5000): Promise<void> {
@@ -136,10 +296,18 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
         brief: "Check the committed fixture.",
       });
       assert.match(brief_message.text, /【工作区提示】[^\n]*HEAD/);
-      assert.match(brief_message.text, /Check the committed fixture\./);
+      assert.match(brief_message.text, /^@isolated Check the committed fixture\./);
       assert.equal(fs.readFileSync(path.join(worker.workspace_path, "app.ts"), "utf8"), "export const v = 1;\n");
       assert.equal(fs.readFileSync(path.join(repo, "app.ts"), "utf8"), "export const v = 2;\n");
       await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "isolated")?.status === "completed");
+      // Cold recovery after intervening board traffic still gets the original assigned scope.
+      for (let n = 0; n < 45; n++) db.postBoardMessage({ swarm_id: swarm.id, sender: "coordinator", text: "unrelated" });
+      const trigger = db.postBoardMessage({ swarm_id: swarm.id, sender: "coordinator", text: "Resume from checked state." }).message;
+      const cold = { ...db.getWorker(swarm.id, worker.name)!, session_id: null, needs_handoff: 1, last_read_seq: trigger.seq - 1 };
+      const prompt = (engine as unknown as { buildWorkerPrompt(s: typeof swarm, w: typeof cold, t: typeof trigger): {prompt: string} })
+        .buildWorkerPrompt(swarm, cold, trigger).prompt;
+      assert.match(prompt, /Original assignment .*Check the committed fixture/s);
+      assert.match(prompt, /Current Trigger Message .*Resume from checked state/s);
     } finally {
       engine.shutdown();
       db.close();
@@ -1932,6 +2100,1525 @@ console.log(JSON.stringify({
     } finally {
       engine3.shutdown();
       db3.close();
+    }
+  });
+
+  it("recovers once on readonly permission_denied via same-session resume, caps at 1 retry, and never retries write", async () => {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-perm-recover-");
+    const db = new PolySwarmDB(dataDir);
+    const config = loadPolySwarmConfig(path.join(dataDir, "backends.json"));
+    config.backends.mock = { enabled: true };
+    const engine = new PolySwarmEngine({ db, config });
+    try {
+      const swarm = await engine.createSwarm({ title: "Permission recovery", repo_root: repo });
+
+      // 1) Researcher gets permission_denied -> auto-resumes once in same session (override prompt has no MOCK error) -> succeeds
+      // Also verify an unread message arriving before recovery does NOT get prematurely marked as read by promptOverride.
+      await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "res-once",
+        role: "researcher",
+        backend: "mock",
+        workspace_mode: "inherit",
+        brief:
+          'Research repo [MOCK:{"sleepMs":150,"errorKind":"permission_denied","errorMessage":"Grok headless readonly run was cancelled: tool approval required for Execute `python3`. Readonly workers have no approval channel; the action was not executed.","sessionId":"ses-ro-1"}]',
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const { message: midMsg } = await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: "coordinator",
+        channel: "main",
+        tag: "update",
+        text: "Mid-turn unread context note",
+        suppressWake: true,
+      });
+      await waitForCondition(() => db.getWorker(swarm.id, "res-once")?.state === "waiting");
+      const roTurns = db.listWorkerTurns(swarm.id, "res-once");
+      assert.equal(roTurns.length, 2);
+      assert.equal(roTurns[0]!.status, "completed");
+      assert.equal(roTurns[0]!.session_id_used, "ses-ro-1");
+      assert.equal(roTurns[1]!.error_kind, "permission_denied");
+      const roWorkerAfter = db.getWorker(swarm.id, "res-once")!;
+      assert.ok(roWorkerAfter.last_read_seq < midMsg.seq);
+      const boardMsgs = db.readBoardTail(swarm.id, 50);
+      assert.ok(boardMsgs.some((m) => m.text.includes("[recover]") && m.text.includes("@res-once")));
+
+      // 2) Researcher whose second turn ALSO returns permission_denied must NOT loop (>2 turns)
+      const secondEngineDb = new PolySwarmDB(makeTempDir("poly-perm-cap-"));
+      const alwaysFailEngine = new PolySwarmEngine({ db: secondEngineDb, config });
+      const origGet = (alwaysFailEngine as unknown as { registry: AdapterRegistry }).registry.get.bind(
+        (alwaysFailEngine as unknown as { registry: AdapterRegistry }).registry,
+      );
+      let callCount = 0;
+      (alwaysFailEngine as unknown as { registry: AdapterRegistry }).registry.get = (id: BackendId) => {
+        const real = origGet(id);
+        if (id !== "mock") return real;
+        return {
+          ...real,
+          runTurn: async (input) => {
+            callCount += 1;
+            const res = await real.runTurn(input);
+            return {
+              ...res,
+              ok: false,
+              errorKind: "permission_denied",
+              errorMessage: "tool approval required for second-cmd. Readonly workers have no approval channel.",
+              sessionId: "ses-ro-loop",
+            };
+          },
+        };
+      };
+      try {
+        const sw2 = await alwaysFailEngine.createSwarm({ title: "Perm cap", repo_root: repo });
+        await alwaysFailEngine.addWorker({
+          swarm_id: sw2.id,
+          name: "res-cap",
+          role: "researcher",
+          backend: "mock",
+          workspace_mode: "inherit",
+          brief: "Research with repeated denial",
+        });
+        await waitForCondition(() => secondEngineDb.getWorker(sw2.id, "res-cap")?.state === "error");
+        assert.equal(callCount, 2);
+        assert.equal(secondEngineDb.listWorkerTurns(sw2.id, "res-cap").length, 2);
+      } finally {
+        alwaysFailEngine.shutdown();
+        secondEngineDb.close();
+      }
+
+      // 3) Author (write mode) getting permission_denied must NOT auto-retry
+      await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "dev-deny",
+        role: "author",
+        backend: "mock",
+        workspace_mode: "share",
+        brief:
+          'Write code [MOCK:{"errorKind":"permission_denied","errorMessage":"tool approval required for write","sessionId":"ses-wr-1"}]',
+      });
+      await waitForCondition(() => db.getWorker(swarm.id, "dev-deny")?.state === "error");
+      const wrTurns = db.listWorkerTurns(swarm.id, "dev-deny");
+      assert.equal(wrTurns.length, 1);
+      assert.equal(
+        db.readBoardTail(swarm.id, 50).some((m) => m.text.includes("[recover]") && m.text.includes("@dev-deny")),
+        false,
+      );
+
+      // 4) Cancelling during recovery cancels cleanly without starting a second turn
+      const sw3 = await engine.createSwarm({ title: "Perm cancel", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: sw3.id,
+        name: "res-cancel",
+        role: "researcher",
+        backend: "mock",
+        workspace_mode: "inherit",
+        brief:
+          'Cancel test [MOCK:{"sleepMs":120,"errorKind":"permission_denied","errorMessage":"tool approval required for cmd","sessionId":"ses-ro-cancel"}]',
+      });
+      await waitForCondition(() => db.listWorkerTurns(sw3.id, "res-cancel").length === 1);
+      assert.equal(engine.cancelWorkerTurn(sw3.id, "res-cancel"), true);
+      await waitForCondition(() => db.getWorker(sw3.id, "res-cancel")?.state === "stopped");
+      assert.equal(db.listWorkerTurns(sw3.id, "res-cancel").length, 1);
+
+      // 5) Cancelling during post-turn readonly audit cancels cleanly without starting recovery
+      const auditDb = new PolySwarmDB(makeTempDir("poly-perm-audit-cancel-"));
+      const auditEngine = new PolySwarmEngine({ db: auditDb, config });
+      const auditOrigGet = (auditEngine as unknown as { registry: AdapterRegistry }).registry.get.bind(
+        (auditEngine as unknown as { registry: AdapterRegistry }).registry,
+      );
+      (auditEngine as unknown as { registry: AdapterRegistry }).registry.get = (id: BackendId) => {
+        const real = auditOrigGet(id);
+        if (id !== "mock") return real;
+        return {
+          ...real,
+          runTurn: async (input) => {
+            const res = await real.runTurn(input);
+            return {
+              ...res,
+              ok: false,
+              errorKind: "permission_denied",
+              errorMessage: "tool approval required for cmd",
+              sessionId: "ses-ro-audit-cancel",
+            };
+          },
+        };
+      };
+      let enterAudit!: () => void;
+      const enteredAudit = new Promise<void>((r) => {
+        enterAudit = r;
+      });
+      let releaseAudit!: () => void;
+      const waitAudit = new Promise<void>((r) => {
+        releaseAudit = r;
+      });
+      const origDetect = auditEngine.workspace.detectAndRollbackUnauthorizedWrites.bind(auditEngine.workspace);
+      auditEngine.workspace.detectAndRollbackUnauthorizedWrites = async (...args) => {
+        enterAudit();
+        await waitAudit;
+        return origDetect(...args);
+      };
+      try {
+        const sw4 = await auditEngine.createSwarm({ title: "Audit cancel", repo_root: repo });
+        await auditEngine.addWorker({
+          swarm_id: sw4.id,
+          name: "res-audit-cancel",
+          role: "researcher",
+          backend: "mock",
+          workspace_mode: "inherit",
+          brief: "Cancel during readonly audit",
+        });
+        await enteredAudit;
+        assert.equal(auditEngine.cancelWorkerTurn(sw4.id, "res-audit-cancel"), true);
+        releaseAudit();
+        await waitForCondition(() => auditDb.getWorker(sw4.id, "res-audit-cancel")?.state === "stopped");
+        assert.equal(auditDb.listWorkerTurns(sw4.id, "res-audit-cancel").length, 1);
+        assert.equal(
+          auditDb.readBoardTail(sw4.id, 50).some((m) => m.text.includes("[recover]") && m.text.includes("@res-audit-cancel")),
+          false,
+        );
+      } finally {
+        releaseAudit();
+        auditEngine.shutdown();
+        auditDb.close();
+      }
+
+      // 6) Cancelling during post-turn readonly audit on a successful review prevents publishing [review_pass]
+      const okCancelDb = new PolySwarmDB(makeTempDir("poly-perm-audit-ok-cancel-"));
+      const okCancelEngine = new PolySwarmEngine({ db: okCancelDb, config });
+      const okCancelOrigGet = (okCancelEngine as unknown as { registry: AdapterRegistry }).registry.get.bind(
+        (okCancelEngine as unknown as { registry: AdapterRegistry }).registry,
+      );
+      (okCancelEngine as unknown as { registry: AdapterRegistry }).registry.get = (id: BackendId) => {
+        const real = okCancelOrigGet(id);
+        if (id !== "mock") return real;
+        return {
+          ...real,
+          runTurn: async (input) => {
+            const res = await real.runTurn(input);
+            return {
+              ...res,
+              ok: true,
+              errorKind: "none",
+              outputText: "@coordinator [review_pass] fixture",
+              sessionId: "ses-ro-ok-cancel",
+            };
+          },
+        };
+      };
+      let enterOkAudit!: () => void;
+      const enteredOkAudit = new Promise<void>((r) => {
+        enterOkAudit = r;
+      });
+      let releaseOkAudit!: () => void;
+      const waitOkAudit = new Promise<void>((r) => {
+        releaseOkAudit = r;
+      });
+      const origOkDetect = okCancelEngine.workspace.detectAndRollbackUnauthorizedWrites.bind(okCancelEngine.workspace);
+      okCancelEngine.workspace.detectAndRollbackUnauthorizedWrites = async (...args) => {
+        enterOkAudit();
+        await waitOkAudit;
+        return origOkDetect(...args);
+      };
+      try {
+        const sw5 = await okCancelEngine.createSwarm({ title: "Audit ok cancel", repo_root: repo });
+        await okCancelEngine.addWorker({
+          swarm_id: sw5.id,
+          name: "rev-audit-cancel",
+          role: "verifier",
+          backend: "mock",
+          workspace_mode: "inherit",
+          brief: "Review fixture",
+        });
+        await enteredOkAudit;
+        assert.equal(okCancelEngine.cancelWorkerTurn(sw5.id, "rev-audit-cancel"), true);
+        releaseOkAudit();
+        await waitForCondition(() => okCancelDb.getWorker(sw5.id, "rev-audit-cancel")?.state === "stopped");
+        const turn = okCancelDb.getLatestWorkerTurn(sw5.id, "rev-audit-cancel")!;
+        assert.equal(turn.status, "cancelled");
+        assert.equal(
+          okCancelDb
+            .readBoardTail(sw5.id, 50)
+            .some((m) => m.sender === "rev-audit-cancel" && m.text.includes("review_pass")),
+          false,
+        );
+      } finally {
+        releaseOkAudit();
+        okCancelEngine.shutdown();
+        okCancelDb.close();
+      }
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("suspends a mock write approval until respondApproval, and hides approval text from the model snapshot", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-approval-allow-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    const engine = new PolySwarmEngine({ db, config });
+    installApprovalMock(engine);
+    let approvalRequests = 0;
+    const requestApproval = engine.approvals.requestApproval.bind(engine.approvals);
+    engine.approvals.requestApproval = (async (...args: Parameters<typeof engine.approvals.requestApproval>) => {
+      approvalRequests += 1;
+      return requestApproval(...args);
+    }) as typeof engine.approvals.requestApproval;
+    try {
+      const swarm = await engine.createSwarm({ title: "Approval allow", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "dev",
+        role: "author",
+        backend: "mock",
+        model: "fixture",
+        workspace_mode: "inherit",
+        brief: '[MOCK:{"approvals":[{"title":"Edit app.ts","actionKind":"write","preview":"patch <script>"}],"text":"@coordinator [done] edited","sessionId":"ses-ok"}]',
+      });
+      await waitForCondition(() => db.listSwarmApprovals(swarm.id, { status: "pending" }).length === 1);
+      const dash = await engine.getDashboardSnapshot(swarm.id);
+      assert.equal(dash.pending_approval_count, 1);
+      assert.equal(dash.pending_approvals?.[0]?.title, "Edit app.ts");
+      assert.equal(dash.ui_action_token, engine.getUiActionToken());
+      assert.equal(dash.workers.find((worker) => worker.name === "dev")?.pending_approval_count, 1);
+      assert.equal(dash.workers.find((worker) => worker.name === "dev")?.takeover?.supported, false);
+      const model = await engine.getModelSnapshot(swarm.id);
+      assert.equal(model.pending_approvals, undefined);
+      assert.equal(model.ui_action_token, undefined);
+      assert.equal(model.pending_approval_count, 1);
+      assert.equal(model.workers.find((worker) => worker.name === "dev")?.takeover, undefined);
+      assert.equal(model.workers.find((worker) => worker.name === "dev")?.pending_approval_count, 1);
+      const serialized = JSON.stringify(model);
+      assert.equal(serialized.includes(engine.getUiActionToken()), false);
+      assert.equal(serialized.includes("Edit app.ts"), false);
+      assert.equal(serialized.includes("patch <script>"), false);
+      const detail = await engine.getWorkerDetail(swarm.id, "dev");
+      assert.equal(detail.approvals?.length, 1);
+      const approvalId = dash.pending_approvals?.[0]?.id;
+      assert.ok(approvalId);
+      const resolved = engine.respondApproval({
+        swarm_id: swarm.id,
+        approval_id: approvalId,
+        decision: "allow_once",
+      });
+      assert.equal(resolved.decision, "allow_once");
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "dev")?.status === "completed");
+      const worker = db.getWorker(swarm.id, "dev");
+      assert.equal(worker?.session_id, "ses-ok");
+      assert.equal(worker?.session_protocol, "headless_cli");
+      assert.equal(db.getToolApproval(approvalId)?.delivery_status, "sent");
+      assert.equal(
+        db.readBoardTail(swarm.id, 20).some((message) => message.sender === "dev" && message.text.includes("[done]")),
+        true,
+      );
+      assert.equal(approvalRequests, 1);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("fails a mock write turn when the approval is rejected", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-approval-reject-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    const engine = new PolySwarmEngine({ db, config });
+    installApprovalMock(engine);
+    try {
+      const swarm = await engine.createSwarm({ title: "Approval reject", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "dev",
+        role: "author",
+        backend: "mock",
+        model: "fixture",
+        workspace_mode: "inherit",
+        brief: '[MOCK:{"approvals":[{"title":"Run tests","actionKind":"execute"}],"text":"@coordinator [done] ran"}]',
+      });
+      await waitForCondition(() => db.listSwarmApprovals(swarm.id, { status: "pending" }).length === 1);
+      const approvalId = db.listSwarmApprovals(swarm.id, { status: "pending" })[0]!.id;
+      engine.respondApproval({ swarm_id: swarm.id, approval_id: approvalId, decision: "reject_once" });
+      await waitForCondition(() => db.getWorker(swarm.id, "dev")?.state === "error");
+      const turn = db.getLatestWorkerTurn(swarm.id, "dev");
+      assert.equal(turn?.status, "failed");
+      assert.equal(turn?.error_kind, "permission_denied");
+      assert.equal(
+        db.readBoardTail(swarm.id, 20).some((message) => message.sender === "dev" && message.text.includes("[done] ran")),
+        false,
+      );
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("marks a readonly turn failed when the write audit throws and does not publish review_pass", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-audit-throw-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    const engine = new PolySwarmEngine({ db, config });
+    engine.workspace.detectAndRollbackUnauthorizedWrites = async () => {
+      throw new Error("audit boom");
+    };
+    try {
+      const swarm = await engine.createSwarm({ title: "Audit throw", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "rev",
+        role: "verifier",
+        backend: "mock",
+        model: "fixture",
+        workspace_mode: "inherit",
+        brief: '[MOCK:{"text":"@coordinator [review_pass] looks good","sessionId":"ses-audit"}]',
+      });
+      await waitForCondition(() => db.getWorker(swarm.id, "rev")?.state === "error");
+      const turn = db.getLatestWorkerTurn(swarm.id, "rev");
+      assert.equal(turn?.status, "failed");
+      assert.equal(turn?.error_kind, "config_error");
+      assert.match(turn?.error_message ?? "", /audit boom/);
+      assert.equal(
+        db.readBoardTail(swarm.id, 30).some((message) => message.sender === "rev" && message.text.includes("[review_pass]")),
+        false,
+      );
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("builds quoted terminal takeover commands and refuses unsafe sessions", async () => {
+    const root = makeTempDir("poly-takeover-");
+    const cwd = path.join(root, "o'brien");
+    fs.mkdirSync(cwd);
+    const swarm = takeoverSwarm(cwd);
+    assert.equal(shellSingleQuote("a'b"), "'a'\\''b'");
+    const quoted = takeoverWorker(cwd, { session_id: "ses'1" });
+    assert.deepEqual(buildTerminalTakeover(quoted, swarm), {
+      supported: true,
+      command: `cd ${shellSingleQuote(cwd)} && codex resume ${shellSingleQuote("ses'1")}`,
+      reason: null,
+    });
+    const templates: Array<[WorkerRecord["backend"], string]> = [
+      ["grok", `cd ${shellSingleQuote(cwd)} && grok -r ${shellSingleQuote("ses-1")} --cwd ${shellSingleQuote(cwd)}`],
+      ["codebuddy", `cd ${shellSingleQuote(cwd)} && codebuddy -r ${shellSingleQuote("ses-1")}`],
+      ["cursor", `cd ${shellSingleQuote(cwd)} && cursor-agent --resume ${shellSingleQuote("ses-1")} --workspace ${shellSingleQuote(cwd)}`],
+      ["agy", `cd ${shellSingleQuote(cwd)} && agy --conversation ${shellSingleQuote("ses-1")}`],
+    ];
+    for (const [backend, command] of templates) {
+      const info = buildTerminalTakeover(takeoverWorker(cwd, { backend, session_id: "ses-1" }), swarm);
+      assert.equal(info.supported, true);
+      assert.equal(info.command, command);
+      assert.equal(info.command?.includes("extraArgs"), false);
+      assert.equal(info.command?.includes("--last"), false);
+    }
+    const refused: Array<[Partial<WorkerRecord>, string]> = [
+      [{ role: "verifier" }, "只读角色"],
+      [{ role: "researcher" }, "只读角色"],
+      [{ state: "working" }, "正在运行"],
+      [{ state: "killed" }, "已释放"],
+      [{ session_protocol: "acp" }, "ACP"],
+      [{ agy_account_id: "a".repeat(24) }, "AGY"],
+      [{ session_id: "  " }, "会话 ID"],
+      [{ session_id: "-rf" }, "'-'"],
+      [{ session_id: "bad\nid" }, "控制字符"],
+      [{ workspace_path: "bad\npath" }, "工作区路径"],
+      [{ workspace_path: path.join(cwd, "missing") }, "不存在"],
+      [{ backend: "mock" }, "暂不支持"],
+      [{ backend: "opencode" }, "暂不支持"],
+    ];
+    for (const [patch, reason] of refused) {
+      const info = buildTerminalTakeover(takeoverWorker(cwd, patch), swarm);
+      assert.equal(info.supported, false);
+      assert.equal(info.command, null);
+      assert.match(info.reason ?? "", new RegExp(reason));
+    }
+  });
+
+  it("does not resume an unlabeled legacy session in an ACP turn", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-legacy-acp-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    config.backends.codebuddy = { enabled: true, protocol: "acp" };
+    const engine = new PolySwarmEngine({ db, config });
+    const seen: Array<string | null> = [];
+    const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+    const orig = registry.get.bind(registry);
+    registry.get = ((id: BackendId): WorkerAdapter => {
+      const real = orig(id);
+      if (id !== "codebuddy") return real;
+      return {
+        ...real,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          seen.push(input.sessionId ?? null);
+          return {
+            ok: true,
+            outputText: "@coordinator [done] acp",
+            sessionId: input.sessionId ?? "fresh-acp",
+            errorKind: "none",
+            errorMessage: null,
+            usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+            durationMs: 1,
+            toolCallsCount: 0,
+            exitCode: 0,
+          };
+        },
+      };
+    }) as AdapterRegistry["get"];
+    try {
+      const swarm = await engine.createSwarm({ title: "Legacy ACP", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "cb",
+        role: "author",
+        backend: "codebuddy",
+        model: "fixture",
+        workspace_mode: "inherit",
+        brief: "start",
+      });
+      await waitForCondition(() => seen.length === 1 && db.getWorker(swarm.id, "cb")?.state === "waiting");
+      assert.equal(seen[0], null);
+      db.updateWorkerSession(swarm.id, "cb", "legacy-cli", false, null);
+      await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "update", text: "@cb continue unlabeled" });
+      await waitForCondition(() => seen.length === 2 && db.getWorker(swarm.id, "cb")?.state === "waiting");
+      assert.equal(seen[1], null);
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "cb")?.session_id_used, null);
+      db.updateWorkerSession(swarm.id, "cb", "keep-acp", false, "acp");
+      await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "update", text: "@cb continue labeled" });
+      await waitForCondition(() => seen.length === 3 && db.getWorker(swarm.id, "cb")?.state === "waiting");
+      assert.equal(seen[2], "keep-acp");
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "cb")?.session_id_used, "keep-acp");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("starts the approval deadline when the write lock is acquired", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-lock-budget-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    config.defaultTurnTimeoutMs = 1000;
+    const engine = new PolySwarmEngine({ db, config });
+    let holderEntered = false;
+    const remainings: number[] = [];
+    const timeouts: number[] = [];
+    const requestApproval = engine.approvals.requestApproval.bind(engine.approvals);
+    engine.approvals.requestApproval = (async (...args: Parameters<typeof engine.approvals.requestApproval>) => {
+      remainings.push(args[0].remainingTurnMs ?? -1);
+      return requestApproval(...args);
+    }) as typeof engine.approvals.requestApproval;
+    const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+    const orig = registry.get.bind(registry);
+    registry.get = ((id: BackendId): WorkerAdapter => {
+      const real = orig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          const triggerAt = input.prompt.lastIndexOf("Current Trigger Message");
+          const trigger = triggerAt >= 0 ? input.prompt.slice(triggerAt) : input.prompt;
+          if (trigger.includes("HOLD_LOCK")) {
+            holderEntered = true;
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            return {
+              ok: true, outputText: "held", sessionId: "hold", errorKind: "none", errorMessage: null,
+              usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+              durationMs: 1500, toolCallsCount: 0, exitCode: 0,
+            };
+          }
+          timeouts.push(input.timeoutMs);
+          const resolution = await input.approvalBridge!.requestApproval({
+            rpcId: "queued",
+            connectionId: "queued",
+            actionKind: "write",
+            title: "Queued edit",
+            preview: "patch",
+            options: [
+              { option_id: "allow-once", label: "Allow once", kind: "allow_once" },
+              { option_id: "reject-once", label: "Reject", kind: "reject_once" },
+            ],
+          }, input.signal);
+          return {
+            ok: resolution.decision === "allow_once",
+            outputText: resolution.decision === "allow_once" ? "@coordinator [done] waited" : "",
+            sessionId: "waiter",
+            errorKind: resolution.decision === "allow_once" ? "none" : "permission_denied",
+            errorMessage: resolution.decision === "allow_once" ? null : resolution.decision,
+            usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+            durationMs: 1,
+            toolCallsCount: 1,
+            exitCode: resolution.decision === "allow_once" ? 0 : 1,
+          };
+        },
+      };
+    }) as AdapterRegistry["get"];
+    try {
+      const swarm = await engine.createSwarm({ title: "Lock budget", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "holder", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "HOLD_LOCK",
+      });
+      await waitForCondition(() => holderEntered);
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "waiter", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "NEED_APPROVAL",
+      });
+      await waitForCondition(() => db.listSwarmApprovals(swarm.id, { status: "pending" }).some((row) => row.worker_name === "waiter"), 8000);
+      assert.equal(timeouts[0], 1000);
+      assert.ok((remainings[0] ?? 0) >= 700, `remainingTurnMs=${remainings[0]}`);
+      const approvalId = db.listSwarmApprovals(swarm.id, { status: "pending" }).find((row) => row.worker_name === "waiter")!.id;
+      engine.respondApproval({ swarm_id: swarm.id, approval_id: approvalId, decision: "allow_once" });
+      await waitForCondition(() => db.getWorker(swarm.id, "waiter")?.state === "waiting" && db.getWorker(swarm.id, "holder")?.state === "waiting", 8000);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("releases the shared write lock and settles approvals when a swarm finishes", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-finish-lock-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    const engine = new PolySwarmEngine({ db, config });
+    let nextEntered = false;
+    const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+    const orig = registry.get.bind(registry);
+    registry.get = ((id: BackendId): WorkerAdapter => {
+      const real = orig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          const triggerAt = input.prompt.lastIndexOf("Current Trigger Message");
+          const trigger = triggerAt >= 0 ? input.prompt.slice(triggerAt) : input.prompt;
+          if (!trigger.includes("NEED_APPROVAL")) {
+            nextEntered = true;
+            return {
+              ok: true, outputText: "@coordinator [done] wrote", sessionId: "next", errorKind: "none", errorMessage: null,
+              usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+              durationMs: 1, toolCallsCount: 0, exitCode: 0,
+            };
+          }
+          const resolution = await input.approvalBridge!.requestApproval({
+            rpcId: "finish-lock",
+            connectionId: "finish-lock",
+            actionKind: "write",
+            title: "Hold the workspace",
+            preview: "patch",
+            options: [
+              { option_id: "allow-once", label: "Allow once", kind: "allow_once" },
+              { option_id: "reject-once", label: "Reject", kind: "reject_once" },
+            ],
+          }, input.signal);
+          return {
+            ok: false,
+            outputText: "",
+            sessionId: "held",
+            errorKind: resolution.decision === "cancelled" ? "cancelled" : "permission_denied",
+            errorMessage: resolution.decision,
+            usage: { accuracy: "exact", input_tokens: 1, output_tokens: 0, total_tokens: 1, cost_usd: 0 },
+            durationMs: 1,
+            toolCallsCount: 1,
+            exitCode: 1,
+          };
+        },
+      };
+    }) as AdapterRegistry["get"];
+    try {
+      const swarm = await engine.createSwarm({ title: "Finish lock", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "holder", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "NEED_APPROVAL",
+      });
+      await waitForCondition(() => db.listSwarmApprovals(swarm.id, { status: "pending" }).length === 1);
+      const approvalId = db.listSwarmApprovals(swarm.id, { status: "pending" })[0]!.id;
+      const started = Date.now();
+      await engine.finishSwarm(swarm.id, "stop the pending write");
+      assert.ok(Date.now() - started < 3000, "finishSwarm waited on the approval timeout");
+      assert.equal(db.getSwarm(swarm.id)?.status, "done");
+      assert.equal(db.listSwarmApprovals(swarm.id, { status: "pending" }).length, 0);
+      assert.equal(db.getToolApproval(approvalId)?.status, "resolved");
+      assert.equal(db.getToolApproval(approvalId)?.decision, "cancelled");
+      assert.notEqual(db.getLatestWorkerTurn(swarm.id, "holder")?.status, "running");
+
+      const next = await engine.createSwarm({ title: "Next writer", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: next.id, name: "writer", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "WRITE_NOW",
+      });
+      await waitForCondition(() => nextEntered && db.getWorker(next.id, "writer")?.state === "waiting", 3000);
+      assert.equal(db.getLatestWorkerTurn(next.id, "writer")?.status, "completed");
+
+      await engine.reopenSwarm(swarm.id);
+      assert.equal(db.getSwarm(swarm.id)?.status, "active");
+      assert.throws(
+        () => engine.respondApproval({ swarm_id: swarm.id, approval_id: approvalId, decision: "allow_once" }),
+        /already resolved/i,
+      );
+      assert.equal(db.getToolApproval(approvalId)?.decision, "cancelled");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("finishes a queued swarm without waiting for another swarm to release its slot or write lock", async () => {
+    const quietResult = (sessionId: string): AdapterRunResult => ({
+      ok: true,
+      outputText: "@coordinator [done] wrote",
+      sessionId,
+      errorKind: "none",
+      errorMessage: null,
+      usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+      durationMs: 1,
+      toolCallsCount: 0,
+      exitCode: 0,
+    });
+    const repo = await initTempRepo();
+    const slotDir = makeTempDir("poly-finish-slot-");
+    const slotDb = new PolySwarmDB(slotDir);
+    const slotConfig = loadPolySwarmConfig(path.join(slotDir, "backends.json"));
+    slotConfig.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    slotConfig.maxConcurrency = 1;
+    const slotEngine = new PolySwarmEngine({ db: slotDb, config: slotConfig });
+    let slotEntries = 0;
+    let releaseSlot!: () => void;
+    let slotReleased = false;
+    const slotHold = new Promise<void>((resolve) => {
+      releaseSlot = () => {
+        slotReleased = true;
+        resolve();
+      };
+    });
+    const slotRegistry = (slotEngine as unknown as { registry: AdapterRegistry }).registry;
+    const slotOrig = slotRegistry.get.bind(slotRegistry);
+    slotRegistry.get = ((id: BackendId): WorkerAdapter => {
+      const real = slotOrig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(): Promise<AdapterRunResult> {
+          slotEntries += 1;
+          return quietResult("slot-a");
+        },
+      };
+    }) as AdapterRegistry["get"];
+    const slotFlight = slotEngine.runWithConcurrencySlot(() => slotHold);
+    try {
+      const queued = await slotEngine.createSwarm({ title: "Queued on slot", repo_root: repo });
+      await slotEngine.addWorker({
+        swarm_id: queued.id, name: "dev", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "OLD_WRITE",
+      });
+      await waitForCondition(() => slotDb.getPendingDispatch(queued.id, "dev")?.status === "claimed");
+      assert.equal(slotEntries, 0);
+      const started = Date.now();
+      await slotEngine.finishSwarm(queued.id, "stop the queued slot");
+      assert.ok(Date.now() - started < 1000, "finishSwarm waited for the concurrency slot");
+      assert.equal(slotReleased, false);
+      assert.equal(slotDb.getSwarm(queued.id)?.status, "done");
+      assert.equal(slotEntries, 0);
+    } finally {
+      releaseSlot();
+      await slotFlight;
+      slotEngine.shutdown();
+      slotDb.close();
+    }
+
+    const lockDir = makeTempDir("poly-finish-lock-queue-");
+    const lockDb = new PolySwarmDB(lockDir);
+    const lockConfig = loadPolySwarmConfig(path.join(lockDir, "backends.json"));
+    lockConfig.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    const lockEngine = new PolySwarmEngine({ db: lockDb, config: lockConfig });
+    let lockEntries = 0;
+    let holderEntered = false;
+    let releaseLock!: () => void;
+    let lockReleased = false;
+    const lockHold = new Promise<void>((resolve) => {
+      releaseLock = () => {
+        lockReleased = true;
+        resolve();
+      };
+    });
+    const lockRegistry = (lockEngine as unknown as { registry: AdapterRegistry }).registry;
+    const lockOrig = lockRegistry.get.bind(lockRegistry);
+    lockRegistry.get = ((id: BackendId): WorkerAdapter => {
+      const real = lockOrig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          const triggerAt = input.prompt.lastIndexOf("Current Trigger Message");
+          const trigger = triggerAt >= 0 ? input.prompt.slice(triggerAt) : input.prompt;
+          if (trigger.includes("HOLD_LOCK")) {
+            holderEntered = true;
+            await lockHold;
+            return quietResult("holder");
+          }
+          lockEntries += 1;
+          return quietResult("queued");
+        },
+      };
+    }) as AdapterRegistry["get"];
+    let holderId = "";
+    try {
+      const holder = await lockEngine.createSwarm({ title: "Lock holder", repo_root: repo });
+      holderId = holder.id;
+      await lockEngine.addWorker({
+        swarm_id: holder.id, name: "holder", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "HOLD_LOCK",
+      });
+      await waitForCondition(() => holderEntered);
+      const queued = await lockEngine.createSwarm({ title: "Queued on lock", repo_root: repo });
+      await lockEngine.addWorker({
+        swarm_id: queued.id, name: "dev", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "OLD_WRITE",
+      });
+      await waitForCondition(() => lockDb.getLatestWorkerTurn(queued.id, "dev")?.status === "running");
+      assert.equal(lockEntries, 0);
+      const started = Date.now();
+      await lockEngine.finishSwarm(queued.id, "stop the queued lock");
+      assert.ok(Date.now() - started < 1000, "finishSwarm waited for the write lock");
+      assert.equal(lockReleased, false);
+      assert.equal(lockDb.getSwarm(queued.id)?.status, "done");
+      assert.equal(lockEntries, 0);
+      assert.notEqual(lockDb.getLatestWorkerTurn(queued.id, "dev")?.status, "running");
+    } finally {
+      releaseLock();
+      if (holderId) {
+        await waitForCondition(() => lockDb.getWorker(holderId, "holder")?.state === "waiting").catch(() => {});
+      }
+      lockEngine.shutdown();
+      lockDb.close();
+    }
+  });
+
+  it("does not replay a cleared write dispatch when a queued swarm is reopened", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-finish-replay-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    config.maxConcurrency = 1;
+    const engine = new PolySwarmEngine({ db, config });
+    let entries = 0;
+    let releaseHolder!: () => void;
+    let holderReleased = false;
+    const hold = new Promise<void>((resolve) => {
+      releaseHolder = () => {
+        holderReleased = true;
+        resolve();
+      };
+    });
+    const flight = engine.runWithConcurrencySlot(() => hold);
+    const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+    const orig = registry.get.bind(registry);
+    registry.get = ((id: BackendId): WorkerAdapter => {
+      const real = orig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(): Promise<AdapterRunResult> {
+          entries += 1;
+          return {
+            ok: true,
+            outputText: "@coordinator [done] wrote",
+            sessionId: "replayed",
+            errorKind: "none",
+            errorMessage: null,
+            usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+            durationMs: 1,
+            toolCallsCount: 0,
+            exitCode: 0,
+          };
+        },
+      };
+    }) as AdapterRegistry["get"];
+    try {
+      const swarm = await engine.createSwarm({ title: "Replay guard", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "dev", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "OLD_WRITE",
+      });
+      await waitForCondition(() => db.getPendingDispatch(swarm.id, "dev")?.status === "claimed");
+      assert.equal(entries, 0);
+      const finishPromise = engine.finishSwarm(swarm.id, "stop before reopen");
+      await waitForCondition(() => db.getSwarm(swarm.id)?.status === "done");
+      const reopenPromise = engine.reopenSwarm(swarm.id);
+      let timer: NodeJS.Timeout | undefined;
+      const raced = await Promise.race([
+        finishPromise.then(() => "finished" as const),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), 1000);
+        }),
+      ]);
+      clearTimeout(timer);
+      assert.equal(raced, "finished");
+      await reopenPromise;
+      assert.equal(db.getSwarm(swarm.id)?.status, "active");
+      assert.equal(holderReleased, false);
+      assert.equal(entries, 0);
+      releaseHolder();
+      await flight;
+      await finishPromise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(entries, 0);
+      assert.notEqual(db.getLatestWorkerTurn(swarm.id, "dev")?.status, "completed");
+    } finally {
+      releaseHolder();
+      await flight;
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("runs a brief posted while finish and reopen overlap, without waiting for it", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-finish-reschedule-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    config.maxConcurrency = 1;
+    const engine = new PolySwarmEngine({ db, config });
+    const seen: string[] = [];
+    let releaseHolder!: () => void;
+    let holderReleased = false;
+    const hold = new Promise<void>((resolve) => {
+      releaseHolder = () => {
+        holderReleased = true;
+        resolve();
+      };
+    });
+    const flight = engine.runWithConcurrencySlot(() => hold);
+    const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+    const orig = registry.get.bind(registry);
+    registry.get = ((id: BackendId): WorkerAdapter => {
+      const real = orig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          const triggerAt = input.prompt.lastIndexOf("Current Trigger Message");
+          const trigger = triggerAt >= 0 ? input.prompt.slice(triggerAt) : input.prompt;
+          seen.push(trigger.includes("NEW_WRITE") ? "new" : "old");
+          return {
+            ok: true,
+            outputText: "@coordinator [done] wrote",
+            sessionId: "rescheduled",
+            errorKind: "none",
+            errorMessage: null,
+            usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+            durationMs: 1,
+            toolCallsCount: 0,
+            exitCode: 0,
+          };
+        },
+      };
+    }) as AdapterRegistry["get"];
+    try {
+      const swarm = await engine.createSwarm({ title: "Reschedule", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "dev", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "OLD_WRITE",
+      });
+      await waitForCondition(() => db.getPendingDispatch(swarm.id, "dev")?.status === "claimed");
+      const finishPromise = engine.finishSwarm(swarm.id, "stop before the new brief");
+      const interleaved = new Promise<string[]>((resolve, reject) => {
+        queueMicrotask(() => {
+          try {
+            assert.equal(db.getSwarm(swarm.id)?.status, "done");
+            const reopenP = engine.reopenSwarm(swarm.id);
+            const postP = engine.postMessage({
+              swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "@dev NEW_WRITE",
+            });
+            void Promise.all([reopenP, postP]).then(([, posted]) => resolve(posted.woken), reject);
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
+      let timer: NodeJS.Timeout | undefined;
+      const raced = await Promise.race([
+        finishPromise.then(() => "finished" as const),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), 1000);
+        }),
+      ]);
+      clearTimeout(timer);
+      assert.equal(raced, "finished");
+      assert.deepEqual(await interleaved, ["dev"]);
+      assert.equal(holderReleased, false);
+      assert.deepEqual(seen, []);
+      releaseHolder();
+      await flight;
+      await finishPromise;
+      await waitForCondition(() => seen.length === 1 && db.getPendingDispatch(swarm.id, "dev") == null);
+      assert.deepEqual(seen, ["new"]);
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "dev")?.status, "completed");
+    } finally {
+      releaseHolder();
+      await flight;
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("reports cancellation of a queued worker and still runs the next brief", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-cancel-queued-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    config.maxConcurrency = 1;
+    const engine = new PolySwarmEngine({ db, config });
+    const seen: string[] = [];
+    let releaseHolder!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    const flight = engine.runWithConcurrencySlot(() => hold);
+    const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+    const orig = registry.get.bind(registry);
+    registry.get = ((id: BackendId): WorkerAdapter => {
+      const real = orig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          const triggerAt = input.prompt.lastIndexOf("Current Trigger Message");
+          const trigger = triggerAt >= 0 ? input.prompt.slice(triggerAt) : input.prompt;
+          seen.push(trigger.includes("NEW_WRITE") ? "new" : "old");
+          return {
+            ok: true,
+            outputText: "@coordinator [done] wrote",
+            sessionId: "after-cancel",
+            errorKind: "none",
+            errorMessage: null,
+            usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+            durationMs: 1,
+            toolCallsCount: 0,
+            exitCode: 0,
+          };
+        },
+      };
+    }) as AdapterRegistry["get"];
+    try {
+      const swarm = await engine.createSwarm({ title: "Cancel queued", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "dev", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "OLD_WRITE",
+      });
+      await waitForCondition(() => db.getPendingDispatch(swarm.id, "dev")?.status === "claimed");
+      assert.equal(engine.cancelWorkerTurn(swarm.id, "dev"), true);
+      const posted = engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "@dev NEW_WRITE",
+      });
+      releaseHolder();
+      await flight;
+      assert.deepEqual((await posted).woken, ["dev"]);
+      await waitForCondition(() => seen.length === 1 && db.getPendingDispatch(swarm.id, "dev") == null);
+      assert.deepEqual(seen, ["new"]);
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "dev")?.status, "completed");
+    } finally {
+      releaseHolder();
+      await flight;
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("returns from finish while a reopened write waits behind another swarm's lock", async () => {
+    const quiet = (sessionId: string): AdapterRunResult => ({
+      ok: true,
+      outputText: "@coordinator [done] wrote",
+      sessionId,
+      errorKind: "none",
+      errorMessage: null,
+      usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+      durationMs: 1,
+      toolCallsCount: 0,
+      exitCode: 0,
+    });
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-finish-lock-reopen-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    const engine = new PolySwarmEngine({ db, config });
+    const seen: string[] = [];
+    let holderEntered = false;
+    let releaseLock!: () => void;
+    let lockReleased = false;
+    const lockHold = new Promise<void>((resolve) => {
+      releaseLock = () => {
+        lockReleased = true;
+        resolve();
+      };
+    });
+    const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+    const orig = registry.get.bind(registry);
+    registry.get = ((id: BackendId): WorkerAdapter => {
+      const real = orig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          const triggerAt = input.prompt.lastIndexOf("Current Trigger Message");
+          const trigger = triggerAt >= 0 ? input.prompt.slice(triggerAt) : input.prompt;
+          if (trigger.includes("HOLD_LOCK")) {
+            holderEntered = true;
+            await lockHold;
+            return quiet("holder");
+          }
+          seen.push(trigger.includes("NEW_WRITE") ? "new" : "old");
+          return quiet("writer");
+        },
+      };
+    }) as AdapterRegistry["get"];
+    let holderId = "";
+    try {
+      const holder = await engine.createSwarm({ title: "Lock holder", repo_root: repo });
+      holderId = holder.id;
+      await engine.addWorker({
+        swarm_id: holder.id, name: "holder", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "HOLD_LOCK",
+      });
+      await waitForCondition(() => holderEntered);
+      const queued = await engine.createSwarm({ title: "Queued writer", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: queued.id, name: "dev", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "OLD_WRITE",
+      });
+      await waitForCondition(() => db.getLatestWorkerTurn(queued.id, "dev")?.status === "running");
+      assert.deepEqual(seen, []);
+      const finishPromise = engine.finishSwarm(queued.id, "stop the queued writer");
+      const interleaved = new Promise<string[]>((resolve, reject) => {
+        queueMicrotask(() => {
+          try {
+            assert.equal(db.getSwarm(queued.id)?.status, "done");
+            const reopenP = engine.reopenSwarm(queued.id);
+            const postP = engine.postMessage({
+              swarm_id: queued.id, sender: "coordinator", tag: "brief", text: "@dev NEW_WRITE",
+            });
+            void Promise.all([reopenP, postP]).then(([, posted]) => resolve(posted.woken), reject);
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
+      let timer: NodeJS.Timeout | undefined;
+      const raced = await Promise.race([
+        finishPromise.then(() => "finished" as const),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), 1000);
+        }),
+      ]);
+      clearTimeout(timer);
+      assert.equal(raced, "finished");
+      assert.deepEqual(await interleaved, ["dev"]);
+      assert.equal(lockReleased, false);
+      assert.deepEqual(seen, []);
+      releaseLock();
+      if (holderId) {
+        await waitForCondition(() => db.getWorker(holderId, "holder")?.state === "waiting");
+      }
+      await finishPromise;
+      await waitForCondition(() => seen.length === 1 && db.getPendingDispatch(queued.id, "dev") == null);
+      assert.deepEqual(seen, ["new"]);
+      assert.equal(db.getLatestWorkerTurn(queued.id, "dev")?.status, "completed");
+    } finally {
+      releaseLock();
+      if (holderId) {
+        await waitForCondition(() => db.getWorker(holderId, "holder")?.state === "waiting").catch(() => {});
+      }
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("returns from finish before a reopened approval and drops an empty follow-up", async () => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-finish-approval-reopen-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+    config.defaultTurnTimeoutMs = 60_000;
+    const engine = new PolySwarmEngine({ db, config });
+    const seen: string[] = [];
+    const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
+    const orig = registry.get.bind(registry);
+    const approvalOptions = [
+      { option_id: "allow-once", label: "Allow once", kind: "allow_once" as const },
+      { option_id: "reject-once", label: "Reject", kind: "reject_once" as const },
+    ];
+    registry.get = ((id: BackendId): WorkerAdapter => {
+      const real = orig(id);
+      if (id !== "mock") return real;
+      return {
+        ...real,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          const triggerAt = input.prompt.lastIndexOf("Current Trigger Message");
+          const trigger = triggerAt >= 0 ? input.prompt.slice(triggerAt) : input.prompt;
+          const kind = trigger.includes("NEW_APPROVAL") ? "new" : "old";
+          seen.push(kind);
+          if (!trigger.includes("NEED_APPROVAL") && !trigger.includes("NEW_APPROVAL")) {
+            return {
+              ok: true, outputText: "@coordinator [done] wrote", sessionId: "plain", errorKind: "none",
+              errorMessage: null,
+              usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+              durationMs: 1, toolCallsCount: 0, exitCode: 0,
+            };
+          }
+          const resolution = await input.approvalBridge!.requestApproval({
+            rpcId: kind,
+            connectionId: kind,
+            actionKind: "write",
+            title: kind === "new" ? "New write" : "Old write",
+            preview: "patch",
+            options: approvalOptions,
+          }, input.signal);
+          return {
+            ok: false,
+            outputText: "",
+            sessionId: kind,
+            errorKind: resolution.decision === "cancelled" ? "cancelled" : "permission_denied",
+            errorMessage: resolution.decision,
+            usage: { accuracy: "exact", input_tokens: 1, output_tokens: 0, total_tokens: 1, cost_usd: 0 },
+            durationMs: 1,
+            toolCallsCount: 1,
+            exitCode: 1,
+          };
+        },
+      };
+    }) as AdapterRegistry["get"];
+    try {
+      const swarm = await engine.createSwarm({ title: "Approval reopen", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "dev", role: "author", backend: "mock", model: "fixture",
+        workspace_mode: "inherit", brief: "NEED_APPROVAL",
+      });
+      await waitForCondition(() => db.listSwarmApprovals(swarm.id, { status: "pending" }).length === 1);
+      const oldApprovalId = db.listSwarmApprovals(swarm.id, { status: "pending" })[0]!.id;
+      const finishPromise = engine.finishSwarm(swarm.id, "stop the held approval");
+      const interleaved = new Promise<void>((resolve, reject) => {
+        queueMicrotask(() => {
+          try {
+            assert.equal(db.getSwarm(swarm.id)?.status, "done");
+            const reopenP = engine.reopenSwarm(swarm.id);
+            const postP = engine.postMessage({
+              swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "@dev NEW_APPROVAL",
+            });
+            void Promise.all([reopenP, postP]).then(() => resolve(), reject);
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
+      let timer: NodeJS.Timeout | undefined;
+      const raced = await Promise.race([
+        finishPromise.then(() => "finished" as const),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), 1000);
+        }),
+      ]);
+      clearTimeout(timer);
+      assert.equal(raced, "finished");
+      await interleaved;
+      await finishPromise;
+      await waitForCondition(() => db.listSwarmApprovals(swarm.id, { status: "pending" }).length === 1);
+      const pending = db.listSwarmApprovals(swarm.id, { status: "pending" });
+      assert.equal(pending.length, 1);
+      assert.notEqual(pending[0]!.id, oldApprovalId);
+      assert.equal(db.getToolApproval(oldApprovalId)?.decision, "cancelled");
+      assert.deepEqual(seen, ["old", "new"]);
+      const live = (engine as unknown as { activeTurnPromises: Map<string, Promise<void>> }).activeTurnPromises;
+      assert.equal(live.has(`${swarm.id}::dev`), true);
+
+      const slotDir = makeTempDir("poly-empty-follow-up-");
+      const slotDb = new PolySwarmDB(slotDir);
+      const slotConfig = loadPolySwarmConfig(path.join(slotDir, "backends.json"));
+      slotConfig.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+      slotConfig.maxConcurrency = 1;
+      const slotEngine = new PolySwarmEngine({ db: slotDb, config: slotConfig });
+      let releaseSlot!: () => void;
+      const slotHold = new Promise<void>((resolve) => {
+        releaseSlot = resolve;
+      });
+      const slotFlight = slotEngine.runWithConcurrencySlot(() => slotHold);
+      const slotRegistry = (slotEngine as unknown as { registry: AdapterRegistry }).registry;
+      const slotOrig = slotRegistry.get.bind(slotRegistry);
+      slotRegistry.get = ((id: BackendId): WorkerAdapter => {
+        const real = slotOrig(id);
+        if (id !== "mock") return real;
+        return { ...real, async runTurn(): Promise<AdapterRunResult> {
+          return {
+            ok: true, outputText: "@coordinator [done] wrote", sessionId: "empty", errorKind: "none",
+            errorMessage: null,
+            usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0 },
+            durationMs: 1, toolCallsCount: 0, exitCode: 0,
+          };
+        } };
+      }) as AdapterRegistry["get"];
+      try {
+        const queued = await slotEngine.createSwarm({ title: "Empty follow-up", repo_root: repo });
+        await slotEngine.addWorker({
+          swarm_id: queued.id, name: "dev", role: "author", backend: "mock", model: "fixture",
+          workspace_mode: "inherit", brief: "OLD_WRITE",
+        });
+        await waitForCondition(() => slotDb.getPendingDispatch(queued.id, "dev")?.status === "claimed");
+        const posted = slotEngine.postMessage({
+          swarm_id: queued.id, sender: "coordinator", tag: "brief", text: "@dev NEW_WRITE",
+        });
+        assert.equal(slotEngine.cancelWorkerTurn(queued.id, "dev"), true);
+        await posted;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const turns = (slotEngine as unknown as { activeTurnPromises: Map<string, Promise<void>> }).activeTurnPromises;
+        assert.equal(turns.has(`${queued.id}::dev`), false);
+        assert.equal(slotDb.getPendingDispatch(queued.id, "dev") ?? null, null);
+      } finally {
+        releaseSlot();
+        await slotFlight;
+        slotEngine.shutdown();
+        slotDb.close();
+      }
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("tightens default staff dispatch for protected readonly templates, blocks escalation, and persists East Asian avatars", async () => {
+    const dir = makeTempDir("poly-staff-cross-role-");
+    const repo = await initTempRepo();
+    const fakeTrae = path.join(dir, "fake-trae");
+    fs.writeFileSync(fakeTrae, `#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; exit 0; fi
+cat >/dev/null
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"@coordinator [done] fixture"}}'
+`, { mode: 0o700 });
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { command: fakeTrae, enabled: id === "trae" }]));
+    const db = new PolySwarmDB(dir);
+    const engine = new PolySwarmEngine({ db, config });
+    try {
+      const swarm = await engine.createSwarm({ title: "Cross-role templates", repo_root: repo });
+
+      // 1) Writable default role + protected readonly template tightens default dispatch without mutating profile.
+      engine.upsertStaffMember({
+        id: "staff-writable-protected",
+        name: "若岚",
+        avatar: EAST_ASIAN_AVATAR_IDS[0],
+        backend: "trae",
+        model: "auto",
+        role: "author",
+        capability: "author",
+        identity_id: "verifier",
+      });
+      const reloadedRoster = engine.getStaffRoster();
+      const savedMember = reloadedRoster.find((m) => m.id === "staff-writable-protected");
+      assert.equal(savedMember?.avatar, "ruolan");
+      assert.equal(savedMember?.role, "author");
+      assert.equal(savedMember?.identity_id, "verifier");
+
+      const tightened = await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "tightened-seat",
+        staff_id: "staff-writable-protected",
+        brief: "Inspect only.",
+      });
+      assert.equal(tightened.worker.role, "verifier");
+      assert.equal(tightened.worker.identity_id, "verifier");
+      assert.equal(tightened.worker.workspace_mode, "inherit");
+      assert.equal(engine.getStaffRoster().find((m) => m.id === "staff-writable-protected")?.role, "author");
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "tightened-seat")?.status === "completed");
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "tightened-seat")?.mode, "readonly");
+
+      // 2) Readonly employee + writable template must not escalate to writable.
+      engine.upsertStaffMember({
+        id: "staff-ro-writable-tpl",
+        name: "子墨",
+        avatar: EAST_ASIAN_AVATAR_IDS[1],
+        backend: "trae",
+        model: "auto",
+        role: "verifier",
+        capability: "verifier",
+        identity_id: "frontend-author",
+      });
+      const nonEscalated = await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "ro-seat",
+        staff_id: "staff-ro-writable-tpl",
+        brief: "Borrow frontend skill read-only.",
+      });
+      assert.equal(nonEscalated.worker.role, "verifier");
+      assert.equal(nonEscalated.worker.identity_id, "frontend-author");
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "ro-seat")?.status === "completed");
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "ro-seat")?.mode, "readonly");
+
+      // 3) Explicit role override without explicit identity keeps existing behavior (does not auto-attach staff template).
+      const explicitOverride = await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "override-seat",
+        staff_id: "staff-writable-protected",
+        role: "author",
+        brief: "Explicitly write.",
+      });
+      assert.equal(explicitOverride.worker.role, "author");
+      assert.equal(explicitOverride.worker.identity_id, "author");
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "override-seat")?.status === "completed");
+
+      // 4) Explicit protected identity + writable role still hard-rejects in both addWorker and resolveWorkerDispatch.
+      await assert.rejects(() => engine.addWorker({
+        swarm_id: swarm.id,
+        name: "blocked-explicit",
+        staff_id: "staff-writable-protected",
+        role: "author",
+        identity: "verifier",
+        brief: "Must fail.",
+      }), /cannot be overridden to writable role/);
+      await assert.rejects(() => engine.addWorker({
+        swarm_id: swarm.id,
+        name: "blocked-generic",
+        backend: "trae",
+        role: "author",
+        identity: "verifier",
+        brief: "Must fail.",
+      }), /cannot be overridden to writable role/);
+      const resolvedPolicy = resolveDispatchPolicy({ config, swarmId: swarm.id, repoRoot: repo });
+      assert.throws(() => resolveWorkerDispatch(resolvedPolicy, { identity: "verifier", role: "author" }), /cannot be overridden to writable role/);
+
+      // All 5 East Asian avatar IDs survive reopen.
+      for (const av of EAST_ASIAN_AVATAR_IDS) {
+        engine.upsertStaffMember({ id: `av-${av}`, name: av, avatar: av, backend: "trae", role: "author" });
+      }
+      const dbReopen = new PolySwarmDB(dir);
+      const engineReopen = new PolySwarmEngine({ db: dbReopen, config });
+      try {
+        for (const av of EAST_ASIAN_AVATAR_IDS) {
+          assert.equal(engineReopen.getStaffRoster().find((m) => m.id === `av-${av}`)?.avatar, av);
+        }
+      } finally {
+        engineReopen.shutdown();
+        dbReopen.close();
+      }
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("persists CodeBuddy turn credits and Qoder session credit snapshots independently into dashboard session_turn_usages", async () => {
+    const dir = makeTempDir("poly-engine-credits-");
+    const repo = await initTempRepo();
+    const fakeCb = path.join(dir, "fake-codebuddy.mjs");
+    fs.writeFileSync(
+      fakeCb,
+      `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("2.187.0"); process.exit(0); }
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "cb-eng-1", model: "hy4-preview" }));
+console.log(JSON.stringify({
+  type: "system",
+  subtype: "usage_update",
+  usage: { input_tokens: 90, output_tokens: 10 },
+  _meta: { "codebuddy.ai/turnUsage": { version: 1, scope: "turn", kind: "snapshot", total: { credits: 1.25, creditStatus: "partial" } } }
+}));
+console.log(JSON.stringify({
+  type: "result",
+  is_error: false,
+  session_id: "cb-eng-1",
+  result: "@coordinator [done] cb ok",
+  usage: { input_tokens: 90, output_tokens: 10 },
+  _meta: { "codebuddy.ai/turnUsage": { version: 1, scope: "turn", kind: "snapshot", total: { credits: 1.25, creditStatus: "partial" } } }
+}));
+`,
+      { mode: 0o755 },
+    );
+    const fakeQoder = path.join(dir, "fake-qoder.mjs");
+    fs.writeFileSync(
+      fakeQoder,
+      `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("1.1.99"); process.exit(0); }
+console.log(JSON.stringify({ type: "assistant", message: { usage: { credits: 88 } }, text: "step" }));
+console.log(JSON.stringify({ type: "result", session_id: "qd-eng-1", result: "@coordinator [done] qoder ok", total_credits: 3.75 }));
+`,
+      { mode: 0o755 },
+    );
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [
+      id,
+      id === "codebuddy" ? { command: fakeCb, enabled: true } : id === "qoder" ? { command: fakeQoder, enabled: true } : { enabled: false },
+    ]));
+    const db = new PolySwarmDB(dir);
+    const engine = new PolySwarmEngine({ db, config });
+    try {
+      const swarm = await engine.createSwarm({ title: "Credits persistence", repo_root: repo });
+      await engine.addWorker({ swarm_id: swarm.id, name: "cb-w", backend: "codebuddy", role: "researcher", brief: "cb" });
+      await engine.addWorker({ swarm_id: swarm.id, name: "qd-w", backend: "qoder", role: "researcher", brief: "qd" });
+      await waitForCondition(() =>
+        db.getLatestWorkerTurn(swarm.id, "cb-w")?.status === "completed" &&
+        db.getLatestWorkerTurn(swarm.id, "qd-w")?.status === "completed",
+      );
+      const snap = await engine.getDashboardSnapshot(swarm.id);
+      const cbItem = snap.session_turn_usages?.find((item) => item.worker_name === "cb-w");
+      const qdItem = snap.session_turn_usages?.find((item) => item.worker_name === "qd-w");
+      assert.equal(cbItem?.provider_credits, 1.25);
+      assert.equal(cbItem?.provider_credits_scope, "turn");
+      assert.equal(cbItem?.provider_credits_status, "partial");
+      assert.equal(qdItem?.provider_credits, 3.75);
+      assert.equal(qdItem?.provider_credits_scope, "session");
+      assert.equal(qdItem?.provider_credits_status, "known");
+      const modelSnap = await engine.getModelSnapshot(swarm.id);
+      assert.equal(modelSnap.session_turn_usages, undefined);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("keeps workbench_alive active across 10s/30s polling intervals within WORKBENCH_HEARTBEAT_TTL_MS and isolates swarms", async (t) => {
+    const repo = await initTempRepo();
+    const dir = makeTempDir("poly-hb-ttl-");
+    const db = new PolySwarmDB(dir);
+    const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+    const engine = new PolySwarmEngine({ db, config });
+    let fakeNow = 1_700_000_000_000;
+    t.mock.method(Date, "now", () => fakeNow);
+
+    try {
+      const swA = await engine.createSwarm({ title: "HB Swarm A", repo_root: repo });
+      const swB = await engine.createSwarm({ title: "HB Swarm B", repo_root: repo });
+
+      assert.ok(WORKBENCH_HEARTBEAT_TTL_MS >= 35_000);
+      engine.recordWorkbenchHeartbeat(swA.id);
+      assert.equal(engine.getUiFocus(swA.id).workbench_alive, true);
+      assert.equal(engine.getUiFocus(swB.id).workbench_alive, false);
+
+      fakeNow += 10_000;
+      assert.equal(engine.getUiFocus(swA.id).workbench_alive, true, "10s idle cadence remains alive");
+      assert.equal(engine.getUiFocus(swB.id).workbench_alive, false);
+
+      fakeNow += 20_000; // 30_000ms total elapsed
+      assert.equal(engine.getUiFocus(swA.id).workbench_alive, true, "30s terminal cadence remains alive");
+      assert.equal(engine.getUiFocus(swB.id).workbench_alive, false);
+
+      fakeNow += WORKBENCH_HEARTBEAT_TTL_MS - 30_000; // exactly at TTL boundary
+      assert.equal(engine.getUiFocus(swA.id).workbench_alive, false, "expires once elapsed >= WORKBENCH_HEARTBEAT_TTL_MS");
+    } finally {
+      engine.shutdown();
+      db.close();
     }
   });
 });

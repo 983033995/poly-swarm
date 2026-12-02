@@ -8,10 +8,15 @@ import type {
   GraphEdgeKind,
   PolicyLayer,
   ResolvedDispatchPolicy,
+  StaffRosterMember,
   SwarmRecord,
   UsageAggregate,
+  WorkerDeliverableRecord,
+  WorkerDeliveryReviewRecord,
+  WorkerMergeRecord,
   WorkerPolicySnapshot,
   WorkerRecord,
+  WorkerSeatLifecycleRecord,
   WorkflowDefinition,
   WorkflowRecord,
 } from "../shared/types.js";
@@ -133,6 +138,23 @@ function backfillEdgesFromHistory(input: {
     if (m.tag === "brief") continue;
     const sig = parseMessageSignals(m.text);
 
+    if (m.tag === "merged" || m.text.startsWith("[merged]")) {
+      const target = sig.mentions.find((n) => workerSet.has(n));
+      if (target) {
+        pushEdge({
+          from_node: target,
+          to_node: "repo",
+          kind: "merge",
+          seq: m.seq,
+          turn_id: m.turn_id,
+          label: "合并到主干",
+          meta: { ok: true },
+          created_at: m.created_at,
+        });
+      }
+      continue;
+    }
+
     if (m.tag === "system") {
       if (m.text.startsWith("[handoff]") || m.text.startsWith("[switch]")) {
         const target = sig.mentions.find((n) => workerSet.has(n));
@@ -143,19 +165,6 @@ function backfillEdgesFromHistory(input: {
             kind: "fallback",
             seq: m.seq,
             label: m.text.slice(0, 80),
-            created_at: m.created_at,
-          });
-        }
-      } else if (m.text.startsWith("[merged]")) {
-        const target = sig.mentions.find((n) => workerSet.has(n));
-        if (target) {
-          pushEdge({
-            from_node: target,
-            to_node: "repo",
-            kind: "merge",
-            seq: m.seq,
-            label: "合并到主干",
-            meta: { ok: true },
             created_at: m.created_at,
           });
         }
@@ -249,10 +258,24 @@ export function buildDispatchGraph(input: {
   workflows: WorkflowRecord[];
   policy: ResolvedDispatchPolicy;
   usageByWorker?: UsageAggregate[];
+  staffRoster?: StaffRosterMember[];
+  deliverables?: WorkerDeliverableRecord[];
+  reviews?: WorkerDeliveryReviewRecord[];
+  merges?: WorkerMergeRecord[];
+  seatLifecycles?: WorkerSeatLifecycleRecord[];
+  dirtyWorkerNames?: ReadonlySet<string>;
 }): DispatchGraph {
   const usageMap = new Map((input.usageByWorker ?? []).map((u) => [u.key, u]));
+  const staffById = new Map((input.staffRoster ?? []).map((s) => [s.id, s]));
+  const staffNameCounts = new Map<string, number>();
+  for (const w of input.workers) {
+    const resolved = w.staff_id ? staffById.get(w.staff_id)?.name?.trim() : "";
+    if (resolved) {
+      staffNameCounts.set(resolved, (staffNameCounts.get(resolved) ?? 0) + 1);
+    }
+  }
   const hasPersisted = input.persistedEdges.length > 0;
-  const actualRecords = hasPersisted
+  const baseRecords = hasPersisted
     ? input.persistedEdges
     : backfillEdgesFromHistory({
         swarm: input.swarm,
@@ -260,7 +283,32 @@ export function buildDispatchGraph(input: {
         boardMessages: input.boardMessages,
         workflows: input.workflows,
       });
-  const backfilled = !hasPersisted && actualRecords.length > 0;
+  const backfilled = !hasPersisted && baseRecords.length > 0;
+  const workerById = new Map(input.workers.map((w) => [w.id, w]));
+  const actualRecords: DispatchEdgeRecord[] = [...baseRecords];
+  if (input.merges && input.merges.length > 0) {
+    const workersWithMergeEdge = new Set(
+      actualRecords.filter((r) => r.kind === "merge").map((r) => r.from_node),
+    );
+    let nextEdgeId = Math.max(0, ...actualRecords.map((r) => r.id)) + 1;
+    for (const m of input.merges) {
+      const w = workerById.get(m.worker_id);
+      if (!w || workersWithMergeEdge.has(w.name)) continue;
+      workersWithMergeEdge.add(w.name);
+      actualRecords.push({
+        id: nextEdgeId++,
+        swarm_id: input.swarm.id,
+        from_node: w.name,
+        to_node: "repo",
+        kind: "merge",
+        seq: m.board_seq ?? null,
+        turn_id: null,
+        label: `合并 ${m.merge_oid.slice(0, 7)}`,
+        meta_json: JSON.stringify({ ok: true, merged_commit: m.merge_oid }),
+        created_at: m.created_at,
+      });
+    }
+  }
 
   const nodesMap = new Map<string, DispatchGraphNode>();
   nodesMap.set("coordinator", {
@@ -316,13 +364,137 @@ export function buildDispatchGraph(input: {
     }
   }
 
+  const deliverablesByWorkerId = new Map<string, WorkerDeliverableRecord[]>();
+  for (const d of [...(input.deliverables ?? [])].sort(
+    (a, b) => a.revision_no - b.revision_no || a.created_at - b.created_at,
+  )) {
+    const list = deliverablesByWorkerId.get(d.worker_id) ?? [];
+    list.push(d);
+    deliverablesByWorkerId.set(d.worker_id, list);
+  }
+  const reviewsByDeliverableId = new Map<string, WorkerDeliveryReviewRecord[]>();
+  for (const r of [...(input.reviews ?? [])].sort(
+    (a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id),
+  )) {
+    const list = reviewsByDeliverableId.get(r.deliverable_id) ?? [];
+    list.push(r);
+    reviewsByDeliverableId.set(r.deliverable_id, list);
+  }
+  const mergesByWorkerId = new Map<string, WorkerMergeRecord[]>();
+  for (const m of input.merges ?? []) {
+    const list = mergesByWorkerId.get(m.worker_id) ?? [];
+    list.push(m);
+    mergesByWorkerId.set(m.worker_id, list);
+  }
+  const workerByName = new Map(input.workers.map((w) => [w.name, w]));
+  const seatByWorker = new Map((input.seatLifecycles ?? []).map((seat) => [seat.worker_id, seat]));
+  const openDeliverableOf = (workerId: string): WorkerDeliverableRecord | null => {
+    const list = deliverablesByWorkerId.get(workerId) ?? [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const d = list[i]!;
+      if (d.state !== "merged" && d.state !== "superseded" && d.state !== "discarded") {
+        return d;
+      }
+    }
+    return null;
+  };
+  const latestDeliverableOf = (workerId: string): WorkerDeliverableRecord | null => {
+    const list = deliverablesByWorkerId.get(workerId) ?? [];
+    return list.length > 0 ? list[list.length - 1]! : null;
+  };
+
   for (const w of input.workers) {
     const snap = parseJsonSafe<WorkerPolicySnapshot>(w.resolved_policy_json);
     const usage = usageMap.get(w.name);
     const identityId = w.identity_id ?? snap?.identity_id ?? w.role;
+    const wDeliverables = deliverablesByWorkerId.get(w.id) ?? [];
+    const openDeliverable = openDeliverableOf(w.id);
+    const latestDeliverable = latestDeliverableOf(w.id);
+    const hasMergedDeliverable =
+      wDeliverables.some((d) => d.state === "merged") ||
+      (mergesByWorkerId.get(w.id)?.length ?? 0) > 0;
+    const hasUnmergedWork = Boolean(
+      openDeliverable &&
+        (openDeliverable.state !== "draft" ||
+          Boolean(openDeliverable.source_oid && openDeliverable.source_oid !== openDeliverable.start_oid)),
+    );
+    let nodeState: DispatchGraphNode["state"] = w.state;
+    if ((w.role === "author" || w.role === "worker") && w.state !== "working" && w.state !== "killed" &&
+        seatByWorker.get(w.id)?.seat_state !== "superseded") {
+      if (hasMergedDeliverable && !hasUnmergedWork && !input.dirtyWorkerNames?.has(w.name) &&
+          latestDeliverable?.state !== "discarded") {
+        nodeState = "merged";
+      }
+    }
+
+    let reviewStatus: "pending" | "pass" | "fail" | null =
+      w.role === "verifier"
+        ? reviewStatusByVerifier.get(w.name) ?? null
+        : reviewStatusByTarget.get(w.name) ?? null;
+
+    if (input.deliverables !== undefined) {
+      if (w.role === "verifier" && w.review_of) {
+        const target = workerByName.get(w.review_of);
+        if (target) {
+          const targetOpen = openDeliverableOf(target.id);
+          const targetLatest = targetOpen ?? latestDeliverableOf(target.id);
+          if (targetOpen) {
+            const matching = (reviewsByDeliverableId.get(targetOpen.id) ?? []).filter(
+              (r) =>
+                r.reviewer_worker_id === w.id &&
+                r.review_epoch === targetOpen.review_epoch &&
+                (!targetOpen.source_oid || r.reviewed_oid === targetOpen.source_oid),
+            );
+            const latestMatching = matching[matching.length - 1];
+            if (latestMatching) {
+              reviewStatus = latestMatching.decision;
+            } else {
+              reviewStatus = targetOpen.state === "draft" ? null : "pending";
+            }
+          } else if (targetLatest?.state === "merged") {
+            const matching = (reviewsByDeliverableId.get(targetLatest.id) ?? []).filter(
+              (r) => r.reviewer_worker_id === w.id,
+            );
+            const latestMatching = matching[matching.length - 1];
+            reviewStatus = latestMatching?.decision ?? reviewStatus;
+          } else {
+            reviewStatus = null;
+          }
+        }
+      } else if (w.role !== "verifier") {
+        if (openDeliverable) {
+          const epochReviews = (reviewsByDeliverableId.get(openDeliverable.id) ?? []).filter(
+            (r) =>
+              r.review_epoch === openDeliverable.review_epoch &&
+              (!openDeliverable.source_oid || r.reviewed_oid === openDeliverable.source_oid),
+          );
+          const latestEpochReview = epochReviews[epochReviews.length - 1];
+          if (openDeliverable.state === "approved") {
+            reviewStatus = "pass";
+          } else if (openDeliverable.state === "changes_requested") {
+            reviewStatus = "fail";
+          } else if (openDeliverable.state === "submitted") {
+            reviewStatus = latestEpochReview ? latestEpochReview.decision : "pending";
+          }
+        } else if (latestDeliverable?.state === "merged") {
+          const delivReviews = reviewsByDeliverableId.get(latestDeliverable.id) ?? [];
+          const latestDelivReview = delivReviews[delivReviews.length - 1];
+          reviewStatus = latestDelivReview?.decision ?? reviewStatus;
+        } else if (latestDeliverable) {
+          reviewStatus = null;
+        }
+      }
+    }
+
+    const staffName = w.staff_id ? staffById.get(w.staff_id)?.name?.trim() : "";
+    const label = staffName
+      ? (staffNameCounts.get(staffName) ?? 0) >= 2
+        ? `${staffName} (@${w.name})`
+        : staffName
+      : `@${w.name}`;
     nodesMap.set(w.name, {
       id: w.name,
-      label: `@${w.name}`,
+      label,
       kind: "worker",
       layer: workerLayer(w.role, identityId),
       is_planned_only: false,
@@ -332,7 +504,7 @@ export function buildDispatchGraph(input: {
       backend: w.backend,
       model: w.model,
       effort: w.effort,
-      state: w.state,
+      state: nodeState,
       workspace_mode: w.workspace_mode,
       worktree_branch: w.worktree_branch,
       review_of: w.review_of,
@@ -341,10 +513,7 @@ export function buildDispatchGraph(input: {
       turns: usage?.turns ?? 0,
       total_tokens: usage?.total_tokens ?? 0,
       cost_usd: usage?.cost_usd ?? 0,
-      review_status:
-        w.role === "verifier"
-          ? reviewStatusByVerifier.get(w.name) ?? null
-          : reviewStatusByTarget.get(w.name) ?? null,
+      review_status: reviewStatus,
     });
   }
 

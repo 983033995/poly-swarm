@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Technical Reference & Troubleshooting
+    url: https://github.com/983033995/poly-swarm/blob/main/docs/technical-reference.md
+    about: 查看支持的 CLI 参数约定、严格只读门禁、环境变量注入及常见配置说明
+  - name: Contributing Guide
+    url: https://github.com/983033995/poly-swarm/blob/main/CONTRIBUTING.md
+    about: 分支规范、本地构建测试命令与 PR 提交流程

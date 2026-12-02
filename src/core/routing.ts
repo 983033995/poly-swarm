@@ -1,4 +1,7 @@
-import type { BackendId, CapabilityTag, TurnRecord } from "../shared/types.js";
+import type { BackendId, BuiltinRealBackendId, CapabilityTag, CustomBackendId, TurnRecord } from "../shared/types.js";
+
+/** Builtin ids and registered `custom:<slug>` ids share one routing key space. */
+export type RoutableBackendId = BuiltinRealBackendId | CustomBackendId | "mock";
 import type { PolySwarmDB } from "./db.js";
 
 export interface RouteEvidence {
@@ -26,14 +29,14 @@ export function summarizeRoutingObservations(rows: Array<Pick<TurnRecord, "swarm
 }
 
 export function rankRoutes(input: {
-  candidates: BackendId[];
+  candidates: RoutableBackendId[];
   db: PolySwarmDB;
   repoRoot: string | null | undefined;
   capability: CapabilityTag;
   readonly: boolean;
   profile: (backend: BackendId) => { model: string | null; effort: string | null };
   now?: number;
-}): { ordered: BackendId[]; evidence: Map<BackendId, RouteEvidence> } {
+}): { ordered: RoutableBackendId[]; evidence: Map<RoutableBackendId, RouteEvidence> } {
   const evidence = new Map<BackendId, RouteEvidence>();
   const ordered = [...input.candidates];
   if (!input.repoRoot) return { ordered, evidence };

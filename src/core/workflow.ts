@@ -298,6 +298,7 @@ export class WorkflowRunner {
       backend,
       model: effectiveModel,
       mode,
+      protocol: "headless_cli",
       trigger_seq: null,
       prompt_preview: prompt,
       session_id_used: null,
@@ -356,7 +357,7 @@ export class WorkflowRunner {
       timeoutMs: step.timeout_ms ?? this.engine.config.defaultTurnTimeoutMs,
       idleTimeoutMs: this.engine.config.defaultIdleTimeoutMs,
       hookMetricsDir: this.engine.config.hookMetricsDir,
-      override: effectiveOverride,
+      override: { ...(effectiveOverride ?? {}), protocol: "headless_cli" },
       signal,
       onEvent: (ev) => {
         seqInTurn += 1;
@@ -371,24 +372,6 @@ export class WorkflowRunner {
           meta: ev.meta ?? null,
         });
       },
-    });
-
-    this.engine.db.insertUsage({
-      turn_id: turn.id,
-      swarm_id: swarmId,
-      worker_name: workerLabel,
-      backend,
-      model: effectiveModel,
-      accuracy: res.usage.accuracy,
-      input_tokens: res.usage.input_tokens,
-      output_tokens: res.usage.output_tokens,
-      reasoning_tokens: res.usage.reasoning_tokens,
-      cache_read_tokens: res.usage.cache_read_tokens,
-      cache_write_tokens: res.usage.cache_write_tokens,
-      total_tokens: res.usage.total_tokens,
-      cost_usd: res.usage.cost_usd,
-      duration_ms: res.durationMs,
-      tool_calls_count: res.toolCallsCount,
     });
 
     let parsedSchemaResult: unknown;
@@ -408,15 +391,41 @@ export class WorkflowRunner {
     }
 
     const turnFailed = !res.ok || Boolean(schemaFailureMsg);
-    this.engine.db.completeTurn(turn.id, {
-      status: turnFailed ? "failed" : "completed",
-      error_kind: res.ok ? (schemaFailureMsg ? "unknown" : res.errorKind) : res.errorKind,
-      error_message: schemaFailureMsg ?? res.errorMessage,
-      output_text: res.outputText,
-      structured_json: res.structuredJson,
-      session_id_returned: res.sessionId,
-      duration_ms: res.durationMs,
-      tool_calls_count: res.toolCallsCount,
+    this.engine.db.finalizeTurnAccounting({
+      turn_id: turn.id,
+      usage: {
+        turn_id: turn.id,
+        swarm_id: swarmId,
+        worker_name: workerLabel,
+        backend,
+        model: effectiveModel,
+        protocol: "headless_cli",
+        accuracy: res.usage.accuracy,
+        input_tokens: res.usage.input_tokens,
+        output_tokens: res.usage.output_tokens,
+        reasoning_tokens: res.usage.reasoning_tokens,
+        cache_read_tokens: res.usage.cache_read_tokens,
+        cache_write_tokens: res.usage.cache_write_tokens,
+        total_tokens: res.usage.total_tokens,
+        cost_usd: res.usage.cost_usd,
+        provider_credits: res.usage.provider_credits ?? null,
+        provider_credits_scope: res.usage.provider_credits_scope ?? null,
+        provider_credits_status: res.usage.provider_credits_status ?? null,
+        duration_ms: res.durationMs,
+        tool_calls_count: res.toolCallsCount,
+      },
+      completion: {
+        status: turnFailed ? "failed" : "completed",
+        error_kind: res.ok ? (schemaFailureMsg ? "unknown" : res.errorKind) : res.errorKind,
+        error_message: schemaFailureMsg ?? res.errorMessage,
+        output_text: res.outputText,
+        structured_json: res.structuredJson,
+        session_id_returned: res.sessionId,
+        actual_model: res.actualModel ?? null,
+        duration_ms: res.durationMs,
+        tool_calls_count: res.toolCallsCount,
+      },
+      snapshots: res.usageSnapshots ?? res.usage.usageSnapshots ?? null,
     });
 
     if (!res.ok) {

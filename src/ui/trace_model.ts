@@ -479,7 +479,8 @@ export function extractTurnPrompt(
     };
   }
 
-  const marker = "New board messages for you:";
+  const triggerMarker = `Current Trigger Message (#${turn.trigger_seq}):\n`;
+  const marker = turn.trigger_seq && fullRaw.includes(triggerMarker) ? triggerMarker : "New board messages for you:";
   const idx = fullRaw.indexOf(marker);
   let body = idx !== -1 ? fullRaw.slice(idx + marker.length).trim() : fullRaw.trim();
 
