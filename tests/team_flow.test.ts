@@ -1,0 +1,293 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { loadPolySwarmConfig } from "../src/core/config.js";
+import { PolySwarmDB, TeamFlowRevisionConflictError } from "../src/core/db.js";
+import { PolySwarmEngine } from "../src/core/engine.js";
+import { selectScheduledStaff, type ScheduledStaffProfile } from "../src/core/staff_scheduler.js";
+import { startDashboardHttpServer } from "../src/server/http.js";
+import {
+  buildDefaultTeamFlowProfile,
+  detectHostContext,
+  resolveCouncilParticipants,
+} from "../src/shared/team_flow.js";
+import type { CouncilSeatCandidate, StaffRosterMember, TeamFlowProfile } from "../src/shared/types.js";
+import { inferVendorFamily } from "../src/shared/vendor_family.js";
+
+const tmpDirs: string[] = [];
+
+function makeDir(prefix = "poly-team-flow-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function makeSeat(overrides: Partial<ScheduledStaffProfile> & { staff_id: string; backend: ScheduledStaffProfile["backend"] }): ScheduledStaffProfile {
+  return {
+    name: overrides.staff_id,
+    company_id: null,
+    role: "author",
+    identity: "author",
+    capability: "author",
+    model: null,
+    effort: null,
+    workspace_mode: "share",
+    running_turns: 0,
+    route_priority: 0,
+    reference_usd: 0.05,
+    ...overrides,
+  };
+}
+
+const strictVendorIndependent = (rev: ScheduledStaffProfile, auth: ScheduledStaffProfile): boolean => {
+  if (rev.role !== "verifier") return false;
+  if (rev.backend === "opencode") return false;
+  return inferVendorFamily(rev.backend, rev.model) !== inferVendorFamily(auth.backend, auth.model);
+};
+
+describe("Team Flow persistence, scheduling, and host-aware Council deduplication", () => {
+  it("persists TeamFlowProfile in shared talent.db across hosts and enforces optimistic revision checks", () => {
+    const root = makeDir();
+    const sharedFile = path.join(root, "talent.db");
+    const agyDb = new PolySwarmDB(path.join(root, "agy"), { file: sharedFile, legacyFiles: [] });
+    const codexDb = new PolySwarmDB(path.join(root, "codex"), { file: sharedFile, legacyFiles: [] });
+    try {
+      assert.equal(agyDb.getTeamFlowProfile(), null);
+      assert.equal(codexDb.getTeamFlowProfile(), null);
+
+      const saved1 = agyDb.saveTeamFlowProfile({
+        version: 1,
+        enabled: true,
+        active_mode: "economy",
+        modes: {
+          economy: {
+            council_enabled: true,
+            council_mode: "host_plus_one",
+            council_pool: [{ staff_id: "st-codex", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: "high" }],
+            execute_slots: [{ staff_id: "st-cb", backend: "codebuddy", company_id: null, model: "hy4flash-free", effort: null }],
+            review_slots: [{ staff_id: "st-agy-1", backend: "agy", company_id: "agy-" + "1".repeat(24), model: "gemini-4-pro", effort: null }],
+          },
+          balanced: { council_enabled: false, council_mode: "host_plus_one", council_pool: [], execute_slots: [], review_slots: [] },
+          rigorous: { council_enabled: true, council_mode: "dual_external", council_pool: [], execute_slots: [], review_slots: [] },
+        },
+      }, 0);
+      assert.equal(saved1.revision, 1);
+
+      const readFromCodex = codexDb.getTeamFlowProfile();
+      assert.ok(readFromCodex);
+      assert.equal(readFromCodex.revision, 1);
+      assert.equal(readFromCodex.enabled, true);
+      assert.equal(readFromCodex.active_mode, "economy");
+      assert.equal(readFromCodex.modes.economy.execute_slots[0]?.model, "hy4flash-free");
+      assert.equal(readFromCodex.modes.economy.review_slots[0]?.company_id, "agy-" + "1".repeat(24));
+
+      assert.throws(
+        () => codexDb.saveTeamFlowProfile({ ...readFromCodex, active_mode: "rigorous" }, 0),
+        (err) => err instanceof TeamFlowRevisionConflictError && err.expectedRevision === 0 && err.actualRevision === 1,
+      );
+
+      const saved2 = codexDb.saveTeamFlowProfile({ ...readFromCodex, active_mode: "rigorous" }, 1);
+      assert.equal(saved2.revision, 2);
+      assert.equal(agyDb.getTeamFlowProfile()?.active_mode, "rigorous");
+    } finally {
+      agyDb.close();
+      codexDb.close();
+    }
+  });
+
+  it("matches legacy selectScheduledStaff 100% when disabled and respects multi-AGY + non-bypassable review gate when enabled", () => {
+    const agyCompanyA = "agy-" + "a".repeat(24);
+    const agyCompanyB = "agy-" + "b".repeat(24);
+    const profiles: ScheduledStaffProfile[] = [
+      makeSeat({ staff_id: "w-cheap", backend: "codebuddy", model: "hy4flash-free", role: "author", capability: "author", reference_usd: 0.001, running_turns: 0 }),
+      makeSeat({ staff_id: "w-codex", backend: "codex", model: "gpt-6.2-sol", role: "author", capability: "author", reference_usd: 0.25, running_turns: 2 }),
+      makeSeat({ staff_id: "r-agy-a", backend: "agy", company_id: agyCompanyA, model: "gemini-4-pro", role: "verifier", capability: "verifier", reference_usd: 0.04, running_turns: 0 }),
+      makeSeat({ staff_id: "r-agy-b", backend: "agy", company_id: agyCompanyB, model: "gemini-4-pro", role: "verifier", capability: "verifier", reference_usd: 0.08, running_turns: 0 }),
+      makeSeat({ staff_id: "r-openai", backend: "codex", model: "gpt-6.2-sol", role: "verifier", capability: "verifier", reference_usd: 0.01, running_turns: 0 }),
+    ];
+
+    const request = {
+      brief: "Implement isolated endpoint safely",
+      task: "write" as const,
+      strategy: "economy" as const,
+      risk: "normal" as const,
+      preview: true,
+    };
+
+    const legacyPlan = selectScheduledStaff(request, profiles, strictVendorIndependent, []);
+    assert.equal(legacyPlan.primary?.staff_id, "w-cheap");
+    assert.equal(legacyPlan.reviewer?.staff_id, "r-openai"); // cheapest eligible cross-vendor for codebuddy
+
+    const disabledFlow: TeamFlowProfile = {
+      ...buildDefaultTeamFlowProfile([]),
+      enabled: false,
+      modes: {
+        economy: {
+          council_enabled: false,
+          council_mode: "host_plus_one",
+          council_pool: [],
+          execute_slots: [{ backend: "codex", model: "gpt-6.2-sol" }],
+          review_slots: [{ backend: "agy", company_id: agyCompanyB }],
+        },
+        balanced: { council_enabled: false, council_mode: "host_plus_one", council_pool: [], execute_slots: [], review_slots: [] },
+        rigorous: { council_enabled: false, council_mode: "host_plus_one", council_pool: [], execute_slots: [], review_slots: [] },
+      },
+    };
+    const disabledPlan = selectScheduledStaff(request, profiles, strictVendorIndependent, [], disabledFlow);
+    assert.deepEqual(disabledPlan, legacyPlan);
+
+    // Enable Team Flow: even though w-codex + r-agy-b are more expensive and busy, slots take priority!
+    // Put same-vendor r-openai in review_slots[0] FIRST to prove cross-vendor gate CANNOT be bypassed!
+    const enabledFlow: TeamFlowProfile = {
+      ...disabledFlow,
+      enabled: true,
+      modes: {
+        ...disabledFlow.modes,
+        economy: {
+          council_enabled: false,
+          council_mode: "host_plus_one",
+          council_pool: [],
+          execute_slots: [{ backend: "codex", model: "gpt-6.2-sol" }],
+          review_slots: [
+            { backend: "codex", model: "gpt-6.2-sol" }, // same openai vendor -> MUST be rejected for w-codex!
+            { backend: "agy", company_id: agyCompanyB, model: "gemini-4-pro" },
+          ],
+        },
+      },
+    };
+    const flowPlan = selectScheduledStaff(request, profiles, strictVendorIndependent, [], enabledFlow);
+    assert.equal(flowPlan.primary?.staff_id, "w-codex");
+    assert.equal(flowPlan.reviewer?.staff_id, "r-agy-b");
+    assert.equal(flowPlan.reviewer?.company_id, agyCompanyB);
+  });
+
+  it("deduplicates Council seats by host vendor in host_plus_one and picks 2 distinct vendors in dual_external", () => {
+    const pool: CouncilSeatCandidate[] = [
+      { staff_id: "st-agy", name: "ArchAGY", backend: "agy", company_id: null, role: "verifier", capability: "architect", model: "gemini-4-pro", effort: null, vendor_family: "google" },
+      { staff_id: "st-codex", name: "SolCodex", backend: "codex", company_id: null, role: "verifier", capability: "architect", model: "gpt-6.2-sol", effort: "high", vendor_family: "openai" },
+      { staff_id: "st-codex-2", name: "AstraCodex", backend: "codex", company_id: null, role: "author", capability: "author", model: "gpt-6.2-astra", effort: "high", vendor_family: "openai" },
+      { staff_id: "st-claude", name: "RevClaude", backend: "claude-code", company_id: null, role: "verifier", capability: "verifier", model: "claude-opus-4-6", effort: null, vendor_family: "anthropic" },
+    ];
+    const modeBase = {
+      council_enabled: true,
+      council_mode: "host_plus_one" as const,
+      council_pool: pool.map((p) => ({ staff_id: p.staff_id, backend: p.backend, company_id: p.company_id, model: p.model, effort: p.effort })),
+      execute_slots: [],
+      review_slots: [],
+    };
+
+    const agyHost = detectHostContext({ clientName: "Antigravity IDE", env: {} });
+    assert.equal(agyHost.host, "antigravity");
+    assert.equal(agyHost.vendor_family, "google");
+    const agyCouncil = resolveCouncilParticipants(modeBase, pool, agyHost);
+    assert.equal(agyCouncil.host_participates, true);
+    assert.equal(agyCouncil.primary_external?.staff_id, "st-codex");
+    assert.equal(agyCouncil.secondary_external, null);
+    assert.deepEqual(agyCouncil.skipped, [{ staff_id: "st-agy", name: "ArchAGY", vendor_family: "google", reason: "same_vendor_as_host" }]);
+
+    const codexHost = detectHostContext({ clientName: "codex-mcp", env: { CODEX_THREAD_ID: "t-1" } });
+    assert.equal(codexHost.host, "codex");
+    assert.equal(codexHost.vendor_family, "openai");
+    const codexCouncil = resolveCouncilParticipants(modeBase, pool, codexHost);
+    assert.equal(codexCouncil.primary_external?.staff_id, "st-agy");
+
+    const dualCouncil = resolveCouncilParticipants({ ...modeBase, council_mode: "dual_external" }, pool, agyHost);
+    assert.equal(dualCouncil.host_participates, false);
+    assert.equal(dualCouncil.primary_external?.staff_id, "st-agy");
+    assert.equal(dualCouncil.secondary_external?.staff_id, "st-codex");
+
+    // Verify duplicate external vendor family skipped cleanly in dual_external when two openai seats are adjacent.
+    const dualDupCouncil = resolveCouncilParticipants({ ...modeBase, council_mode: "dual_external" }, pool, agyHost);
+    assert.equal(dualDupCouncil.secondary_external?.vendor_family, "openai");
+    const codexFirstPool = [pool[1]!, pool[2]!, pool[3]!];
+    const dualSkip = resolveCouncilParticipants(
+      { ...modeBase, council_mode: "dual_external", council_pool: codexFirstPool.map((p) => ({ staff_id: p.staff_id, backend: p.backend, company_id: p.company_id, model: p.model, effort: p.effort })) },
+      codexFirstPool,
+      { host: "http", vendor_family: null },
+    );
+    assert.equal(dualSkip.primary_external?.staff_id, "st-codex");
+    assert.equal(dualSkip.secondary_external?.staff_id, "st-claude");
+    assert.equal(dualSkip.skipped[0]?.reason, "duplicate_vendor_family");
+  });
+
+  it("executes previewTeamFlow with 0 DB writes / 0 spawns and enforces HTTP /api/team-flow guards", async () => {
+    const dataDir = makeDir("poly-flow-http-");
+    const db = new PolySwarmDB(dataDir);
+    const config = loadPolySwarmConfig(path.join(dataDir, "backends.json"));
+    const engine = new PolySwarmEngine({ db, config });
+    const server = startDashboardHttpServer(engine, 0);
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const beforeKv = db.getTeamFlowProfile();
+      assert.equal(beforeKv, null);
+      const preview = engine.previewTeamFlow("rigorous", { host: "codex", vendor_family: "openai", client_name: "codex" });
+      assert.equal(preview.mode, "rigorous");
+      assert.equal(preview.council.host_participates, true);
+      assert.equal(db.getTeamFlowProfile(), null, "previewTeamFlow must perform 0 DB writes");
+
+      const getResp = await fetch(`${baseUrl}/api/team-flow?mode=economy`);
+      assert.equal(getResp.status, 200);
+      const getData = (await getResp.json()) as { mode: string; team_flow: TeamFlowProfile };
+      assert.equal(getData.mode, "economy");
+      assert.equal(getData.team_flow.revision, 0);
+
+      // Missing action_token / bad Origin must fail 403
+      const badOriginResp = await fetch(`${baseUrl}/api/team-flow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:9999" },
+        body: JSON.stringify({ op: "save", enabled: true }),
+      });
+      assert.equal(badOriginResp.status, 403);
+
+      const badTokenResp = await fetch(`${baseUrl}/api/team-flow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({ op: "save", enabled: true, action_token: "wrong" }),
+      });
+      assert.equal(badTokenResp.status, 403);
+
+      const roster: StaffRosterMember[] = engine.getStaffRoster();
+      const savePayload = {
+        op: "save",
+        enabled: true,
+        active_mode: "balanced",
+        modes: buildDefaultTeamFlowProfile(roster).modes,
+        expected_revision: 0,
+        action_token: engine.getUiActionToken(),
+      };
+      const okResp = await fetch(`${baseUrl}/api/team-flow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify(savePayload),
+      });
+      assert.equal(okResp.status, 200);
+      const okData = (await okResp.json()) as { team_flow: TeamFlowProfile };
+      assert.equal(okData.team_flow.revision, 1);
+      assert.equal(okData.team_flow.enabled, true);
+
+      // Stale revision must fail 409 Conflict
+      const conflictResp = await fetch(`${baseUrl}/api/team-flow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({ ...savePayload, expected_revision: 0 }),
+      });
+      assert.equal(conflictResp.status, 409);
+    } finally {
+      server.close();
+      engine.shutdown();
+      db.close();
+    }
+  });
+});

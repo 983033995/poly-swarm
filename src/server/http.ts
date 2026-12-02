@@ -13,6 +13,8 @@ import {
   CUSTOM_AGENT_REQUEST,
   FINISH_ACTION_OPTIONS,
   FinishBlockedError,
+  TEAM_FLOW_REQUEST,
+  TeamFlowRevisionConflictError,
   UI_PREFERENCES_PATCH,
 } from "../core/engine.js";
 import type {
@@ -314,6 +316,49 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         const parsed = CUSTOM_AGENT_REQUEST.safeParse(raw);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         sendJson(res, 200, engine.handleCustomAgentsRequest(parsed.data));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/team-flow") {
+        const previewMode = url.searchParams.get("mode");
+        const mode =
+          previewMode === "economy" || previewMode === "balanced" || previewMode === "rigorous"
+            ? previewMode
+            : undefined;
+        sendJson(res, 200, engine.previewTeamFlow(mode, { transport: "http" }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/team-flow") {
+        assertUiOrigin(req, server);
+        const raw = await readJsonBody(req);
+        assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
+        const parsed = TEAM_FLOW_REQUEST.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        const { op, mode, enabled, active_mode, modes, expected_revision } = parsed.data;
+        try {
+          if (op === "get" || op === "preview") {
+            sendJson(res, 200, engine.previewTeamFlow(mode, { transport: "http" }));
+            return;
+          }
+          if (op === "reset") {
+            engine.resetTeamFlowProfile(expected_revision);
+            sendJson(res, 200, engine.previewTeamFlow(undefined, { transport: "http" }));
+            return;
+          }
+          engine.saveTeamFlowProfile({
+            ...(enabled !== undefined ? { enabled } : {}),
+            ...(active_mode !== undefined ? { active_mode } : {}),
+            ...(modes ? { modes } : {}),
+            ...(expected_revision !== undefined ? { expected_revision } : {}),
+          });
+          sendJson(res, 200, engine.previewTeamFlow(undefined, { transport: "http" }));
+        } catch (err) {
+          if (err instanceof TeamFlowRevisionConflictError) {
+            throw new HttpError(409, err.message);
+          }
+          throw err;
+        }
         return;
       }
 

@@ -20,6 +20,8 @@ import type {
   CapabilityTag,
   ChannelRecord,
   ConversationArchivesPayload,
+  CouncilResolution,
+  CouncilSeatCandidate,
   CustomAgentSpec,
   DashboardSnapshot,
   DeliverableState,
@@ -28,6 +30,7 @@ import type {
   FinishBlockItem,
   FinishSwarmOptions,
   GraphEdgeKind,
+  HostContext,
   MessageTag,
   PendingDispatchRecord,
   RealBackendId,
@@ -41,6 +44,9 @@ import type {
   SwarmPlan,
   SwarmRecord,
   TeamAttachResult,
+  TeamFlowMode,
+  TeamFlowModeConfig,
+  TeamFlowProfile,
   TeamRecord,
   TeamTaskProjection,
   TerminalTakeoverInfo,
@@ -70,6 +76,14 @@ import type {
 import { getBuildId } from "../shared/build_id.js";
 import { isStaffAvatarId } from "../shared/avatars.js";
 import { areRoleSkillPaths, MAX_ROLE_SKILLS } from "../shared/role_skills.js";
+import {
+  buildDefaultTeamFlowProfile,
+  detectHostContext,
+  matchesTeamFlowSlot,
+  normalizeTeamFlowProfile,
+  resolveCouncilParticipants,
+  rosterMemberToCouncilCandidate,
+} from "../shared/team_flow.js";
 import {
   isMissingWorkerEnvironment,
   type AdapterRunInput,
@@ -103,11 +117,14 @@ import {
   inferMessageTag,
   parseMessageSignals,
   STAFF_ROSTER_KV_KEY,
+  TEAM_FLOW_PROFILE_KV_KEY,
+  TeamFlowRevisionConflictError,
   stripMarkdownCode,
   type HistoricalGitResolver,
   type HistoricalMergeResolution,
   type PolySwarmDB,
 } from "./db.js";
+export { TEAM_FLOW_PROFILE_KV_KEY, TeamFlowRevisionConflictError };
 import { buildDispatchGraph } from "./graph.js";
 import { rankRoutes } from "./routing.js";
 import { requiresExplicitRecoveryRetry } from "./recovery.js";
@@ -190,6 +207,41 @@ const AGY_ACCOUNT_ID_RE = /^[a-f0-9]{24}$/;
 const AGY_COMPANY_ID_RE = /^agy-[a-f0-9]{24}$/;
 const companyIdFor = (accountId: string) => `agy-${accountId}`;
 export const AGY_COMPANY_ID = z.string().regex(AGY_COMPANY_ID_RE);
+
+export const TEAM_FLOW_SLOT_SCHEMA = z.strictObject({
+  staff_id: z.string().trim().min(1).max(64).nullable().optional(),
+  backend: z
+    .string()
+    .refine((value) => value !== "mock" && isValidBackendId(value), { message: "Invalid backend id." })
+    .transform((value) => value as RealBackendId),
+  company_id: z.string().min(1).max(64).nullable().optional(),
+  model: z.string().max(160).nullable().optional(),
+  effort: z.string().max(32).nullable().optional(),
+});
+
+export const TEAM_FLOW_MODE_CONFIG_SCHEMA = z.strictObject({
+  council_enabled: z.boolean(),
+  council_mode: z.enum(["host_plus_one", "dual_external"]),
+  council_pool: z.array(TEAM_FLOW_SLOT_SCHEMA).max(20),
+  execute_slots: z.array(TEAM_FLOW_SLOT_SCHEMA).max(20),
+  review_slots: z.array(TEAM_FLOW_SLOT_SCHEMA).max(20),
+});
+
+export const TEAM_FLOW_REQUEST = z.strictObject({
+  op: z.enum(["get", "save", "reset", "preview"]),
+  mode: z.enum(["economy", "balanced", "rigorous"]).optional(),
+  enabled: z.boolean().optional(),
+  active_mode: z.enum(["economy", "balanced", "rigorous"]).optional(),
+  modes: z
+    .strictObject({
+      economy: TEAM_FLOW_MODE_CONFIG_SCHEMA.optional(),
+      balanced: TEAM_FLOW_MODE_CONFIG_SCHEMA.optional(),
+      rigorous: TEAM_FLOW_MODE_CONFIG_SCHEMA.optional(),
+    })
+    .optional(),
+  expected_revision: z.number().int().min(0).optional(),
+  action_token: z.string().optional(),
+});
 export const AGY_COMPANY_REQUEST = z.object({
   op: z.enum(["list", "add", "update"]),
   account_ids: z.array(z.string().regex(AGY_ACCOUNT_ID_RE)).min(1).max(100).optional(),
@@ -284,6 +336,9 @@ interface SessionTargetOptions {
 type DashboardOptions = Omit<SessionTargetOptions, "swarmId" | "autoSelect"> & {
   autoSelectLatest?: boolean;
   redactEventContent?: boolean;
+  hostContext?: HostContext;
+  clientName?: string | null;
+  transport?: "mcp" | "http";
 };
 
 interface SessionTarget {
@@ -1991,7 +2046,13 @@ export class PolySwarmEngine extends EventEmitter {
         reject("Employee's effective policy or backend is unavailable.");
       }
     }
-    const plan = selectScheduledStaff(request, profiles, (reviewer, author) => this.isIndependentReviewer(reviewer, author), excluded);
+    const plan = selectScheduledStaff(
+      request,
+      profiles,
+      (reviewer, author) => this.isIndependentReviewer(reviewer, author),
+      excluded,
+      this.getTeamFlowProfile(),
+    );
     if (!plan.primary && unbound) {
       plan.reasons.splice(-1, 0, request.task === "write"
         ? "In Global HR, register your already signed-in CLIs and bind one enabled writer and one strict read-only verifier from different model vendors."
@@ -7627,6 +7688,143 @@ export class PolySwarmEngine extends EventEmitter {
     return defaults;
   }
 
+  resolveHostContext(opts?: { clientName?: string | null; transport?: "mcp" | "http" }): HostContext {
+    return detectHostContext({
+      clientName: opts?.clientName,
+      dataDir: this.dataDir,
+      env: process.env,
+      transport: opts?.transport,
+    });
+  }
+
+  getTeamFlowProfile(): TeamFlowProfile {
+    const roster = this.getStaffRoster();
+    const stored = this.db.getTeamFlowProfile();
+    if (!stored) return buildDefaultTeamFlowProfile(roster);
+    return normalizeTeamFlowProfile(stored, roster);
+  }
+
+  saveTeamFlowProfile(input: {
+    enabled?: boolean;
+    active_mode?: TeamFlowMode;
+    modes?: Partial<Record<TeamFlowMode, TeamFlowModeConfig>>;
+    expected_revision?: number;
+  }): TeamFlowProfile {
+    return this.db.talentTransaction(() => {
+      const roster = this.getStaffRoster();
+      const base = this.getTeamFlowProfile();
+      const merged: TeamFlowProfile = {
+        ...base,
+        enabled: input.enabled ?? base.enabled,
+        active_mode: input.active_mode ?? base.active_mode,
+        modes: {
+          economy: input.modes?.economy ?? base.modes.economy,
+          balanced: input.modes?.balanced ?? base.modes.balanced,
+          rigorous: input.modes?.rigorous ?? base.modes.rigorous,
+        },
+      };
+      return this.db.saveTeamFlowProfile(merged, input.expected_revision, roster);
+    });
+  }
+
+  resetTeamFlowProfile(expectedRevision?: number): TeamFlowProfile {
+    return this.db.talentTransaction(() => {
+      const roster = this.getStaffRoster();
+      const defaults = buildDefaultTeamFlowProfile(roster);
+      return this.db.saveTeamFlowProfile(defaults, expectedRevision, roster);
+    });
+  }
+
+  previewTeamFlow(
+    mode?: TeamFlowMode,
+    hostOrOpts?: HostContext | { clientName?: string | null; transport?: "mcp" | "http" },
+  ): {
+    team_flow: TeamFlowProfile;
+    mode: TeamFlowMode;
+    host_context: HostContext;
+    council: CouncilResolution<CouncilSeatCandidate>;
+    execute_candidates: CouncilSeatCandidate[];
+    review_candidates: CouncilSeatCandidate[];
+    gate_ok: boolean;
+    gate_reason: string;
+  } {
+    const profile = this.getTeamFlowProfile();
+    const activeMode = mode ?? profile.active_mode;
+    const modeConfig = profile.modes[activeMode];
+    const hostContext =
+      hostOrOpts && "host" in hostOrOpts ? hostOrOpts : this.resolveHostContext(hostOrOpts);
+    const roster = this.getStaffRoster();
+    const rosterById = new Map(roster.map((m) => [m.id, m]));
+    const candidates = roster.map(rosterMemberToCouncilCandidate);
+    const healthMap = new Map(this.db.listBackendHealth().map((b) => [b.backend, b]));
+
+    const council = resolveCouncilParticipants(modeConfig, candidates, hostContext, {
+      isEligible: (cand) => Boolean(rosterById.get(cand.staff_id)?.enabled),
+    });
+
+    const pickInOrder = (slots: typeof modeConfig.execute_slots): CouncilSeatCandidate[] => {
+      const out: CouncilSeatCandidate[] = [];
+      for (const slot of slots) {
+        const match = candidates.find((cand) =>
+          matchesTeamFlowSlot(
+            {
+              staff_id: cand.staff_id,
+              backend: cand.backend,
+              company_id: cand.company_id,
+              model: cand.model,
+              effort: cand.effort,
+            },
+            slot,
+          ),
+        );
+        if (match && !out.some((item) => item.staff_id === match.staff_id)) {
+          out.push(match);
+        }
+      }
+      return out;
+    };
+
+    const executeCandidates = pickInOrder(modeConfig.execute_slots);
+    const reviewCandidates = pickInOrder(modeConfig.review_slots);
+    const primaryExec = executeCandidates[0] ?? null;
+    const primaryRev = reviewCandidates[0] ?? null;
+    const isStrictRev = (cand: CouncilSeatCandidate | null) =>
+      Boolean(
+        cand &&
+          rosterById.get(cand.staff_id)?.enabled &&
+          ["verifier", "researcher"].includes(cand.role) &&
+          healthMap.get(cand.backend)?.supports_strict_readonly === 1 &&
+          cand.backend !== "opencode",
+      );
+
+    let gateOk = false;
+    let gateReason = "Missing primary execute or review candidate.";
+    if (primaryExec && primaryRev) {
+      if (!isStrictRev(primaryRev)) {
+        gateReason = `Reviewer '${primaryRev.name}' (${primaryRev.backend}) is not strict read-only eligible.`;
+      } else if (
+        inferVendorFamily(primaryExec.backend, primaryExec.model) ===
+        inferVendorFamily(primaryRev.backend, primaryRev.model)
+      ) {
+        gateReason = `Same vendor family (${inferVendorFamily(primaryExec.backend, primaryExec.model)}) is blocked by the cross-vendor review gate.`;
+      } else {
+        gateOk = true;
+        gateReason = `${inferVendorFamily(primaryExec.backend, primaryExec.model)} <-> ${inferVendorFamily(primaryRev.backend, primaryRev.model)} cross-vendor strict read-only gate ready.`;
+      }
+    }
+
+    return {
+      team_flow: profile,
+      mode: activeMode,
+      host_context: hostContext,
+      council,
+      execute_candidates: executeCandidates,
+      review_candidates: reviewCandidates,
+      gate_ok: gateOk,
+      gate_reason: gateReason,
+    };
+  }
+
   async listAgyCompanyModels(id: string, refresh = false): Promise<BackendModelOption[]> {
     if (!this.db.listAgyCompanies().some((company) => company.id === id)) {
       throw new Error("这家 Antigravity 外包公司不存在。");
@@ -8366,6 +8564,11 @@ export class PolySwarmEngine extends EventEmitter {
     }));
     const backendConfigs = this.getBackendConfigs();
     const staffRoster = this.getStaffRoster();
+    const teamFlow = this.getTeamFlowProfile();
+    const hostContext = opts?.hostContext ?? this.resolveHostContext({
+      clientName: opts?.clientName,
+      transport: opts?.transport ?? "http",
+    });
     const uiFocus = this.getUiFocus(focusScopeId);
     const dispatchPolicy = this.resolvePolicy({
       swarmId: swarm?.id ?? null,
@@ -8435,6 +8638,8 @@ export class PolySwarmEngine extends EventEmitter {
         effective_defaults: effectiveDefaults,
         backend_configs: backendConfigs,
         staff_roster: staffRoster,
+        team_flow: teamFlow,
+        host_context: hostContext,
         dispatch_policy: dispatchPolicy,
         dispatch_graph: null,
         config_path: this.config.configPath,
@@ -8548,6 +8753,8 @@ export class PolySwarmEngine extends EventEmitter {
       effective_defaults: effectiveDefaults,
       backend_configs: backendConfigs,
       staff_roster: staffRoster,
+      team_flow: teamFlow,
+      host_context: hostContext,
       dispatch_policy: dispatchPolicy,
       dispatch_graph: dispatchGraph,
       active_risks: lifecycle ? this.buildActiveRisks(swarm, rawWorkers, lifecycle) : [],

@@ -20,6 +20,7 @@ import {
   CUSTOM_AGENT_REQUEST,
   FINISH_ACTION_OPTIONS,
   FinishBlockedError,
+  TEAM_FLOW_REQUEST,
   UI_PREFERENCES_PATCH,
 } from "../core/engine.js";
 import { packBoardMessagesWithinBudget, packWorkerInspectWithinBudget } from "./mcp_budget.js";
@@ -347,6 +348,7 @@ export function createPolySwarmMcpServer(
     instructions: "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.",
   });
   const workflowRunner = new WorkflowRunner(engine);
+  const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : undefined);
 
   registerAppResource(
     server,
@@ -430,6 +432,8 @@ export function createPolySwarmMcpServer(
         repoRoot,
         surface,
         autoSelectLatest,
+        clientName: detectedClientName(),
+        transport: "mcp",
         ...(codex ? { bind: false } : {}),
       });
       const trustedMatch = Boolean(
@@ -481,6 +485,8 @@ export function createPolySwarmMcpServer(
         repoRoot: args.repo_root,
         surface: "global",
         autoSelectLatest: false,
+        clientName: detectedClientName(),
+        transport: "mcp",
         bind: false,
       });
       const onlineCount = snapshot.backends.filter((b) => b.installed === 1).length;
@@ -1547,6 +1553,8 @@ export function createPolySwarmMcpServer(
         conversationId: args.conversation_id,
         repoRoot,
         autoSelectLatest,
+        clientName: detectedClientName(),
+        transport: "mcp",
         bind: false,
       });
       const workbenchUrl = codex && args.surface === "inline" && snap.swarm ? getWorkbenchUrl?.(snap.swarm.id) : undefined;
@@ -2086,6 +2094,38 @@ export function createPolySwarmMcpServer(
           capability: args.member.capability as CapabilityTag | undefined,
         });
         return okJson("Saved employee profile", { staff_roster: next });
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_team_flow",
+    {
+      title: "App: Configure Team Flow",
+      description:
+        "Internal UI tool to inspect, preview, save, or reset the shared TeamFlowProfile with host-aware Council deduplication.",
+      inputSchema: TEAM_FLOW_REQUEST,
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const hostOpts = { clientName: detectedClientName(), transport: "mcp" as const };
+        if (args.op === "get" || args.op === "preview") {
+          return okJson("ok", engine.previewTeamFlow(args.mode, hostOpts));
+        }
+        if (args.op === "reset") {
+          engine.resetTeamFlowProfile(args.expected_revision);
+          return okJson("Reset team flow", engine.previewTeamFlow(undefined, hostOpts));
+        }
+        engine.saveTeamFlowProfile({
+          ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+          ...(args.active_mode !== undefined ? { active_mode: args.active_mode } : {}),
+          ...(args.modes ? { modes: args.modes } : {}),
+          ...(args.expected_revision !== undefined ? { expected_revision: args.expected_revision } : {}),
+        });
+        return okJson("Saved team flow", engine.previewTeamFlow(undefined, hostOpts));
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }

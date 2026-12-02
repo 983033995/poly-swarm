@@ -22,6 +22,7 @@ import type {
   DispatchPolicyLayerConfig,
   FinishBlockItem,
   FinishSwarmOptions,
+  HostContext,
   PlannedGraphLink,
   PlannedGraphLinkKind,
   PromptMergeMode,
@@ -3617,17 +3618,59 @@ function stationSlotsKey(station: FlowStationKey): "council_pool" | "execute_slo
   return station === "council" ? "council_pool" : station === "execute" ? "execute_slots" : "review_slots";
 }
 
+async function persistTeamFlow(payload: Record<string, unknown>, toastMsg?: string): Promise<void> {
+  if (!state.snapshot || state.teamFlowSaving) return;
+  state.teamFlowSaving = true;
+  render();
+  try {
+    const body = { ...payload, action_token: state.snapshot.ui_action_token };
+    const res = await callBackendTool<{ team_flow: TeamFlowProfile; host_context?: HostContext }>(
+      "app_team_flow",
+      payload,
+      { method: "POST", url: "/api/team-flow", body },
+    );
+    if (state.snapshot && res.team_flow) {
+      state.snapshot.team_flow = res.team_flow;
+      if (res.host_context) state.snapshot.host_context = res.host_context;
+    }
+    state.teamFlowDraft = null;
+    if (toastMsg) showToast(toastMsg);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    state.teamFlowDraft = null;
+    if (message.includes("409") || message.toLowerCase().includes("revision conflict")) {
+      showToast(tr("其他宿主已更新团队配置，正在同步最新状态", "Team Flow was updated from another host; refreshing"));
+      await refreshDashboard().catch(() => {});
+    } else {
+      showToast(tr(`保存团队流程失败: ${message}`, `Failed to save Team Flow: ${message}`));
+    }
+  } finally {
+    state.teamFlowSaving = false;
+    render();
+  }
+}
+
 function mutateTeamFlowDraft(
   mutator: (draft: TeamFlowProfile) => void,
   toastMsg?: string,
 ): void {
   const snap = state.snapshot;
-  if (!snap) return;
-  const draft = cloneTeamFlowProfile(effectiveTeamFlowProfile(snap));
+  if (!snap || state.teamFlowSaving) return;
+  const base = effectiveTeamFlowProfile(snap);
+  const draft = cloneTeamFlowProfile(base);
   mutator(draft);
   state.teamFlowDraft = draft;
   render();
-  if (toastMsg) showToast(toastMsg);
+  void persistTeamFlow(
+    {
+      op: "save",
+      enabled: draft.enabled,
+      active_mode: draft.active_mode,
+      modes: draft.modes,
+      expected_revision: base.revision,
+    },
+    toastMsg,
+  );
 }
 
 function assignStaffToFlowStation(station: FlowStationKey, staffId: string): void {
@@ -4665,9 +4708,11 @@ function bindDomEvents(): void {
       }
       if (action === "flow-reset" && state.snapshot) {
         if (window.confirm(tr("恢复默认团队流程编排？", "Reset team flow to default slots?"))) {
-          state.teamFlowDraft = buildDefaultTeamFlowProfile(state.snapshot.staff_roster ?? []);
-          render();
-          showToast(tr("已重置团队流程草稿", "Reset Team Flow draft"));
+          const cur = effectiveTeamFlowProfile(state.snapshot);
+          await persistTeamFlow(
+            { op: "reset", expected_revision: cur.revision },
+            tr("已恢复默认团队流程", "Reset Team Flow"),
+          );
         }
         return;
       }
