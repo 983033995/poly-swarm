@@ -15,6 +15,7 @@ import type {
   CandidateEvaluation,
   CapabilityTag,
   ConversationArchivesPayload,
+  CouncilMode,
   CustomAgentSummary,
   DashboardSnapshot,
   DispatchIdentityPatch,
@@ -29,6 +30,9 @@ import type {
   ResolvedDispatchPolicy,
   StaffAvatarId,
   StaffRosterMember,
+  TeamFlowMode,
+  TeamFlowProfile,
+  TeamFlowSlotRef,
   TurnRecord,
   TeamAttachResult,
   TeamRecord,
@@ -134,12 +138,18 @@ import {
   type TurnCatchUpController,
 } from "./polling.js";
 import {
+  buildDefaultTeamFlowProfile,
+  cloneTeamFlowProfile,
+  sameTeamFlowSlot,
+  slotRefFromRosterMember,
+} from "../shared/team_flow.js";
+import {
   renderGlobalCompanies,
   renderAgyCompanyImport,
   renderGlobalHistory,
   renderGlobalPreferences,
   renderGlobalStaff,
-  renderGlobalRules,
+  renderAdvancedRulesModal,
   renderStaffEditorModal,
   renderTeamCards,
   customAgentIdFromSlug,
@@ -175,7 +185,7 @@ type DetailViewMode = "chat" | "trace" | "config";
 type BoardTagFilter = "all" | "result" | "alert" | "brief";
 type WorkbenchFilter = "all" | "running" | "todo" | "risk" | "idle";
 type GlobalTab = "hr" | "history" | "settings";
-type GlobalHrSection = "companies" | "staff" | "rules";
+type GlobalHrSection = "companies" | "staff";
 
 interface MentionPopupState {
   open: boolean;
@@ -286,6 +296,9 @@ interface UiState {
   studioPeekWorker: string | null;
   staffEditorDraft: StaffEditorDraft | null;
   staffSaving: boolean;
+  advancedRulesOpen: boolean;
+  teamFlowDraft: TeamFlowProfile | null;
+  teamFlowSaving: boolean;
   companyFilterBackend: string;
   companyEditorDraft: CompanyEditorDraft | null;
   companySaving: boolean;
@@ -398,6 +411,9 @@ const state: UiState = {
   studioPeekWorker: null,
   staffEditorDraft: null,
   staffSaving: false,
+  advancedRulesOpen: false,
+  teamFlowDraft: null,
+  teamFlowSaving: false,
   companyFilterBackend: "all",
   companyEditorDraft: null,
   companySaving: false,
@@ -665,7 +681,13 @@ function currentSurface(): "workbench" | "global" {
   return state.globalOverride ? "global" : "workbench";
 }
 
-function goGlobal(section: GlobalHrSection = "companies"): void {
+let draggingStaffId: string | null = null;
+
+function effectiveTeamFlowProfile(snap: DashboardSnapshot): TeamFlowProfile {
+  return state.teamFlowDraft ?? snap.team_flow ?? buildDefaultTeamFlowProfile(snap.staff_roster ?? []);
+}
+
+function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
   stopTimelineReplay();
   if (state.historyBrowsingMode) {
     state.historySwarmId = state.historyTeamId = null;
@@ -676,7 +698,13 @@ function goGlobal(section: GlobalHrSection = "companies"): void {
   state.teamDockOpen = false;
   state.globalOverride = true;
   state.globalTab = "hr";
-  state.globalHrSection = section;
+  if (section === "rules") {
+    state.globalHrSection = "staff";
+    state.advancedRulesOpen = true;
+  } else {
+    state.globalHrSection = section;
+    state.advancedRulesOpen = false;
+  }
   if (!state.modelsLoaded && !state.modelsLoading) void loadBackendModels(false);
   pollScheduler.scheduleNext();
 }
@@ -714,6 +742,7 @@ function computeRenderDigest(): string {
       surf, state.canSendMessage, state.surfaceMode, state.globalOverride, teamBusy,
       state.globalTab, state.globalHrSection, state.selectedVendor,
       state.staffQuery, state.staffFilter, state.staffEditorDraft, state.staffSaving, snap.staff_roster, snap.staff_performance,
+      state.advancedRulesOpen, state.teamFlowDraft, state.teamFlowSaving, snap.team_flow, snap.host_context,
       snap.agy_companies, snap.agy_company_usage, state.selectedAgyCompany, state.agyCompanyDraft,
       state.agyCompanySaving, state.agyImportOpen, state.agyImportLoading, state.agyImportFailed,
       state.agyCompanyModels,
@@ -723,7 +752,7 @@ function computeRenderDigest(): string {
       state.selectedArchiveConvId, state.archiveUnassignedOpen, state.archiveRenamingConvId,
       state.globalTab === "history" ? snap.conversation_archives : null,
       state.policyEditScope, state.expandedIdentityId ?? "", state.newIdentityOpen, state.savingPolicy,
-      state.globalHrSection === "rules" ? [policySig, snap.dispatch_policy, state.selectedSwarmId ?? "", snap.swarm?.id ?? ""] : null,
+      state.advancedRulesOpen ? [policySig, snap.dispatch_policy, state.selectedSwarmId ?? "", snap.swarm?.id ?? ""] : null,
       state.modelsLoading, state.modelsLoaded, state.backendModels,
       state.savingAllConfigs, state.savingBackends.size, draftsSig,
       backendsSig, snap.backend_configs ?? {},
@@ -1147,7 +1176,7 @@ const pollScheduler = createPollScheduler<{
     const request = ++dashboardRequest;
     const scope =
       surf === "global" &&
-      state.globalHrSection === "rules" &&
+      state.advancedRulesOpen &&
       state.globalTab === "hr" &&
       state.policyEditScope !== "global_ui" &&
       state.selectedSwarmId;
@@ -3019,8 +3048,11 @@ function render(boardJumpSeq?: number): void {
           saved: (id) => getSavedBackendConfig(snap, id),
           isDirty: (id) => isBackendDraftDirty(snap, id),
         })
-      : state.globalHrSection === "staff" ? renderGlobalStaff(snap, state.backendModels, state.staffFilter, state.staffQuery, state.modelsLoading)
-      : renderGlobalRules(snap, { ...state, draft: (id) => getEffectiveDraft(snap, id), saved: (id) => getSavedBackendConfig(snap, id), isDirty: (id) => isBackendDraftDirty(snap, id) })
+      : renderGlobalStaff(snap, state.backendModels, state.staffFilter, state.staffQuery, state.modelsLoading, {
+          teamFlow: effectiveTeamFlowProfile(snap),
+          hostContext: snap.host_context ?? null,
+          saving: state.teamFlowSaving,
+        })
     : state.activeTab === "detail" ? renderDetail(snap)
     : state.activeTab === "graph" ? renderFlow(snap)
     : state.activeTab === "board" ? renderBoard(snap)
@@ -3057,7 +3089,11 @@ function render(boardJumpSeq?: number): void {
       open: state.agyImportOpen, loading: state.agyImportLoading, failed: state.agyImportFailed,
       saving: state.agyCompanySaving, accounts: state.agyImportAccounts, companies: snap.agy_companies ?? [],
       picked: state.agyImportPicked,
-    })}${renderFloatingTeamDock(snap, global)}${state.toast ? `<div class="toast" role="status">${esc(state.toast)}</div>` : ""}
+    })}${renderAdvancedRulesModal(
+      snap,
+      { ...state, draft: (id) => getEffectiveDraft(snap, id), saved: (id) => getSavedBackendConfig(snap, id), isDirty: (id) => isBackendDraftDirty(snap, id) },
+      global && state.globalTab === "hr" && state.advancedRulesOpen,
+    )}${renderFloatingTeamDock(snap, global)}${state.toast ? `<div class="toast" role="status">${esc(state.toast)}</div>` : ""}
   </div>`;
   root.innerHTML = shellHtml;
   syncGraphFitToDom();
@@ -3575,6 +3611,40 @@ function syncCustomAgentEditorFromDom(): void {
   draft.clearEnv = clearEnv?.checked ?? draft.clearEnv ?? false;
 }
 
+type FlowStationKey = "council" | "execute" | "review";
+
+function stationSlotsKey(station: FlowStationKey): "council_pool" | "execute_slots" | "review_slots" {
+  return station === "council" ? "council_pool" : station === "execute" ? "execute_slots" : "review_slots";
+}
+
+function mutateTeamFlowDraft(
+  mutator: (draft: TeamFlowProfile) => void,
+  toastMsg?: string,
+): void {
+  const snap = state.snapshot;
+  if (!snap) return;
+  const draft = cloneTeamFlowProfile(effectiveTeamFlowProfile(snap));
+  mutator(draft);
+  state.teamFlowDraft = draft;
+  render();
+  if (toastMsg) showToast(toastMsg);
+}
+
+function assignStaffToFlowStation(station: FlowStationKey, staffId: string): void {
+  const member = state.snapshot?.staff_roster?.find((m) => m.id === staffId);
+  if (!member || !member.enabled) return;
+  const slot = slotRefFromRosterMember(member);
+  const key = stationSlotsKey(station);
+  mutateTeamFlowDraft((draft) => {
+    const modeCfg = draft.modes[draft.active_mode];
+    if (!modeCfg[key].some((existing) => sameTeamFlowSlot(existing, slot))) {
+      modeCfg[key].push(slot);
+    }
+    if (station === "council") modeCfg.council_enabled = true;
+    draft.enabled = true;
+  }, tr(`已将 ${member.name} 加入环节`, `Added ${member.name} to stage`));
+}
+
 async function mutateStaffRoster(payload: Record<string, unknown>, toastMsg: string): Promise<void> {
   if (state.staffSaving) return;
   state.staffSaving = true;
@@ -3618,10 +3688,60 @@ function bindDomEvents(): void {
   }
   document.querySelectorAll<HTMLButtonElement>("[data-global-tab], [data-hr-section]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (btn.dataset.globalTab) state.globalTab = btn.dataset.globalTab as GlobalTab;
-      if (btn.dataset.hrSection) state.globalHrSection = btn.dataset.hrSection as GlobalHrSection;
+      if (btn.dataset.globalTab) {
+        state.globalTab = btn.dataset.globalTab as GlobalTab;
+        state.advancedRulesOpen = false;
+      }
+      if (btn.dataset.hrSection) {
+        state.globalHrSection = btn.dataset.hrSection as GlobalHrSection;
+        state.advancedRulesOpen = false;
+      }
       if (state.globalTab === "hr" && !state.modelsLoaded && !state.modelsLoading) void loadBackendModels(false);
       render();
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>('[data-action="flow-toggle-enabled"]').forEach((cb) => {
+    cb.addEventListener("change", () => {
+      mutateTeamFlowDraft((draft) => {
+        draft.enabled = cb.checked;
+      }, cb.checked ? tr("已启用团队流程排班", "Enabled Team Flow routing") : tr("已切回传统调度规则", "Switched back to legacy routing"));
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-staff-id][draggable=\"true\"]").forEach((card) => {
+    card.addEventListener("dragstart", (e) => {
+      const id = card.dataset.staffId || "";
+      draggingStaffId = id || null;
+      if (id && e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "copyMove";
+        e.dataTransfer.setData("text/plain", id);
+      }
+      card.classList.add("is-dragging");
+    });
+    card.addEventListener("dragend", () => {
+      draggingStaffId = null;
+      card.classList.remove("is-dragging");
+      document.querySelectorAll("[data-flow-station].is-drag-over").forEach((z) => z.classList.remove("is-drag-over"));
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-flow-station]").forEach((zone) => {
+    const station = zone.dataset.flowStation as FlowStationKey | undefined;
+    if (!station) return;
+    zone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      zone.classList.add("is-drag-over");
+    });
+    zone.addEventListener("dragleave", (e) => {
+      if (!zone.contains(e.relatedTarget as Node | null)) {
+        zone.classList.remove("is-drag-over");
+      }
+    });
+    zone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      zone.classList.remove("is-drag-over");
+      const staffId = e.dataTransfer?.getData("text/plain")?.trim() || draggingStaffId;
+      draggingStaffId = null;
+      if (staffId) assignStaffToFlowStation(station, staffId);
     });
   });
   document.querySelectorAll<HTMLInputElement>("[data-preference]").forEach((inp) => {
@@ -4463,6 +4583,91 @@ function bindDomEvents(): void {
       if (action === "reset-staff-roster") {
         if (window.confirm(tr("恢复默认 5 位常驻员工档案？", "Reset roster to the 5 default employees?"))) {
           await mutateStaffRoster({ op: "reset" }, tr("已恢复默认员工档案", "Reset default roster"));
+        }
+        return;
+      }
+      if (action === "open-advanced-rules") {
+        state.advancedRulesOpen = true;
+        render();
+        return;
+      }
+      if (action === "close-advanced-rules") {
+        state.advancedRulesOpen = false;
+        render();
+        return;
+      }
+      if (action === "flow-set-mode" && btn.dataset.mode) {
+        const mode = btn.dataset.mode as TeamFlowMode;
+        if (mode === "economy" || mode === "balanced" || mode === "rigorous") {
+          mutateTeamFlowDraft((draft) => {
+            draft.active_mode = mode;
+          });
+        }
+        return;
+      }
+      if (action === "flow-toggle-council") {
+        mutateTeamFlowDraft((draft) => {
+          const cfg = draft.modes[draft.active_mode];
+          cfg.council_enabled = !cfg.council_enabled;
+          draft.enabled = true;
+        });
+        return;
+      }
+      if (action === "flow-set-council-mode" && btn.dataset.councilMode) {
+        const cm = btn.dataset.councilMode as CouncilMode;
+        if (cm === "host_plus_one" || cm === "dual_external") {
+          mutateTeamFlowDraft((draft) => {
+            const cfg = draft.modes[draft.active_mode];
+            cfg.council_mode = cm;
+            draft.enabled = true;
+          });
+        }
+        return;
+      }
+      if (action === "flow-assign-staff" && btn.dataset.station && btn.dataset.staffId) {
+        const station = btn.dataset.station as FlowStationKey;
+        if (station === "council" || station === "execute" || station === "review") {
+          assignStaffToFlowStation(station, btn.dataset.staffId);
+        }
+        return;
+      }
+      if (action === "flow-move-slot" && btn.dataset.station && btn.dataset.index && btn.dataset.dir) {
+        const station = btn.dataset.station as FlowStationKey;
+        const idx = Number(btn.dataset.index);
+        const dir = btn.dataset.dir === "up" ? -1 : 1;
+        if (station === "council" || station === "execute" || station === "review") {
+          mutateTeamFlowDraft((draft) => {
+            const list = draft.modes[draft.active_mode][stationSlotsKey(station)];
+            const targetIdx = idx + dir;
+            if (idx >= 0 && targetIdx >= 0 && idx < list.length && targetIdx < list.length) {
+              const tmp = list[idx]!;
+              list[idx] = list[targetIdx]!;
+              list[targetIdx] = tmp;
+              draft.enabled = true;
+            }
+          });
+        }
+        return;
+      }
+      if (action === "flow-remove-slot" && btn.dataset.station && btn.dataset.index) {
+        const station = btn.dataset.station as FlowStationKey;
+        const idx = Number(btn.dataset.index);
+        if (station === "council" || station === "execute" || station === "review") {
+          mutateTeamFlowDraft((draft) => {
+            const list = draft.modes[draft.active_mode][stationSlotsKey(station)];
+            if (idx >= 0 && idx < list.length) {
+              list.splice(idx, 1);
+              draft.enabled = true;
+            }
+          });
+        }
+        return;
+      }
+      if (action === "flow-reset" && state.snapshot) {
+        if (window.confirm(tr("恢复默认团队流程编排？", "Reset team flow to default slots?"))) {
+          state.teamFlowDraft = buildDefaultTeamFlowProfile(state.snapshot.staff_roster ?? []);
+          render();
+          showToast(tr("已重置团队流程草稿", "Reset Team Flow draft"));
         }
         return;
       }

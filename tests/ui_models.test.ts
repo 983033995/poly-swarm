@@ -13,6 +13,8 @@ import {
   buildCustomAgentPatch,
   customAgentIdFromSlug,
   renderAgyCompanyImport,
+  renderAdvancedRulesModal,
+  renderCampusLensDock,
   renderCompanyRegistry,
   renderCustomAgentEditorModal,
   renderCustomAgentPanel,
@@ -7238,5 +7240,117 @@ describe("Poly Swarm UI view models", () => {
     assert.equal(html.includes("工作区干净"), false);
     assert.equal(html.includes("Clean worktree"), false);
     assert.ok(html.includes("已合入") || html.includes("Merged"));
+  });
+
+  it("renders v0.6 3-station Team Flow canvas, 2-pill campus dock, host-aware council badges, and advanced rules modal", () => {
+    const prior = getPreferences();
+    try {
+      hydratePreferences({ ...prior, language: "zh-CN" });
+      const dockHtml = renderCampusLensDock("staff");
+      assert.ok(dockHtml.includes('data-hr-section="companies"'));
+      assert.ok(dockHtml.includes('data-hr-section="staff"'));
+      assert.equal(dockHtml.includes('data-hr-section="rules"'), false);
+
+      const roster: StaffRosterMember[] = [
+        { id: "st-agy", name: "ArchAGY", title: "架构", avatar: "aria", backend: "agy", model: "gemini-4-pro", role: "verifier", capability: "architect", enabled: true, created_at: 1, updated_at: 1 },
+        { id: "st-codex", name: "DevCodex", title: "主力开发", avatar: "leo", backend: "codex", model: "gpt-6.2-sol", role: "author", capability: "author", enabled: true, created_at: 1, updated_at: 1 },
+        { id: "st-claude", name: "RevClaude", title: "独立审校", avatar: "theo", backend: "claude-code", model: "claude-opus-4-6", role: "verifier", capability: "verifier", enabled: true, created_at: 1, updated_at: 1 },
+      ];
+      const makeHealth = (
+        backend: "agy" | "codex" | "claude-code",
+        supports_strict_readonly: 0 | 1,
+      ): DashboardSnapshot["backends"][number] => ({
+        backend,
+        installed: 1,
+        binary_path: `/usr/local/bin/${backend}`,
+        version: "1.0.0",
+        supports_acp: 1,
+        supports_headless: 1,
+        supports_resume: 1,
+        supports_exact_usage: 1,
+        supports_strict_readonly,
+        cooldown_until: null,
+        cooldown_reason: null,
+        last_checked_at: 1,
+      });
+      const snap = makeSnapshot({
+        staff_roster: roster,
+        backends: [
+          makeHealth("agy", 1),
+          makeHealth("codex", 1),
+          makeHealth("claude-code", 1),
+        ],
+      });
+      const flowOpts = {
+        hostContext: { host: "antigravity" as const, vendor_family: "google", client_name: "Antigravity" },
+        teamFlow: {
+          version: 1 as const,
+          revision: 2,
+          enabled: true,
+          active_mode: "balanced" as const,
+          updated_at: 1000,
+          modes: {
+            economy: { council_enabled: false, council_mode: "host_plus_one" as const, council_pool: [], execute_slots: [], review_slots: [] },
+            balanced: {
+              council_enabled: true,
+              council_mode: "host_plus_one" as const,
+              council_pool: [
+                { staff_id: "st-agy", backend: "agy" as const, company_id: null, model: "gemini-4-pro", effort: null },
+                { staff_id: "st-codex", backend: "codex" as const, company_id: null, model: "gpt-6.2-sol", effort: null },
+              ],
+              execute_slots: [{ staff_id: "st-codex", backend: "codex" as const, company_id: null, model: "gpt-6.2-sol", effort: null }],
+              review_slots: [{ staff_id: "st-claude", backend: "claude-code" as const, company_id: null, model: "claude-opus-4-6", effort: null }],
+            },
+            rigorous: { council_enabled: true, council_mode: "dual_external" as const, council_pool: [], execute_slots: [], review_slots: [] },
+          },
+        },
+      };
+      const html = renderGlobalStaff(snap, {}, "all", "", false, flowOpts);
+      assert.ok(html.includes('data-flow-station="council"'));
+      assert.ok(html.includes('data-flow-station="execute"'));
+      assert.ok(html.includes('data-flow-station="review"'));
+      assert.ok(html.includes("当前主会话（本窗口）"));
+      assert.ok(html.includes("同当前宿主 · 自动顺延"));
+      assert.ok(html.includes("✓ 异厂商门禁"));
+      assert.ok(html.includes("老板确认合入"));
+      assert.ok(html.includes('data-action="open-advanced-rules"'));
+      assert.ok(html.includes('draggable="true" data-staff-id="st-codex"'));
+
+      const warnHtml = renderGlobalStaff(
+        {
+          ...snap,
+          backends: [
+            makeHealth("agy", 1),
+            makeHealth("codex", 1),
+            makeHealth("claude-code", 0),
+          ],
+        },
+        {},
+        "all",
+        "",
+        false,
+        flowOpts,
+      );
+      assert.ok(warnHtml.includes("⚠ 同厂商 / 非只读拦截"));
+
+      const closedRules = renderAdvancedRulesModal(snap, {
+        policyEditScope: "global_ui",
+        historyBrowsingMode: false,
+        savingPolicy: false,
+        newIdentityOpen: false,
+        expandedIdentityId: null,
+        savingBackends: new Set(),
+        savingAllConfigs: false,
+        backendModels: {},
+        modelsLoading: false,
+        modelsLoaded: true,
+        draft: () => ({ enabled: true, defaultModel: "", defaultEffort: "", customMode: false }),
+        saved: () => ({ enabled: true }),
+        isDirty: () => false,
+      }, false);
+      assert.equal(closedRules, "");
+    } finally {
+      hydratePreferences(prior);
+    }
   });
 });

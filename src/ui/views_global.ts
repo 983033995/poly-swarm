@@ -9,11 +9,15 @@ import type {
   ConversationWaveSummary,
   CustomAgentSummary,
   DashboardSnapshot,
+  HostContext,
   RealBackendId,
   RegisteredCompanyView,
   ResolvedDispatchIdentity,
   StaffAvatarId,
   StaffRosterMember,
+  TeamFlowMode,
+  TeamFlowProfile,
+  TeamFlowSlotRef,
   TeamSummary,
   UsageBreakdownSummary,
   WorkerRole,
@@ -35,6 +39,14 @@ import opencodeLogo from "./assets/agent-logos/opencode.webp";
 import qoderLogo from "./assets/agent-logos/qoder.webp";
 import traeLogo from "./assets/agent-logos/trae.webp";
 import { isReadonlyBuiltinIdentity, READONLY_BUILTIN_IDENTITY_IDS } from "../shared/role_skills.js";
+import {
+  buildDefaultTeamFlowProfile,
+  detectHostContext,
+  matchesTeamFlowSlot,
+  resolveCouncilParticipants,
+  rosterMemberToCouncilCandidate,
+} from "../shared/team_flow.js";
+import { inferVendorFamily } from "../shared/vendor_family.js";
 import { getLanguage, getPreferences, t } from "./i18n.js";
 import { esc } from "./markdown.js";
 import {
@@ -288,6 +300,7 @@ export function renderCompanyRegistry(
   const ids = [...REAL_BACKENDS, ...customBackendIds(snap)].filter((id, idx, arr) => arr.indexOf(id) === idx);
   const visible = filterBackend === "all" ? all : all.filter((entry) => entry.backend === filterBackend);
   const usageRows = snap.company_usage ?? [];
+  const healthMap = new Map(snap.backends.map((item) => [item.backend, item]));
   const agyCompaniesById = new Map((snap.agy_companies ?? []).map((entry) => [entry.id, entry]));
   const now = Date.now();
   const filters = ["all", ...ids]
@@ -307,6 +320,13 @@ export function renderCompanyRegistry(
         : companyStatusMeta(entry.status);
       const isSelected = Boolean(agyMatch && selectedAgyCompanyId === entry.id);
       const cooling = (entry.cooldown_until ?? 0) > now;
+      const readonlyOk = healthMap.get(entry.backend)?.supports_strict_readonly === 1 && entry.backend !== "opencode";
+      const modelHint = (entry.default_model ?? "").toLowerCase();
+      const freeTier =
+        modelHint.includes("flash") ||
+        modelHint.includes("free") ||
+        entry.backend === "codebuddy" ||
+        entry.backend === "qoder";
       return `<article class="company-registry-card${isSelected ? " is-selected" : ""}" data-company-id="${esc(entry.id)}" style="--company:${brand(entry.backend)}">
         <div class="company-registry-head">
           ${renderCampusBuilding(entry.backend, 44)}
@@ -315,7 +335,8 @@ export function renderCompanyRegistry(
         </div>
         <div class="pill-row">
           <span class="badge company-backend-chip">${esc(backendTitle(entry.backend))}</span>
-          <span class="badge mono">${esc(entry.backend)}</span>
+          <span class="badge ${readonlyOk ? "badge-ok" : ""}" title="${words("是否支持严格只读独立审校", "Strict read-only review qualification")}">${readonlyOk ? words("只读资质 ✓", "Readonly ✓") : words("仅写/辅助", "Write/Aux")}</span>
+          ${freeTier ? `<span class="badge badge-free">${words("免费/经济", "Free/Economy")}</span>` : ""}
           ${agyMatch?.account_hint ? `<span class="badge mono">${esc(agyMatch.account_hint)}</span>` : ""}
           ${entry.has_profile_dir ? `<span class="badge" title="${words("仅显示目录末级名称", "Only the directory name is shown")}">${label("profileHint")}: ${esc(entry.profile_hint ?? "")}</span>` : ""}
           ${agyMatch
@@ -515,11 +536,10 @@ function renderAgyEffortHint(): string {
   return `<p class="muted">${words("带强度后缀的型号（如 -high、-xhigh）和 Orchestrator 以型号为准。要调整强度，请选择对应型号。", "Models with an effort suffix (such as -high or -xhigh) and Orchestrator use the selected model's settings. Pick the variant you want.")}</p>`;
 }
 
-export function renderCampusLensDock(activeSection: "companies" | "staff" | "rules"): string {
-  const items: Array<{ id: "companies" | "staff" | "rules"; icon: string; wideKey: string; narrowKey: string }> = [
+export function renderCampusLensDock(activeSection: "companies" | "staff"): string {
+  const items: Array<{ id: "companies" | "staff"; icon: string; wideKey: string; narrowKey: string }> = [
     { id: "companies", icon: "🏙", wideKey: "campusPanorama", narrowKey: "campusLensShort" },
-    { id: "staff", icon: "🪪", wideKey: "staffGallery", narrowKey: "staffLensShort" },
-    { id: "rules", icon: "🧭", wideKey: "dispatchSandbox", narrowKey: "rulesLensShort" },
+    { id: "staff", icon: "⚡", wideKey: "staffGallery", narrowKey: "staffLensShort" },
   ];
   return `<nav class="campus-lens-dock" aria-label="${label("humanResources")}">${items
     .map(
@@ -1179,7 +1199,7 @@ export function renderStaffEditorModal(params: {
             ${selectedUnavailable ? `<option value="${esc(d.identity_id)}" selected>${selectedTemplate ? words("已停用模板", "Disabled template") : words("原模板（当前不可选）", "Existing template (unavailable)")} · @${esc(d.identity_id)}</option>` : ""}
           </select>
           ${templateNoticeHtml}
-          <small id="staff-identity-hint" class="muted">${words("按模板共享岗位 Skill。在「立体工牌馆 → 岗位身份模板」中编辑。", "Workers share skills from a template, which you can edit under 3D Staff → Role Templates.")}${identity?.enabled && identity.skill_paths?.length ? ` ${words("当前已配置：", "Configured:")} ${identity.skill_paths.length} ${words("项。", "skills.")}` : ""}</small>
+          <small id="staff-identity-hint" class="muted">${words("按模板共享岗位 Skill。在「团队架构 → ⚙ 高级规则」中编辑。", "Workers share skills from a template under Team Flow → ⚙ Advanced Rules.")}${identity?.enabled && identity.skill_paths?.length ? ` ${words("当前已配置：", "Configured:")} ${identity.skill_paths.length} ${words("项。", "skills.")}` : ""}</small>
         </div>
         <div class="cfg-field">
           <label class="cfg-field-label" for="staff-edit-bio">${label("staffBio")}</label>
@@ -1201,14 +1221,39 @@ export function renderStaffEditorModal(params: {
   </div>`;
 }
 
+export interface TeamFlowViewOptions {
+  teamFlow?: TeamFlowProfile | null;
+  hostContext?: HostContext | null;
+  saving?: boolean;
+}
+
+function hostDisplayLabel(host: HostContext["host"]): string {
+  switch (host) {
+    case "antigravity":
+      return "Antigravity";
+    case "codex":
+      return "Codex";
+    case "workbuddy":
+      return "WorkBuddy";
+    case "cursor":
+      return "Cursor";
+    case "claude-code":
+      return "Claude Code";
+    case "http":
+      return "HTTP";
+    default:
+      return "Host";
+  }
+}
+
 export function renderGlobalStaff(
   snap: DashboardSnapshot,
   _catalog: Partial<Record<RealBackendId, BackendModelOption[]>>,
   filter: string,
   query: string,
   _loading: boolean,
+  flowOptions: TeamFlowViewOptions = {},
 ): string {
-  const policy = snap.dispatch_policy;
   const health = new Map(snap.backends.map((item) => [item.backend, item]));
   const usageByBackend = new Map((snap.global_usage_by_backend ?? []).map((item) => [item.key, item]));
   const agyCompanies = new Map<string, { name: string; default_model: string | null; default_effort: string | null }>();
@@ -1216,7 +1261,6 @@ export function renderGlobalStaff(
   for (const entry of snap.companies ?? []) {
     if (!agyCompanies.has(entry.id)) agyCompanies.set(entry.id, entry);
   }
-  const identities = Object.values(policy?.identities ?? {}).sort((a, b) => a.id.localeCompare(b.id));
   const capabilityLabels: Record<CapabilityTag, string> = {
     architect: "architect",
     author: "implement",
@@ -1231,59 +1275,340 @@ export function renderGlobalStaff(
 
   const roster: StaffRosterMember[] = snap.staff_roster ?? [];
   const performanceByStaff = new Map((snap.staff_performance ?? []).map((entry) => [entry.staff_id, entry]));
+
+  const isStrictReadonlyBackend = (backend: RealBackendId) =>
+    health.get(backend)?.supports_strict_readonly === 1 && backend !== "opencode";
+  const isMemberReadonlyEligible = (member: StaffRosterMember) =>
+    member.enabled && ["verifier", "researcher"].includes(member.role) && isStrictReadonlyBackend(member.backend);
+  const vendorTitleFor = (member: { backend: RealBackendId; company_id?: string | null }) => {
+    const company = agyCompanies.get(member.company_id ?? "");
+    return company?.name ?? (
+      member.backend === "agy"
+        ? (getLanguage() === "en" ? "Antigravity · Default" : "Antigravity · 默认")
+        : BACKEND_DISPLAY_META[member.backend]?.title.split(" (")[0] ?? member.backend
+    );
+  };
+  const effectiveModelOf = (member: { backend: RealBackendId; company_id?: string | null; model?: string | null }) =>
+    member.model?.trim() || agyCompanies.get(member.company_id ?? "")?.default_model || snap.effective_defaults?.[member.backend]?.model || "";
+  const vendorFamilyOf = (member: { backend: RealBackendId; company_id?: string | null; model?: string | null }) =>
+    inferVendorFamily(member.backend, effectiveModelOf(member) || null);
+  const isEconomyHint = (member: StaffRosterMember) => {
+    const m = effectiveModelOf(member).toLowerCase();
+    return m.includes("flash") || m.includes("free") || m.includes("mini") || member.backend === "codebuddy" || member.backend === "qoder";
+  };
+
+  const hostContext: HostContext = flowOptions.hostContext ?? snap.host_context ?? detectHostContext({
+    dataDir: snap.data_dir,
+    transport: "http",
+  });
+  const teamFlow = flowOptions.teamFlow ?? snap.team_flow ?? buildDefaultTeamFlowProfile(roster);
+  const activeMode = teamFlow.active_mode;
+  const modeCfg = teamFlow.modes[activeMode];
+  const saving = Boolean(flowOptions.saving);
+
+  const resolveSlotMember = (slot: TeamFlowSlotRef): StaffRosterMember | undefined =>
+    roster.find((member) =>
+      matchesTeamFlowSlot(
+        {
+          staff_id: member.id,
+          backend: member.backend,
+          company_id: member.company_id ?? null,
+          model: member.model || null,
+          effort: member.effort ?? null,
+        },
+        slot,
+      ),
+    );
+
+  const councilCandidates = roster.map(rosterMemberToCouncilCandidate);
+  const rosterById = new Map(roster.map((m) => [m.id, m]));
+  const councilResolution = resolveCouncilParticipants(modeCfg, councilCandidates, hostContext, {
+    isEligible: (cand) => Boolean(rosterById.get(cand.staff_id)?.enabled),
+  });
+  const skippedCouncilReasons = new Map(councilResolution.skipped.map((item) => [item.staff_id, item.reason]));
+  const activeCouncilIds = new Set<string>(
+    [councilResolution.primary_external?.staff_id, councilResolution.secondary_external?.staff_id].filter(
+      (id): id is string => Boolean(id),
+    ),
+  );
+
+  const primaryExecuteSlot = modeCfg.execute_slots[0];
+  const primaryExecuteMember = primaryExecuteSlot ? resolveSlotMember(primaryExecuteSlot) : undefined;
+  const primaryExecuteFamily = primaryExecuteMember
+    ? vendorFamilyOf(primaryExecuteMember)
+    : primaryExecuteSlot
+      ? inferVendorFamily(primaryExecuteSlot.backend, primaryExecuteSlot.model)
+      : null;
+
+  const primaryReviewSlot = modeCfg.review_slots[0];
+  const primaryReviewMember = primaryReviewSlot ? resolveSlotMember(primaryReviewSlot) : undefined;
+  const primaryReviewFamily = primaryReviewMember
+    ? vendorFamilyOf(primaryReviewMember)
+    : primaryReviewSlot
+      ? inferVendorFamily(primaryReviewSlot.backend, primaryReviewSlot.model)
+      : null;
+  const primaryReviewReadonly = primaryReviewMember ? isMemberReadonlyEligible(primaryReviewMember) : false;
+  const crossVendorGateOk = Boolean(
+    primaryExecuteFamily &&
+    primaryReviewFamily &&
+    primaryReviewReadonly &&
+    primaryExecuteFamily !== primaryReviewFamily,
+  );
+  const gateDetailText = !primaryExecuteSlot || !primaryReviewSlot
+    ? words("需先配置执行与审校首选席位", "Assign execute and review slots")
+    : !primaryReviewReadonly
+      ? words("审校首选缺少只读资质", "Primary reviewer lacks strict read-only lock")
+      : primaryExecuteFamily === primaryReviewFamily
+        ? words(`同厂商 (${primaryReviewFamily}) 将触发门禁拦截`, `Same vendor (${primaryReviewFamily}) blocked by gate`)
+        : words(`${primaryExecuteFamily} ↔ ${primaryReviewFamily} · 严格只读`, `${primaryExecuteFamily} ↔ ${primaryReviewFamily} · strict read-only`);
+
+  const renderSlotControls = (station: "council" | "execute" | "review", idx: number, total: number) => `<div class="flow-slot-actions">
+    <button type="button" class="btn-mini-icon" data-action="flow-move-slot" data-station="${station}" data-index="${idx}" data-dir="up" ${idx === 0 || saving ? "disabled" : ""} aria-label="${words("上移", "Move up")}">↑</button>
+    <button type="button" class="btn-mini-icon" data-action="flow-move-slot" data-station="${station}" data-index="${idx}" data-dir="down" ${idx >= total - 1 || saving ? "disabled" : ""} aria-label="${words("下移", "Move down")}">↓</button>
+    <button type="button" class="btn-mini-icon is-remove" data-action="flow-remove-slot" data-station="${station}" data-index="${idx}" ${saving ? "disabled" : ""} aria-label="${words("移出", "Remove")}">×</button>
+  </div>`;
+
+  const renderCouncilSummaryCard = (candidate: { staff_id: string; name: string; backend: RealBackendId; company_id: string | null; role: WorkerRole; model: string | null } | null, emptyText: string) => {
+    if (!candidate) {
+      return `<div class="flow-council-seat is-empty"><span class="muted">${emptyText}</span></div>`;
+    }
+    const member = rosterById.get(candidate.staff_id);
+    const vf = member ? vendorFamilyOf(member) : inferVendorFamily(candidate.backend, candidate.model);
+    return `<div class="flow-council-seat" style="--company:${brand(candidate.backend)}">
+      ${renderEmployeeAvatarSvg({ backend: candidate.backend, avatar: member?.avatar, model: candidate.model ?? undefined, name: candidate.name, role: candidate.role, size: 34, animated })}
+      <div class="flow-council-seat-info">
+        <strong>${esc(candidate.name)}</strong>
+        <small class="mono muted">${esc(vendorTitleFor(candidate))} · ${esc(vf)}</small>
+      </div>
+    </div>`;
+  };
+
+  const councilLeftHtml = !modeCfg.council_enabled
+    ? `<div class="flow-council-seat is-empty"><span class="muted">${words("定案开关已关闭（直达 ② 研发执行）", "Council disabled (straight to ② Execute)")}</span></div>`
+    : councilResolution.host_participates
+      ? `<div class="flow-council-seat is-host-seat">
+          <span class="flow-host-badge">🪟</span>
+          <div class="flow-council-seat-info">
+            <strong>${label("currentHostWindow")}</strong>
+            <small class="mono">${esc(hostDisplayLabel(hostContext.host))}${hostContext.vendor_family ? ` · ${esc(hostContext.vendor_family)}` : ""}</small>
+          </div>
+        </div>`
+      : renderCouncilSummaryCard(councilResolution.primary_external, words("等待 ① 异厂商外脑", "Assign external brain #1"));
+
+  const councilRightHtml = !modeCfg.council_enabled
+    ? ""
+    : councilResolution.host_participates
+      ? renderCouncilSummaryCard(councilResolution.primary_external, words("请从池中拖入异厂商外脑", "Assign distinct-vendor brain"))
+      : renderCouncilSummaryCard(councilResolution.secondary_external, words("请再加入不同厂商外脑", "Add 2nd distinct vendor"));
+
+  const renderSlotList = (station: "council" | "execute" | "review", slots: TeamFlowSlotRef[]) => {
+    if (slots.length === 0) {
+      return `<div class="flow-drop-empty" data-flow-drop="${station}">${words("拖入上方或点击下方卡片加入", "Drop card here or use quick assign below")}</div>`;
+    }
+    return slots
+      .map((slot, idx) => {
+        const member = resolveSlotMember(slot);
+        const slotBackend = member?.backend ?? slot.backend;
+        const slotName = member?.name ?? `${slot.backend}${slot.company_id ? ` (${slot.company_id})` : ""}`;
+        const slotModel = member ? effectiveModelOf(member) : (slot.model ?? "");
+        const slotEffort = member?.effort ?? slot.effort ?? "";
+        const vf = member ? vendorFamilyOf(member) : inferVendorFamily(slotBackend, slotModel);
+        const skipReason = member ? skippedCouncilReasons.get(member.id) : undefined;
+        const isActiveCouncil = station === "council" && member && activeCouncilIds.has(member.id);
+        const isHostSkipped = station === "council" && skipReason === "same_vendor_as_host";
+        const reviewBad = station === "review" && member && !isMemberReadonlyEligible(member);
+        const reviewSameVendor = station === "review" && Boolean(primaryExecuteFamily && vf === primaryExecuteFamily);
+        const tierLabel =
+          station === "council"
+            ? (isActiveCouncil ? words("已选中", "Selected") : `#${idx + 1}`)
+            : station === "execute"
+              ? (idx === 0 ? words("首选", "Primary") : `${words("替补", "Backup")} ${idx}`)
+              : (idx === 0 ? words("首选 · 只读", "Primary · RO") : `${words("替补", "Backup")} ${idx}`);
+        const tierCls =
+          station === "execute" && idx === 0
+            ? "is-primary-exec"
+            : station === "review" && idx === 0
+              ? "is-primary-rev"
+              : "";
+        return `<div class="flow-slot-card ${tierCls}${isHostSkipped ? " is-host-skipped" : ""}${isActiveCouncil ? " is-council-active" : ""}" style="--company:${brand(slotBackend)}">
+          <div class="flow-slot-avatar">
+            ${renderEmployeeAvatarSvg({ backend: slotBackend, avatar: member?.avatar, model: slotModel, name: slotName, role: member?.role ?? "worker", size: 36, animated })}
+          </div>
+          <div class="flow-slot-body">
+            <div class="flow-slot-top">
+              <span class="badge ${tierCls ? "badge-accent" : ""}">${tierLabel}</span>
+              <strong title="${esc(slotName)}">${esc(slotName)}</strong>
+            </div>
+            <div class="flow-slot-meta mono">
+              <span>${esc(vendorTitleFor({ backend: slotBackend, company_id: member?.company_id ?? slot.company_id }))}</span>
+              ${slotModel ? `<span>· ${esc(slotModel)}</span>` : ""}
+              ${slotEffort ? `<span>(${esc(slotEffort)})</span>` : ""}
+            </div>
+            <div class="flow-slot-badges">
+              <span class="badge">${esc(vf)}</span>
+              ${member && isEconomyHint(member) ? `<span class="badge badge-free">$0 / ${words("轻量", "Low cost")}</span>` : ""}
+              ${isHostSkipped ? `<span class="badge badge-dim">${label("sameHostSkipped")}</span>` : ""}
+              ${skipReason === "duplicate_vendor_family" ? `<span class="badge badge-dim">${words("同厂商顺延", "Duplicate vendor")}</span>` : ""}
+              ${skipReason === "ineligible" ? `<span class="badge badge-warn">${words("已停用", "Disabled")}</span>` : ""}
+              ${reviewBad ? `<span class="badge badge-warn">⚠ ${words("非严格只读", "No RO lock")}</span>` : ""}
+              ${reviewSameVendor ? `<span class="badge badge-warn">⚠ ${words("同执行厂商", "Same vendor")}</span>` : ""}
+            </div>
+          </div>
+          ${renderSlotControls(station, idx, slots.length)}
+        </div>`;
+      })
+      .join("");
+  };
+
   const filteredRoster = roster.filter((member) => {
     const hay = `${member.name} ${member.title} ${member.backend} ${member.model} ${member.bio ?? ""} ${agyCompanies.get(member.company_id ?? "")?.name ?? ""}`;
     if (!matches(hay)) return false;
     if (filter === "all") return true;
-    if (filter === "readonly") {
-      return (
-        ["verifier", "researcher"].includes(member.role) &&
-        snap.backends.some((b) => b.backend === member.backend && b.supports_strict_readonly === 1)
-      );
-    }
+    if (filter === "readonly") return isMemberReadonlyEligible(member);
     return member.capability === filter;
   });
 
-  return `<div class="tab-scroll-pane staff-gallery-pane">
-    <div class="staff-toolbar-bar">
-      <div class="staff-search-wrap">
-        <input class="input-sm staff-search" id="staff-search" autocomplete="off" aria-label="${label("staffSearch")}" placeholder="${label("staffSearch")}" value="${esc(query)}">
-        <button type="button" class="btn btn-sm-pad btn-primary" data-action="open-staff-recruit">+ ${label("recruitStaff")}</button>
-        <button type="button" class="btn btn-sm-pad" data-action="reset-staff-roster" title="${label("resetRoster")}">${label("resetRoster")}</button>
-      </div>
-      <div class="filter-pills">
-        ${(["all", ...filterCapabilities, "readonly"] as const)
-          .map(
-            (id) =>
-              `<button type="button" class="filter-pill" aria-pressed="${id === filter}" data-action="staff-filter" data-filter="${id}">${id === "all" ? label("all") : id === "readonly" ? label("readOnlySkill") : id === "enterprise" ? words("协同", "Enterprise") : label(capabilityLabels[id])}</button>`,
-          )
-          .join("")}
-      </div>
-    </div>
+  const modeLabels: Array<{ id: TeamFlowMode; key: string }> = [
+    { id: "economy", key: "flowEconomy" },
+    { id: "balanced", key: "flowBalanced" },
+    { id: "rigorous", key: "flowRigorous" },
+  ];
 
-    <div class="staff-gallery-layout">
-      <section class="staff-pedestal-grid" aria-label="${label("employees")}">
+  return `<div class="tab-scroll-pane staff-gallery-pane team-flow-page">
+    <section class="panel-card team-flow-header" aria-label="${label("staffGallery")}">
+      <div class="team-flow-title-row">
+        <div>
+          <h2 class="section-title">${label("staffGallery")}</h2>
+          <small class="muted">${words("拖拽或点击下方 3D 工牌加入各站主备；跨端共享人才库，审校硬门禁永不降级。", "Drag or assign 3D badges into each stage; shared across hosts with non-bypassable review gates.")}</small>
+        </div>
+        <div class="team-flow-mode-group" role="group" aria-label="${words("调度策略模式", "Routing mode")}">
+          ${modeLabels
+            .map(
+              (m) => `<button type="button" class="filter-pill ${activeMode === m.id ? "active" : ""}" data-action="flow-set-mode" data-mode="${m.id}" aria-pressed="${activeMode === m.id}" ${saving ? "disabled" : ""}>${label(m.key)}</button>`,
+            )
+            .join("")}
+        </div>
+      </div>
+      <div class="team-flow-actions-row">
+        <label class="flow-enable-switch">
+          <span class="switch"><input type="checkbox" role="switch" data-action="flow-toggle-enabled" ${teamFlow.enabled ? "checked" : ""} ${saving ? "disabled" : ""}><span class="switch-track"></span></span>
+          <span>${label("teamFlowRouting")}</span>
+        </label>
+        <div class="pill-row">
+          <button type="button" class="btn btn-sm-pad btn-primary" data-action="open-staff-recruit">+ ${label("recruitStaff")}</button>
+          <button type="button" class="btn btn-sm-pad" data-action="open-advanced-rules">${label("advancedRules")}</button>
+          <button type="button" class="btn btn-sm-pad" data-action="flow-reset" ${saving ? "disabled" : ""}>${label("resetFlow")}</button>
+          <button type="button" class="btn btn-sm-pad" data-action="reset-staff-roster" title="${label("resetRoster")}">${label("resetRoster")}</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="team-flow-canvas" aria-label="${label("staffGallery")}">
+      <article class="panel-card flow-station flow-station-council ${modeCfg.council_enabled ? "" : "is-station-off"}" data-flow-station="council">
+        <header class="flow-station-head">
+          <div class="flow-station-title">
+            <strong>${label("stationCouncil")}</strong>
+            <button type="button" role="switch" aria-checked="${modeCfg.council_enabled}" class="company-toggle flow-station-toggle" data-action="flow-toggle-council" ${saving ? "disabled" : ""}><i></i><span>${modeCfg.council_enabled ? "ON" : "OFF"}</span></button>
+          </div>
+          <div class="flow-council-modes">
+            <button type="button" class="filter-pill ${modeCfg.council_mode === "host_plus_one" ? "active" : ""}" data-action="flow-set-council-mode" data-council-mode="host_plus_one" aria-pressed="${modeCfg.council_mode === "host_plus_one"}" ${saving ? "disabled" : ""}>${label("hostPlusOne")}</button>
+            <button type="button" class="filter-pill ${modeCfg.council_mode === "dual_external" ? "active" : ""}" data-action="flow-set-council-mode" data-council-mode="dual_external" aria-pressed="${modeCfg.council_mode === "dual_external"}" ${saving ? "disabled" : ""}>${label("dualExternal")}</button>
+          </div>
+        </header>
+        <div class="flow-council-pair">
+          ${councilLeftHtml}
+          ${councilRightHtml ? `<span class="flow-pair-vs" aria-hidden="true">⇄</span>${councilRightHtml}` : ""}
+        </div>
+        <div class="flow-slot-list">${renderSlotList("council", modeCfg.council_pool)}</div>
+        <footer class="flow-drop-hint">+ ${words("拖入或点击下方「① 定案」扩充候选池", "Drop card or click ① Council below")}</footer>
+      </article>
+
+      <div class="flow-connector" aria-hidden="true"><span>→</span></div>
+
+      <article class="panel-card flow-station flow-station-execute" data-flow-station="execute">
+        <header class="flow-station-head">
+          <div class="flow-station-title">
+            <strong>${label("stationExecute")}</strong>
+            <span class="badge">${modeCfg.execute_slots.length} ${words("席位", "slots")}</span>
+          </div>
+          <small class="muted">${words("按首选 → 替补顺位执行", "Primary → fallback order")}</small>
+        </header>
+        <div class="flow-slot-list">${renderSlotList("execute", modeCfg.execute_slots)}</div>
+        <footer class="flow-drop-hint">+ ${words("拖入或点击下方「② 执行」加入梯队", "Drop card or click ② Execute below")}</footer>
+      </article>
+
+      <div class="flow-gate-bridge" role="status" title="${esc(gateDetailText)}">
+        <span class="flow-gate-arrow" aria-hidden="true">→</span>
+        <span class="badge ${crossVendorGateOk ? "badge-ok" : "badge-warn"} flow-gate-pill">${crossVendorGateOk ? label("crossVendorGateOk") : label("crossVendorGateWarn")}</span>
+        <small class="muted flow-gate-sub">${gateDetailText}</small>
+      </div>
+
+      <article class="panel-card flow-station flow-station-review" data-flow-station="review">
+        <header class="flow-station-head">
+          <div class="flow-station-title">
+            <strong>${label("stationReview")}</strong>
+            <span class="badge badge-ok">${label("readOnlySkill")}</span>
+          </div>
+          <small class="muted">${words("强制异厂商 + 只读锁定", "Strict read-only + cross-vendor")}</small>
+        </header>
+        <div class="flow-slot-list">${renderSlotList("review", modeCfg.review_slots)}</div>
+        <footer class="flow-drop-hint">+ ${words("拖入或点击下方「③ 审校」加入梯队", "Drop card or click ③ Review below")}</footer>
+      </article>
+
+      <div class="flow-connector" aria-hidden="true"><span>→</span></div>
+
+      <div class="flow-terminal-gate panel-card" aria-label="${label("bossMergeGate")}">
+        <strong>${label("bossMergeGate")}</strong>
+        <span class="badge badge-ok">SHA-Pinned</span>
+      </div>
+    </section>
+
+    <section class="panel-card staff-pool-section" aria-label="${label("staffPoolTitle")}">
+      <div class="staff-toolbar-bar">
+        <div class="staff-pool-head">
+          <h3 class="section-title">${label("staffPoolTitle")}</h3>
+          <span class="badge">${filteredRoster.length}/${roster.length}</span>
+        </div>
+        <div class="staff-search-wrap">
+          <input class="input-sm staff-search" id="staff-search" autocomplete="off" aria-label="${label("staffSearch")}" placeholder="${label("staffSearch")}" value="${esc(query)}">
+        </div>
+        <div class="filter-pills">
+          ${(["all", ...filterCapabilities, "readonly"] as const)
+            .map(
+              (id) =>
+                `<button type="button" class="filter-pill" aria-pressed="${id === filter}" data-action="staff-filter" data-filter="${id}">${id === "all" ? label("all") : id === "readonly" ? label("readOnlySkill") : id === "enterprise" ? words("协同", "Enterprise") : label(capabilityLabels[id])}</button>`,
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <div class="staff-pedestal-grid" aria-label="${label("employees")}">
         ${
           filteredRoster
             .map((member) => {
               const performance = performanceByStaff.get(member.id);
-              const strictOk = health.get(member.backend)?.supports_strict_readonly === 1;
+              const strictOk = isStrictReadonlyBackend(member.backend);
+              const readonlyReady = isMemberReadonlyEligible(member);
               const company = agyCompanies.get(member.company_id ?? "");
               const spend = member.backend === "agy" && snap.agy_company_usage
                 ? snap.agy_company_usage.find((item) => item.key === (member.company_id ?? "agy")) : usageByBackend.get(member.backend);
-              const vendorTitle = company?.name ?? (member.backend === "agy" ? (getLanguage() === "en" ? "Antigravity · Local default" : "Antigravity · 本机默认")
-                : BACKEND_DISPLAY_META[member.backend]?.title.split(" (")[0] ?? member.backend);
-              return `<article class="staff-pedestal-card ${member.enabled ? "" : "is-staff-disabled"}" style="--company:${brand(member.backend)}">
+              const vendorTitle = vendorTitleFor(member);
+              const modelText = effectiveModelOf(member);
+              return `<article class="staff-pedestal-card ${member.enabled ? "" : "is-staff-disabled"}" style="--company:${brand(member.backend)}" draggable="${member.enabled ? "true" : "false"}" data-staff-id="${esc(member.id)}">
                 <div class="staff-pedestal-head">
                   <div class="staff-title-row">
-                    <div>
-                      <strong title="${esc(member.title)}">${esc(member.name)}</strong>
-                      <div class="staff-role-subtitle">${esc(member.title)}</div>
+                    <div class="staff-name-with-grip">
+                      <span class="staff-drag-grip" aria-hidden="true" title="${words("拖拽到上方任意环节", "Drag to a stage above")}">⋮⋮</span>
+                      <div>
+                        <strong title="${esc(member.title)}">${esc(member.name)}</strong>
+                        <div class="staff-role-subtitle">${esc(member.title)}</div>
+                      </div>
                     </div>
                     <button type="button" class="btn btn-sm-pad staff-edit-btn" data-action="edit-staff-member" data-staff-id="${esc(member.id)}">${label("editProfile")}</button>
                   </div>
                   <div class="pill-row">
                     <span class="badge staff-vendor-chip"><i class="company-dot" style="--company:${brand(member.backend)}"></i>${esc(vendorTitle)}</span>
+                    <span class="badge ${readonlyReady ? "badge-ok" : ""}">${readonlyReady ? label("readonlyEligible") : label("writeOrAuxOnly")}</span>
                     ${!member.enabled ? `<span class="badge">${label("disabled")}</span>` : ""}
                     ${(!strictOk || member.backend === "opencode") && ["verifier", "researcher"].includes(member.role) ? `<span class="badge badge-warn">⚠ ${label("noReadonlyLock")}</span>` : ""}
                   </div>
@@ -1298,53 +1623,28 @@ export function renderGlobalStaff(
                   <div class="pill-row">
                     <span class="badge">${esc(member.role)}</span>
                     ${member.effort ? `<span class="badge">${esc(member.effort)}</span>` : ""}
+                    ${isEconomyHint(member) ? `<span class="badge badge-free">$0 / ${words("经济", "Economy")}</span>` : ""}
                     ${spend?.priced_turns ? `<span class="badge badge-ok" title="${words("供应商/公司总成本（非该员工）", "Provider/company total cost (not this employee)")}">${esc(usd(spend.known_cost_usd))}</span>` : ""}
                   </div>
-                  <small class="mono muted">${esc(member.model || company?.default_model || "")}</small>
+                  <small class="mono muted">${esc(modelText)}</small>
                   <small class="muted" title="${words("本服务中的已绑定员工执行记录，不是任务验收率", "Attributed turns in this service; not task acceptance rate")}">
                     ${performance ? words(
                       `派遣 ${performance.assignments} · 完成轮次 ${performance.completed_turns} · 失败 ${performance.failed_turns}`,
                       `${performance.assignments} seats · ${performance.completed_turns} completed turns · ${performance.failed_turns} failed`,
                     ) : words("暂无已归属的执行记录", "No attributed execution records")}
                   </small>
+                  <div class="staff-quick-assign">
+                    <button type="button" class="btn-mini-pill" data-action="flow-assign-staff" data-station="council" data-staff-id="${esc(member.id)}" ${!member.enabled || saving ? "disabled" : ""}>+ ① ${words("定案", "Council")}</button>
+                    <button type="button" class="btn-mini-pill" data-action="flow-assign-staff" data-station="execute" data-staff-id="${esc(member.id)}" ${!member.enabled || saving ? "disabled" : ""}>+ ② ${words("执行", "Exec")}</button>
+                    <button type="button" class="btn-mini-pill" data-action="flow-assign-staff" data-station="review" data-staff-id="${esc(member.id)}" ${!member.enabled || saving ? "disabled" : ""}>+ ③ ${words("审校", "Review")}</button>
+                  </div>
                 </div>
               </article>`;
             })
             .join("") || `<div class="panel-card staff-empty-card"><p class="muted">${label("noRecords")}</p><button type="button" class="btn btn-sm-pad btn-primary" data-action="open-staff-recruit">+ ${label("recruitStaff")}</button></div>`
         }
-      </section>
-
-      <aside class="panel-card staff-templates-aside">
-        <div class="section-head">
-          <h2 class="section-title">${label("roleTemplates")}</h2>
-          <button type="button" class="btn btn-sm-pad btn-primary" data-action="new-global-identity">+ ${label("customRole")}</button>
-        </div>
-        <div class="staff-template-list">
-          ${
-            identities
-              .filter(
-                (identity) =>
-                  matches(`${identity.label} ${identity.id}`) &&
-                  (filter === "all" ||
-                    (filter === "readonly"
-                      ? ["verifier", "researcher"].includes(identity.base_role) || identity.require_cross_vendor
-                      : identity.capability === filter)),
-              )
-              .map(
-                (identity) => `<button type="button" class="staff-role-row" data-action="edit-global-identity" data-identity="${esc(identity.id)}">
-                  ${renderEmployeeAvatarSvg({ backend: identity.preferred_backends?.[0] || "mock", model: identity.model, name: identity.id, role: identity.base_role, size: 40, animated })}
-                  <span class="staff-role-copy">
-                    <strong>${esc(identity.label)}</strong>
-                    <small>@${esc(identity.id)} · ${esc(policyLayerShortLabel(identity.source))}</small>
-                  </span>
-                  <span aria-hidden="true">›</span>
-                </button>`,
-              )
-              .join("") || `<p class="muted">${label("noRecords")}</p>`
-          }
-        </div>
-      </aside>
-    </div>
+      </div>
+    </section>
 
     <div class="campus-dock-float">${renderCampusLensDock("staff")}</div>
   </div>`;
@@ -2593,13 +2893,29 @@ export function renderGlobalRules(snap: DashboardSnapshot, state: RuleViewState)
       ${backendsSectionHtml}
     </div>
 
-    <div class="rules-floating-dock">
-      <div class="rules-dock-spacer"></div>
-      ${renderCampusLensDock("rules")}
-      <div class="rules-dock-actions">
-        <button type="button" class="btn" data-action="reset-policy-scope" ${canResetActiveScope ? "" : "disabled"}>${activeScope === "global_ui" ? "恢复默认" : "清空本层"}</button>
-        ${activeScope === "global_ui" ? `<button type="button" class="btn btn-primary" data-action="save-all-cfg" ${REAL_BACKENDS.some((id) => state.isDirty(id)) && !state.savingAllConfigs ? "" : "disabled"}>保存更改</button>` : ""}
-      </div>
+    <div class="rules-drawer-actions">
+      <button type="button" class="btn" data-action="reset-policy-scope" ${canResetActiveScope ? "" : "disabled"}>${activeScope === "global_ui" ? "恢复默认" : "清空本层"}</button>
+      ${activeScope === "global_ui" ? `<button type="button" class="btn btn-primary" data-action="save-all-cfg" ${REAL_BACKENDS.some((id) => state.isDirty(id)) && !state.savingAllConfigs ? "" : "disabled"}>保存更改</button>` : ""}
     </div>
+  </div>`;
+}
+
+export function renderAdvancedRulesModal(
+  snap: DashboardSnapshot,
+  state: RuleViewState,
+  open: boolean,
+): string {
+  if (!open) return "";
+  return `<div class="drawer-scrim rules-drawer-scrim" role="presentation" data-action="close-advanced-rules">
+    <section class="panel-card rules-drawer-modal" role="dialog" aria-modal="true" aria-label="${label("advancedRules")}" onclick="event.stopPropagation()">
+      <header class="section-head rules-drawer-head">
+        <div>
+          <h3>${label("advancedRules")} · ${words("16 岗路由、分层策略与厂商默认配置", "Role routes, L2/L3/L4 policy layers & provider defaults")}</h3>
+          <small class="muted">${words("含项目/会话策略覆写、组织预规划拓扑及多 AGY 账号默认绑定", "Includes layered policy overrides, planned links, and provider defaults")}</small>
+        </div>
+        <button type="button" class="btn btn-icon" data-action="close-advanced-rules" aria-label="${label("cancel")}">×</button>
+      </header>
+      ${renderGlobalRules(snap, state)}
+    </section>
   </div>`;
 }
