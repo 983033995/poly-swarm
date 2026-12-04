@@ -142,6 +142,7 @@ import {
 import {
   buildDefaultTeamFlowProfile,
   cloneTeamFlowProfile,
+  diffTeamFlowPatch,
   isFormalReviewerRole,
   resolveStaffEffectiveRole,
   sameTeamFlowSlot,
@@ -1193,6 +1194,7 @@ const pollScheduler = createPollScheduler<{
     if (scope) {
       target.args.swarm_id = scope;
       delete target.args.conversation_id;
+      delete target.args.repo_root;
     }
     const query = new URLSearchParams(
       Object.entries(target.args).map(([k, v]) => [k, typeof v === "boolean" ? (v ? "1" : "0") : v]),
@@ -3771,8 +3773,7 @@ async function persistTeamFlow(payload: Record<string, unknown>, toastMsg?: stri
     const repoRoot = state.snapshot?.swarm?.repo_root ?? state.repoRoot;
     const requestPayload = {
       ...payload,
-      ...(swarmId ? { swarm_id: swarmId } : {}),
-      ...(repoRoot ? { repo_root: repoRoot } : {}),
+      ...(swarmId ? { swarm_id: swarmId } : repoRoot ? { repo_root: repoRoot } : {}),
     };
     const body = { ...requestPayload, action_token: state.snapshot.ui_action_token };
     const res = await callBackendTool<{ team_flow: TeamFlowProfile; host_context?: HostContext }>(
@@ -3810,14 +3811,14 @@ function mutateTeamFlowDraft(
   const base = effectiveTeamFlowProfile(snap);
   const draft = cloneTeamFlowProfile(base);
   mutator(draft);
+  const delta = diffTeamFlowPatch(base, draft);
+  if (Object.keys(delta).length === 0) return;
   state.teamFlowDraft = draft;
   render();
   void persistTeamFlow(
     {
       op: "save",
-      enabled: draft.enabled,
-      active_mode: draft.active_mode,
-      modes: draft.modes,
+      ...delta,
       expected_revision: base.revision,
     },
     toastMsg,

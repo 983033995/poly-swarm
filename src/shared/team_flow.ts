@@ -287,6 +287,133 @@ function sanitizeSlots(raw: unknown, fallback: readonly TeamFlowSlotRef[]): Team
   return dedupeSlots(parsed);
 }
 
+export interface TeamFlowModePatch {
+  council_enabled?: boolean;
+  council_mode?: CouncilMode;
+  council_pool?: TeamFlowSlotRef[];
+  execute_slots?: TeamFlowSlotRef[];
+  review_slots?: TeamFlowSlotRef[];
+}
+
+export interface TeamFlowSaveInput {
+  version?: 1;
+  enabled?: boolean;
+  active_mode?: TeamFlowMode;
+  modes?: Partial<Record<TeamFlowMode, TeamFlowModePatch>>;
+}
+
+export interface StoredTeamFlowProfile {
+  version: 1;
+  revision: number;
+  enabled?: boolean;
+  active_mode?: TeamFlowMode;
+  modes: Partial<Record<TeamFlowMode, TeamFlowModePatch>>;
+  updated_at: number;
+}
+
+export function sanitizeStoredTeamFlowProfile(raw: unknown): StoredTeamFlowProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const rawModes = (obj.modes && typeof obj.modes === "object" ? obj.modes : {}) as Record<string, unknown>;
+  const modes: Partial<Record<TeamFlowMode, TeamFlowModePatch>> = {};
+  for (const mode of FLOW_MODES) {
+    const rawCfg = rawModes[mode];
+    if (!rawCfg || typeof rawCfg !== "object") continue;
+    const cfg = rawCfg as Record<string, unknown>;
+    const patch: TeamFlowModePatch = {};
+    if (typeof cfg.council_enabled === "boolean") patch.council_enabled = cfg.council_enabled;
+    if (cfg.council_mode === "dual_external" || cfg.council_mode === "host_plus_one") {
+      patch.council_mode = cfg.council_mode;
+    }
+    if (Array.isArray(cfg.council_pool)) patch.council_pool = sanitizeSlots(cfg.council_pool, []);
+    if (Array.isArray(cfg.execute_slots)) patch.execute_slots = sanitizeSlots(cfg.execute_slots, []);
+    if (Array.isArray(cfg.review_slots)) patch.review_slots = sanitizeSlots(cfg.review_slots, []);
+    if (Object.keys(patch).length > 0) {
+      modes[mode] = patch;
+    }
+  }
+  return {
+    version: 1,
+    revision:
+      typeof obj.revision === "number" && Number.isFinite(obj.revision) && obj.revision >= 0
+        ? Math.trunc(obj.revision)
+        : 0,
+    ...(typeof obj.enabled === "boolean" ? { enabled: obj.enabled } : {}),
+    ...(obj.active_mode === "economy" || obj.active_mode === "balanced" || obj.active_mode === "rigorous"
+      ? { active_mode: obj.active_mode }
+      : {}),
+    modes,
+    updated_at: typeof obj.updated_at === "number" && Number.isFinite(obj.updated_at) ? obj.updated_at : 0,
+  };
+}
+
+export function mergeTeamFlowOverride(
+  existingRaw: unknown,
+  patch: TeamFlowSaveInput,
+  revision: number,
+  updatedAt: number,
+): StoredTeamFlowProfile {
+  const prev = sanitizeStoredTeamFlowProfile(existingRaw);
+  const modes: Partial<Record<TeamFlowMode, TeamFlowModePatch>> = {};
+  for (const mode of FLOW_MODES) {
+    const prevMode = prev?.modes[mode];
+    const patchMode = patch.modes?.[mode];
+    const nextMode: TeamFlowModePatch = {
+      ...(prevMode ? {
+        ...(prevMode.council_enabled !== undefined ? { council_enabled: prevMode.council_enabled } : {}),
+        ...(prevMode.council_mode !== undefined ? { council_mode: prevMode.council_mode } : {}),
+        ...(prevMode.council_pool !== undefined ? { council_pool: prevMode.council_pool.map((s) => ({ ...s })) } : {}),
+        ...(prevMode.execute_slots !== undefined ? { execute_slots: prevMode.execute_slots.map((s) => ({ ...s })) } : {}),
+        ...(prevMode.review_slots !== undefined ? { review_slots: prevMode.review_slots.map((s) => ({ ...s })) } : {}),
+      } : {}),
+    };
+    if (patchMode && typeof patchMode === "object") {
+      if (typeof patchMode.council_enabled === "boolean") nextMode.council_enabled = patchMode.council_enabled;
+      if (patchMode.council_mode === "dual_external" || patchMode.council_mode === "host_plus_one") {
+        nextMode.council_mode = patchMode.council_mode;
+      }
+      if (Array.isArray(patchMode.council_pool)) nextMode.council_pool = sanitizeSlots(patchMode.council_pool, []);
+      if (Array.isArray(patchMode.execute_slots)) nextMode.execute_slots = sanitizeSlots(patchMode.execute_slots, []);
+      if (Array.isArray(patchMode.review_slots)) nextMode.review_slots = sanitizeSlots(patchMode.review_slots, []);
+    }
+    if (Object.keys(nextMode).length > 0) {
+      modes[mode] = nextMode;
+    }
+  }
+  const activeMode: TeamFlowMode =
+    patch.active_mode === "economy" || patch.active_mode === "balanced" || patch.active_mode === "rigorous"
+      ? patch.active_mode
+      : prev?.active_mode ?? "balanced";
+  return {
+    version: 1,
+    revision,
+    enabled: typeof patch.enabled === "boolean" ? patch.enabled : (prev?.enabled ?? false),
+    active_mode: activeMode,
+    modes,
+    updated_at: updatedAt,
+  };
+}
+
+export function diffTeamFlowPatch(base: TeamFlowProfile, draft: TeamFlowProfile): TeamFlowSaveInput {
+  const patch: TeamFlowSaveInput = {};
+  if (draft.enabled !== base.enabled) patch.enabled = draft.enabled;
+  if (draft.active_mode !== base.active_mode) patch.active_mode = draft.active_mode;
+  const modesPatch: Partial<Record<TeamFlowMode, TeamFlowModePatch>> = {};
+  for (const mode of FLOW_MODES) {
+    const prev = base.modes[mode];
+    const next = draft.modes[mode];
+    const m: TeamFlowModePatch = {};
+    if (next.council_enabled !== prev.council_enabled) m.council_enabled = next.council_enabled;
+    if (next.council_mode !== prev.council_mode) m.council_mode = next.council_mode;
+    if (JSON.stringify(next.council_pool) !== JSON.stringify(prev.council_pool)) m.council_pool = next.council_pool;
+    if (JSON.stringify(next.execute_slots) !== JSON.stringify(prev.execute_slots)) m.execute_slots = next.execute_slots;
+    if (JSON.stringify(next.review_slots) !== JSON.stringify(prev.review_slots)) m.review_slots = next.review_slots;
+    if (Object.keys(m).length > 0) modesPatch[mode] = m;
+  }
+  if (Object.keys(modesPatch).length > 0) patch.modes = modesPatch;
+  return patch;
+}
+
 export function normalizeTeamFlowProfile(
   raw: unknown,
   fallbackRoster: readonly StaffRosterMember[] = [],

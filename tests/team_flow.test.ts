@@ -12,6 +12,7 @@ import { startDashboardHttpServer } from "../src/server/http.js";
 import {
   buildDefaultTeamFlowProfile,
   detectHostContext,
+  diffTeamFlowPatch,
   resolveCouncilParticipants,
 } from "../src/shared/team_flow.js";
 import type { CouncilSeatCandidate, StaffRosterMember, TeamFlowProfile } from "../src/shared/types.js";
@@ -603,6 +604,32 @@ describe("Team Flow persistence, scheduling, and host-aware Council deduplicatio
       const resetJson = (await postResetSession.json()) as { team_flow: TeamFlowProfile; gate_ok: boolean };
       assert.deepEqual(resetJson.team_flow.modes.balanced.review_slots.map((s) => s.staff_id), ["st-claude"]);
       assert.equal(resetJson.gate_ok, false);
+
+      // Partial HTTP save (toggling enabled/council_enabled via diffTeamFlowPatch) in repoProject must NOT freeze st-claude for repoBase.
+      const baseDefaultsInProj = engine.getTeamFlowProfile({ repoRoot: repoProject });
+      const draftToggle = structuredClone(baseDefaultsInProj);
+      draftToggle.enabled = true;
+      draftToggle.modes.balanced.council_enabled = true;
+      const patch = diffTeamFlowPatch(baseDefaultsInProj, draftToggle);
+      assert.equal(patch.modes?.balanced?.review_slots, undefined);
+      const postPartial = await fetch(`${baseUrl}/api/team-flow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({
+          op: "save",
+          ...patch,
+          expected_revision: 3,
+          repo_root: repoProject,
+          action_token: engine.getUiActionToken(),
+        }),
+      });
+      assert.equal(postPartial.status, 200);
+      const getBaseAfterPartial = await fetch(`${baseUrl}/api/team-flow?mode=balanced&repo_root=${encodeURIComponent(repoBase)}`);
+      const basePreview = (await getBaseAfterPartial.json()) as { team_flow: TeamFlowProfile; gate_ok: boolean };
+      assert.equal(basePreview.team_flow.enabled, true);
+      assert.equal(basePreview.team_flow.modes.balanced.council_enabled, true);
+      assert.deepEqual(basePreview.team_flow.modes.balanced.review_slots.map((s) => s.staff_id), ["st-scoped", "st-claude"]);
+      assert.equal(basePreview.gate_ok, true);
     } finally {
       server.close();
       engine.shutdown();

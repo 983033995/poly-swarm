@@ -2713,4 +2713,169 @@ describe("reviewed_change team task contract and projection", () => {
       db.close();
     }
   });
+
+  it("keeps dynamic target defaults across project/session switches, resets, partial saves, explicit empty overrides, and inconsistent swarm_id/repo_root", async () => {
+    const { db, engine } = makeEngine({
+      backends: Object.fromEntries(
+        ["claude-code", "cursor", "opencode", "qoder", "trae", "codebuddy"].map((id) => [id, { enabled: false }]),
+      ),
+      requireIndependentReviewForMerge: false,
+    });
+    try {
+      const repoA = await initRepo();
+      const repoB = await initRepo();
+      for (const backend of ["codex", "grok"] as const) {
+        installFakeAdapter(engine, backend);
+        db.upsertCompany({ id: `fixture-${backend}`, backend, name: backend });
+      }
+      await engine.refreshBackends();
+
+      const roster = [
+        {
+          id: "writer-codex",
+          name: "writer-codex",
+          backend: "codex" as const,
+          company_id: "fixture-codex",
+          model: "gpt-6.2-sol",
+          effort: "high",
+          role: "author" as const,
+          identity_id: "impl",
+          capability: "author" as const,
+        },
+        {
+          id: "scoped-seat",
+          name: "scoped-seat",
+          backend: "grok" as const,
+          company_id: "fixture-grok",
+          model: "grok-4.7",
+          effort: "xhigh",
+          role: "worker" as const,
+          identity_id: "verifier",
+          capability: "verifier" as const,
+        },
+      ];
+      db.setAppKv("staff_roster", roster);
+
+      // Project A overrides verifier -> researcher; Project B has no override (inherits verifier).
+      await engine.updateDispatchPolicy({
+        scope: "project",
+        repo_root: repoA,
+        patch: { identities: { verifier: { base_role: "researcher" } } },
+      });
+
+      // 1) Reset in Project A must NOT freeze review_slots=[] into shared storage for Project B.
+      const resetInA = engine.resetTeamFlowProfile(0, { repoRoot: repoA });
+      assert.deepEqual(resetInA.modes.balanced.review_slots, []);
+      assert.deepEqual(db.getRawTeamFlowProfile()?.modes, {});
+
+      const profileInB = engine.getTeamFlowProfile({ repoRoot: repoB });
+      assert.deepEqual(profileInB.modes.balanced.review_slots.map((s) => s.staff_id), ["scoped-seat"]);
+      assert.equal(engine.previewTeamFlow("balanced", { repoRoot: repoB }).gate_ok, true);
+      const snapB = await engine.getDashboardSnapshot(null, { surface: "global", repoRoot: repoB });
+      assert.deepEqual(snapB.team_flow?.modes.balanced.review_slots.map((s) => s.staff_id), ["scoped-seat"]);
+      const canvasB = renderGlobalStaff(snapB, {}, "all", "", false);
+      assert.ok(canvasB.includes("✓ 异厂商门禁"));
+      assert.ok(canvasB.includes("✓ 可正式审校"));
+      const writePlanB = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Write in B", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoB },
+      );
+      assert.equal(writePlanB.primary?.staff_id, "writer-codex");
+      assert.equal(writePlanB.reviewer?.staff_id, "scoped-seat");
+
+      // 2) First partial saves in Project A (enabled/active_mode and council_enabled) keep review_slots dynamic per target.
+      engine.saveTeamFlowProfile({ enabled: true, active_mode: "balanced" }, { repoRoot: repoA });
+      engine.saveTeamFlowProfile({ modes: { balanced: { council_enabled: true } } }, { repoRoot: repoA });
+      assert.equal(db.getRawTeamFlowProfile()?.modes.balanced?.review_slots, undefined);
+
+      // Project A: preview/canvas/write schedule reject researcher, while read schedule keeps researcher.
+      assert.equal(engine.previewTeamFlow("balanced", { repoRoot: repoA }).gate_ok, false);
+      const snapA = await engine.getDashboardSnapshot(null, { surface: "global", repoRoot: repoA });
+      assert.deepEqual(snapA.team_flow?.modes.balanced.review_slots, []);
+      const canvasA = renderGlobalStaff(snapA, {}, "all", "", false);
+      assert.equal(canvasA.includes("✓ 异厂商门禁"), false);
+      assert.ok(canvasA.includes("只读 · 调研席"));
+      const writePlanA = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Write in A", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoA },
+      );
+      assert.equal(writePlanA.primary, null);
+      assert.equal(writePlanA.reviewer, null);
+      const readPlanA = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Read in A", task: "read", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoA },
+      );
+      assert.equal(readPlanA.primary?.staff_id, "scoped-seat");
+
+      // Switching back to Project B sees saved enabled/council_enabled AND dynamic review_slots=["scoped-seat"].
+      const previewB2 = engine.previewTeamFlow("balanced", { repoRoot: repoB });
+      assert.equal(previewB2.team_flow.enabled, true);
+      assert.equal(previewB2.team_flow.modes.balanced.council_enabled, true);
+      assert.deepEqual(previewB2.team_flow.modes.balanced.review_slots.map((s) => s.staff_id), ["scoped-seat"]);
+      assert.equal(previewB2.gate_ok, true);
+
+      // 3) Reverse switch: reset in Project B -> switch to Project A (must still dynamically resolve [] and block formal review).
+      const resetInB = engine.resetTeamFlowProfile(3, { repoRoot: repoB });
+      assert.deepEqual(resetInB.modes.balanced.review_slots.map((s) => s.staff_id), ["scoped-seat"]);
+      assert.deepEqual(engine.getTeamFlowProfile({ repoRoot: repoA }).modes.balanced.review_slots, []);
+      assert.equal(engine.previewTeamFlow("balanced", { repoRoot: repoA }).gate_ok, false);
+
+      // 4) Session bidirectional switches (S1 researcher <-> S2 verifier).
+      const swarm1 = await engine.createSwarm({ title: "S1 researcher", repo_root: repoB, base_branch: "main" });
+      const swarm2 = await engine.createSwarm({ title: "S2 verifier", repo_root: repoA, base_branch: "main" });
+      await engine.updateDispatchPolicy({
+        scope: "session",
+        swarm_id: swarm1.id,
+        patch: { identities: { verifier: { base_role: "researcher" } } },
+      });
+      await engine.updateDispatchPolicy({
+        scope: "session",
+        swarm_id: swarm2.id,
+        patch: { identities: { verifier: { base_role: "verifier" } } },
+      });
+
+      engine.resetTeamFlowProfile(4, { swarmId: swarm1.id });
+      engine.saveTeamFlowProfile({ enabled: true }, { swarmId: swarm1.id });
+      assert.equal(engine.previewTeamFlow("balanced", { swarmId: swarm1.id }).gate_ok, false);
+      assert.equal(
+        (await engine.planStaffSchedule(STAFF_SCHEDULE_SCHEMA.parse({ brief: "S1 write", task: "write", strategy: "auto", risk: "normal", preview: true }), { swarmId: swarm1.id, repoRoot: repoB })).reviewer,
+        null,
+      );
+      assert.equal(
+        (await engine.planStaffSchedule(STAFF_SCHEDULE_SCHEMA.parse({ brief: "S1 read", task: "read", strategy: "auto", risk: "normal", preview: true }), { swarmId: swarm1.id, repoRoot: repoB })).primary?.staff_id,
+        "scoped-seat",
+      );
+
+      assert.equal(engine.previewTeamFlow("balanced", { swarmId: swarm2.id }).gate_ok, true);
+      const snapS2 = await engine.getDashboardSnapshot(swarm2.id, { surface: "global" });
+      assert.deepEqual(snapS2.team_flow?.modes.balanced.review_slots.map((s) => s.staff_id), ["scoped-seat"]);
+      assert.ok(renderGlobalStaff(snapS2, {}, "all", "", false).includes("✓ 异厂商门禁"));
+      assert.equal(
+        (await engine.planStaffSchedule(STAFF_SCHEDULE_SCHEMA.parse({ brief: "S2 write", task: "write", strategy: "auto", risk: "normal", preview: true }), { swarmId: swarm2.id, repoRoot: repoA })).reviewer?.staff_id,
+        "scoped-seat",
+      );
+
+      // 5) Inconsistent swarm_id + repo_root prefers swarm's own repo_root across resolvePolicy, previewTeamFlow, and snapshot.
+      const swarmOnA = await engine.createSwarm({ title: "Swarm on A", repo_root: repoA, base_branch: "main" });
+      assert.equal(engine.resolvePolicy({ swarmId: swarmOnA.id, repoRoot: repoB }).identities.verifier?.base_role, "researcher");
+      assert.equal(engine.previewTeamFlow("balanced", { swarmId: swarmOnA.id, repoRoot: repoB }).gate_ok, false);
+      const inconsistentSnap = await engine.getDashboardSnapshot(swarmOnA.id, { surface: "global", repoRoot: repoB });
+      assert.equal(inconsistentSnap.dispatch_policy?.identities.verifier?.base_role, "researcher");
+      assert.equal(renderGlobalStaff(inconsistentSnap, {}, "all", "", false).includes("✓ 异厂商门禁"), false);
+
+      // 6) Explicit empty review_slots: [] is honored even in Project B until reset restores dynamic defaults.
+      engine.saveTeamFlowProfile({ modes: { balanced: { review_slots: [] } } }, { repoRoot: repoB });
+      assert.deepEqual(engine.getTeamFlowProfile({ repoRoot: repoB }).modes.balanced.review_slots, []);
+      assert.equal(engine.previewTeamFlow("balanced", { repoRoot: repoB }).gate_ok, false);
+      const explicitEmptySnapB = await engine.getDashboardSnapshot(null, { surface: "global", repoRoot: repoB });
+      assert.equal(renderGlobalStaff(explicitEmptySnapB, {}, "all", "", false).includes("✓ 异厂商门禁"), false);
+
+      const restoredInB = engine.resetTeamFlowProfile(7, { repoRoot: repoB });
+      assert.deepEqual(restoredInB.modes.balanced.review_slots.map((s) => s.staff_id), ["scoped-seat"]);
+      assert.equal(engine.previewTeamFlow("balanced", { repoRoot: repoB }).gate_ok, true);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
 });

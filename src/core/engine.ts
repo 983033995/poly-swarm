@@ -87,6 +87,7 @@ import {
   normalizeTeamFlowProfile,
   resolveCouncilParticipants,
   rosterMemberToCouncilCandidate,
+  type TeamFlowModePatch,
 } from "../shared/team_flow.js";
 import {
   isMissingWorkerEnvironment,
@@ -240,6 +241,14 @@ export const TEAM_FLOW_MODE_CONFIG_SCHEMA = z.strictObject({
   review_slots: z.array(TEAM_FLOW_SLOT_SCHEMA).max(20),
 });
 
+export const TEAM_FLOW_MODE_PATCH_SCHEMA = z.strictObject({
+  council_enabled: z.boolean().optional(),
+  council_mode: z.enum(["host_plus_one", "dual_external"]).optional(),
+  council_pool: z.array(TEAM_FLOW_SLOT_SCHEMA).max(20).optional(),
+  execute_slots: z.array(TEAM_FLOW_SLOT_SCHEMA).max(20).optional(),
+  review_slots: z.array(TEAM_FLOW_SLOT_SCHEMA).max(20).optional(),
+});
+
 export const TEAM_FLOW_REQUEST = z.strictObject({
   op: z.enum(["get", "save", "reset", "preview"]),
   mode: z.enum(["economy", "balanced", "rigorous"]).optional(),
@@ -247,9 +256,9 @@ export const TEAM_FLOW_REQUEST = z.strictObject({
   active_mode: z.enum(["economy", "balanced", "rigorous"]).optional(),
   modes: z
     .strictObject({
-      economy: TEAM_FLOW_MODE_CONFIG_SCHEMA.optional(),
-      balanced: TEAM_FLOW_MODE_CONFIG_SCHEMA.optional(),
-      rigorous: TEAM_FLOW_MODE_CONFIG_SCHEMA.optional(),
+      economy: TEAM_FLOW_MODE_PATCH_SCHEMA.optional(),
+      balanced: TEAM_FLOW_MODE_PATCH_SCHEMA.optional(),
+      rigorous: TEAM_FLOW_MODE_PATCH_SCHEMA.optional(),
     })
     .optional(),
   expected_revision: z.number().int().min(0).optional(),
@@ -1007,7 +1016,7 @@ export class PolySwarmEngine extends EventEmitter {
     repoRoot?: string | null;
   }): ResolvedDispatchPolicy {
     const swarm = opts?.swarmId ? this.db.getSwarm(opts.swarmId) : null;
-    const repoRoot = opts?.repoRoot ?? swarm?.repo_root ?? null;
+    const repoRoot = swarm?.repo_root ?? opts?.repoRoot ?? null;
     const sessionPolicy = this.parseSwarmSessionPolicy(swarm);
     return resolveDispatchPolicy({
       config: this.config,
@@ -1172,7 +1181,10 @@ export class PolySwarmEngine extends EventEmitter {
         }
         saveProjectPolicy(repoRoot, clean);
       }
-      return this.resolvePolicy({ swarmId: input.swarm_id ?? null, repoRoot });
+      return this.resolvePolicy({
+        swarmId: swarm && path.resolve(swarm.repo_root) === path.resolve(repoRoot) ? swarm.id : null,
+        repoRoot,
+      });
     }
 
     // scope === "session"
@@ -7759,7 +7771,7 @@ export class PolySwarmEngine extends EventEmitter {
   }): TeamFlowProfile {
     const roster = this.getStaffRoster();
     const policy = this.resolvePolicy(target);
-    const stored = this.db.getTeamFlowProfile();
+    const stored = this.db.getRawTeamFlowProfile();
     if (!stored) return buildDefaultTeamFlowProfile(roster, policy.identities);
     return normalizeTeamFlowProfile(stored, roster, policy.identities);
   }
@@ -7768,7 +7780,7 @@ export class PolySwarmEngine extends EventEmitter {
     input: {
       enabled?: boolean;
       active_mode?: TeamFlowMode;
-      modes?: Partial<Record<TeamFlowMode, TeamFlowModeConfig>>;
+      modes?: Partial<Record<TeamFlowMode, TeamFlowModePatch>>;
       expected_revision?: number;
     },
     target?: {
@@ -7779,18 +7791,16 @@ export class PolySwarmEngine extends EventEmitter {
     return this.db.talentTransaction(() => {
       const roster = this.getStaffRoster();
       const policy = this.resolvePolicy(target);
-      const base = this.getTeamFlowProfile(target);
-      const merged: TeamFlowProfile = {
-        ...base,
-        enabled: input.enabled ?? base.enabled,
-        active_mode: input.active_mode ?? base.active_mode,
-        modes: {
-          economy: input.modes?.economy ?? base.modes.economy,
-          balanced: input.modes?.balanced ?? base.modes.balanced,
-          rigorous: input.modes?.rigorous ?? base.modes.rigorous,
+      return this.db.saveTeamFlowProfile(
+        {
+          ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+          ...(input.active_mode !== undefined ? { active_mode: input.active_mode } : {}),
+          ...(input.modes ? { modes: input.modes } : {}),
         },
-      };
-      return this.db.saveTeamFlowProfile(merged, input.expected_revision, roster, policy.identities);
+        input.expected_revision,
+        roster,
+        policy.identities,
+      );
     });
   }
 
@@ -7804,8 +7814,7 @@ export class PolySwarmEngine extends EventEmitter {
     return this.db.talentTransaction(() => {
       const roster = this.getStaffRoster();
       const policy = this.resolvePolicy(target);
-      const defaults = buildDefaultTeamFlowProfile(roster, policy.identities);
-      return this.db.saveTeamFlowProfile(defaults, expectedRevision, roster, policy.identities);
+      return this.db.resetTeamFlowProfile(expectedRevision, roster, policy.identities);
     });
   }
 

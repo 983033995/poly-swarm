@@ -76,7 +76,13 @@ import {
   type SnapshotBaselineReason,
   type UsageAccountingMode,
 } from "./usage_accounting.js";
-import { normalizeTeamFlowProfile } from "../shared/team_flow.js";
+import {
+  mergeTeamFlowOverride,
+  normalizeTeamFlowProfile,
+  sanitizeStoredTeamFlowProfile,
+  type StoredTeamFlowProfile,
+  type TeamFlowSaveInput,
+} from "../shared/team_flow.js";
 
 function normalizeRow<T>(row: unknown): T | null {
   if (!row || typeof row !== "object") return null;
@@ -396,7 +402,10 @@ function openSharedTalent(file: string, legacyFiles: string[]): DatabaseSync {
           }
           const legacyFlow = hasTable("app_kv") ? readKv(legacy, TEAM_FLOW_PROFILE_KV_KEY) : null;
           if (legacyFlow && readKv(db, TEAM_FLOW_PROFILE_KV_KEY) === null) {
-            writeKv(db, TEAM_FLOW_PROFILE_KV_KEY, normalizeTeamFlowProfile(legacyFlow));
+            const cleanFlow = sanitizeStoredTeamFlowProfile(legacyFlow);
+            if (cleanFlow) {
+              writeKv(db, TEAM_FLOW_PROFILE_KV_KEY, cleanFlow);
+            }
           }
           const roster = hasTable("app_kv") ? readKv(legacy, STAFF_ROSTER_KV_KEY) : null;
           if (!Array.isArray(roster)) continue;
@@ -1593,14 +1602,21 @@ export class PolySwarmDB {
       .run(key);
   }
 
-  getTeamFlowProfile(): TeamFlowProfile | null {
-    const raw = readKv(this.talent, TEAM_FLOW_PROFILE_KV_KEY);
-    if (!raw || typeof raw !== "object") return null;
-    return normalizeTeamFlowProfile(raw);
+  getRawTeamFlowProfile(): StoredTeamFlowProfile | null {
+    return sanitizeStoredTeamFlowProfile(readKv(this.talent, TEAM_FLOW_PROFILE_KV_KEY));
+  }
+
+  getTeamFlowProfile(
+    fallbackRoster: readonly StaffRosterMember[] = [],
+    identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
+  ): TeamFlowProfile | null {
+    const raw = this.getRawTeamFlowProfile();
+    if (!raw) return null;
+    return normalizeTeamFlowProfile(raw, fallbackRoster, identities);
   }
 
   saveTeamFlowProfile(
-    profile: Omit<TeamFlowProfile, "revision" | "updated_at"> | TeamFlowProfile,
+    profile: TeamFlowSaveInput | TeamFlowProfile,
     expectedRevision?: number,
     fallbackRoster: readonly StaffRosterMember[] = [],
     identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
@@ -1614,15 +1630,36 @@ export class PolySwarmDB {
       if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
         throw new TeamFlowRevisionConflictError(expectedRevision, currentRevision);
       }
-      const normalized = normalizeTeamFlowProfile(profile, fallbackRoster, identities);
-      const next: TeamFlowProfile = {
-        ...normalized,
+      const nextStored = mergeTeamFlowOverride(existingRaw, profile, currentRevision + 1, Date.now());
+      writeKv(this.talent, TEAM_FLOW_PROFILE_KV_KEY, nextStored);
+      return normalizeTeamFlowProfile(nextStored, fallbackRoster, identities);
+    });
+  }
+
+  resetTeamFlowProfile(
+    expectedRevision?: number,
+    fallbackRoster: readonly StaffRosterMember[] = [],
+    identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
+  ): TeamFlowProfile {
+    return this.talentTransaction(() => {
+      const existingRaw = readKv(this.talent, TEAM_FLOW_PROFILE_KV_KEY);
+      const currentRevision =
+        existingRaw && typeof existingRaw === "object" && typeof (existingRaw as { revision?: unknown }).revision === "number"
+          ? Math.trunc((existingRaw as { revision: number }).revision)
+          : 0;
+      if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
+        throw new TeamFlowRevisionConflictError(expectedRevision, currentRevision);
+      }
+      const nextStored: StoredTeamFlowProfile = {
         version: 1,
         revision: currentRevision + 1,
+        enabled: false,
+        active_mode: "balanced",
+        modes: {},
         updated_at: Date.now(),
       };
-      writeKv(this.talent, TEAM_FLOW_PROFILE_KV_KEY, next);
-      return next;
+      writeKv(this.talent, TEAM_FLOW_PROFILE_KV_KEY, nextStored);
+      return normalizeTeamFlowProfile(nextStored, fallbackRoster, identities);
     });
   }
 
