@@ -277,7 +277,8 @@ describe("review scheduling & delivery protocol gating", () => {
       tag: "brief",
       text: `[brief] @${reviewer.name} recheck the same SHA`,
     });
-    await waitForCondition(() => reviewCap.length === 2 && db.getWorker(swarm.id, reviewer.name)?.state === "waiting");
+    await waitForCondition(() => reviewCap.length === 2 && db.getWorker(swarm.id, reviewer.name)?.state === "waiting"
+      && !db.getPendingDispatch(swarm.id, reviewer.name));
     assert.equal(db.listBlackboardMessages(swarm.id).some((m) => m.tag === "stall"), false);
 
     const c2 = await commitInAuthor(author, "repeat.ts", "export const input = 2;\n", "second revision");
@@ -321,6 +322,11 @@ describe("review scheduling & delivery protocol gating", () => {
     assert.equal(pausedSnapshot.team_task?.evidence?.seq, stalls[0]!.seq);
     assert.equal(pausedSnapshot.team_task?.evidence?.sha, c2);
 
+    const c2Deliverable = db.getOpenDeliverable(author.id)!;
+    const appliedC2Failures = () => db.listDeliverableReviews(c2Deliverable.id).filter(
+      (review) => review.decision === "fail" && review.reviewed_oid === c2 && review.applied_to_state === 1,
+    ).length;
+    assert.equal(appliedC2Failures(), 1);
     const callsBeforePausedSameShaRecheck = codexCap.length;
     await engine.postMessage({
       swarm_id: swarm.id,
@@ -332,18 +338,12 @@ describe("review scheduling & delivery protocol gating", () => {
       () =>
         reviewCap.length === 4 &&
         db.getWorker(swarm.id, reviewer.name)?.state === "waiting" &&
-        db.listBlackboardMessages(swarm.id).filter((m) => m.sender === reviewer.name && m.tag === "review_fail").length === 3,
+        !db.getPendingDispatch(swarm.id, reviewer.name) &&
+        appliedC2Failures() === 2,
     );
     assert.equal(codexCap.length, callsBeforePausedSameShaRecheck);
     assert.equal(db.getPendingDispatch(swarm.id, author.name), null);
     assert.equal(db.getWorker(swarm.id, author.name)?.state, "waiting");
-    const c2Deliverable = db.getOpenDeliverable(author.id)!;
-    assert.equal(
-      db.listDeliverableReviews(c2Deliverable.id).filter(
-        (review) => review.decision === "fail" && review.reviewed_oid === c2 && review.applied_to_state === 1,
-      ).length,
-      2,
-    );
     const stillPausedSnapshot = await engine.getModelSnapshot(swarm.id);
     assert.equal(stillPausedSnapshot.team_task?.stage, "needs_attention");
     assert.equal(stillPausedSnapshot.team_task?.reason, "repeated_finding");
