@@ -354,14 +354,14 @@ function onMessageBody(msg) {
             ? { stopReason: "refusal", message: "refused late" }
             : { stopReason: "end_turn" },
         });
-      const kid = spawn(process.execPath, ["-e", "process.on('SIGHUP',()=>{}); let n=0; const timer=setInterval(()=>{ try { process.stdout.write(process.argv[1] + String.fromCharCode(10)); } catch (e) {} n+=1; if (n>=6) clearInterval(timer); }, 25); setTimeout(()=>process.exit(0), 500);", line], {
-        detached: true,
-        stdio: "inherit",
+      // Start the drain clock only after the helper is ready; on busy CI a cold
+      // Node process can take longer to launch than the entire post-exit window.
+      const kid = spawn(process.execPath, ["-e", "process.on('SIGHUP',()=>{}); process.once('disconnect',()=>setTimeout(()=>process.stdout.write(process.argv[1]+String.fromCharCode(10),()=>process.exit(0)),25)); process.send('ready');", line], {
+        detached: true, stdio: ["inherit", "inherit", "inherit", "ipc"],
       });
-      kid.unref();
       marks.grandchild = kid.pid || 0;
       dump();
-      setTimeout(() => process.exit(0), 15);
+      kid.once("message", () => process.exit(0));
       return;
     }
     if (scenario === "group-exit-cancel" || scenario === "group-exit-ok") {

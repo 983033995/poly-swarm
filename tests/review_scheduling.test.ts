@@ -617,7 +617,10 @@ describe("review scheduling & delivery protocol gating", () => {
       text: "[update] @rev should I split this module?",
     });
     assert.deepEqual(update1.woken, ["rev"]);
-    await waitForCondition(() => revCap.length === 1);
+    // A busy verifier intentionally ignores ordinary updates; finish the
+    // advisory turn before sending the second, independent update.
+    await waitForCondition(() => revCap.length === 1 && !db.getPendingDispatch(swarm.id, "rev")
+      && db.getWorker(swarm.id, "rev")?.state === "waiting");
 
     // Even if author committed and submitted c1, an [update] turn trying to output [review_pass] cannot apply!
     const c1 = await commitInAuthor(author, "u.ts", "export const u = 1;\n", "commit u");
