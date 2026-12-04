@@ -24,6 +24,7 @@ import {
 import { runGit } from "../src/core/worktree.js";
 import { startDashboardHttpServer } from "../src/server/http.js";
 import type { BackendId, BoardMessage, WorkerRecord } from "../src/shared/types.js";
+import { renderGlobalStaff } from "../src/ui/views_global.js";
 
 const tmpDirs: string[] = [];
 
@@ -2450,6 +2451,263 @@ describe("reviewed_change team task contract and projection", () => {
       );
       assert.equal(writePlan.primary?.staff_id, "writer-codex");
       assert.equal(writePlan.reviewer?.staff_id, "verifier-agy");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("aligns previewTeamFlow, default review_slots, canvas snapshot, planStaffSchedule, actual dispatch, and read tasks across project and session verifier<->researcher overrides", async () => {
+    const { db, engine } = makeEngine({
+      backends: Object.fromEntries(
+        ["claude-code", "cursor", "opencode", "qoder", "trae", "codebuddy"].map((id) => [id, { enabled: false }]),
+      ),
+      requireIndependentReviewForMerge: false,
+    });
+    try {
+      const repoGlobal = await initRepo();
+      const repoProject = await initRepo();
+      const repoRevProject = await initRepo();
+      const repoUnscoped = await initRepo();
+      for (const backend of ["codex", "grok"] as const) {
+        installFakeAdapter(engine, backend);
+        db.upsertCompany({ id: `fixture-${backend}`, backend, name: backend });
+      }
+      await engine.refreshBackends();
+
+      // Staff with role="worker", identity_id="verifier": effective role follows active policy's verifier.base_role.
+      const roster = [
+        {
+          id: "writer-codex",
+          name: "writer-codex",
+          backend: "codex" as const,
+          company_id: "fixture-codex",
+          model: "gpt-6.2-sol",
+          effort: "high",
+          role: "author" as const,
+          identity_id: "impl",
+          capability: "author" as const,
+        },
+        {
+          id: "scoped-seat",
+          name: "scoped-seat",
+          backend: "grok" as const,
+          company_id: "fixture-grok",
+          model: "grok-4.7",
+          effort: "xhigh",
+          role: "worker" as const,
+          identity_id: "verifier",
+          capability: "verifier" as const,
+        },
+      ];
+      db.setAppKv("staff_roster", roster);
+
+      const sessionSwarm = await engine.createSwarm({
+        title: "Session override swarm",
+        repo_root: repoGlobal,
+        base_branch: "main",
+      });
+
+      // Baseline (global verifier.base_role = "verifier"): default review_slots, preview, canvas, and write schedule all pass.
+      const baseFlow = engine.getTeamFlowProfile();
+      assert.deepEqual(baseFlow.modes.balanced.review_slots.map((s) => s.staff_id), ["scoped-seat"]);
+      assert.equal(engine.previewTeamFlow("balanced").gate_ok, true);
+      const baseWrite = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Baseline write", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoGlobal },
+      );
+      assert.equal(baseWrite.reviewer?.staff_id, "scoped-seat");
+
+      // Save explicit Team Flow with scoped-seat in review_slots[0].
+      engine.saveTeamFlowProfile({
+        enabled: true,
+        active_mode: "balanced",
+        modes: {
+          ...baseFlow.modes,
+          balanced: {
+            ...baseFlow.modes.balanced,
+            execute_slots: [{ staff_id: "writer-codex", backend: "codex", company_id: "fixture-codex", model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [{ staff_id: "scoped-seat", backend: "grok", company_id: "fixture-grok", model: "grok-4.7", effort: "xhigh" }],
+          },
+        },
+        expected_revision: 0,
+      });
+
+      // Direction 1A: Project policy overrides verifier -> researcher.
+      await engine.updateDispatchPolicy({
+        scope: "project",
+        repo_root: repoProject,
+        patch: { identities: { verifier: { base_role: "researcher" } } },
+      });
+
+      // Global remains valid, while project context rejects formal review and keeps ordinary research.
+      assert.equal(engine.previewTeamFlow("balanced").gate_ok, true);
+      const projPreview = engine.previewTeamFlow("balanced", { repoRoot: repoProject });
+      assert.equal(projPreview.gate_ok, false);
+      assert.match(projPreview.gate_reason, /researcher/i);
+      assert.deepEqual(
+        engine.resetTeamFlowProfile(1, { repoRoot: repoProject }).modes.balanced.review_slots.map((s) => s.staff_id),
+        [],
+      );
+      // Restore saved slot for dispatch & canvas checks under project override.
+      engine.saveTeamFlowProfile({
+        enabled: true,
+        active_mode: "balanced",
+        modes: {
+          ...baseFlow.modes,
+          balanced: {
+            ...baseFlow.modes.balanced,
+            execute_slots: [{ staff_id: "writer-codex", backend: "codex", company_id: "fixture-codex", model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [{ staff_id: "scoped-seat", backend: "grok", company_id: "fixture-grok", model: "grok-4.7", effort: "xhigh" }],
+          },
+        },
+        expected_revision: 2,
+      });
+
+      const projWritePlan = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Project write", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoProject },
+      );
+      assert.equal(projWritePlan.primary, null);
+      assert.equal(projWritePlan.reviewer, null);
+      assert.ok(projWritePlan.excluded.some((e) => e.staff_id === "scoped-seat"));
+
+      const projDispatchBlocked = await engine.dispatchStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Project write dispatch", task: "write", strategy: "auto", risk: "normal", request_id: "req-proj-block" }),
+        { repoRoot: repoProject },
+      );
+      assert.equal(projDispatchBlocked.status, "failed");
+      assert.equal(projDispatchBlocked.plan.reviewer, null);
+
+      const projReadPlan = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Project research", task: "read", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoProject },
+      );
+      assert.equal(projReadPlan.primary?.staff_id, "scoped-seat");
+      assert.equal(projReadPlan.reviewer, null);
+
+      const projSnap = await engine.getDashboardSnapshot(null, { surface: "global", repoRoot: repoProject });
+      assert.equal(projSnap.dispatch_policy?.identities.verifier?.base_role, "researcher");
+      const projCanvasHtml = renderGlobalStaff(projSnap, {}, "all", "", false);
+      assert.equal(projCanvasHtml.includes("✓ 异厂商门禁"), false);
+      assert.ok(projCanvasHtml.includes("⚠ 非正式审校席"));
+      assert.ok(projCanvasHtml.includes("只读 · 调研席"));
+
+      // Direction 1B: Session policy overrides verifier -> researcher.
+      await engine.updateDispatchPolicy({
+        scope: "session",
+        swarm_id: sessionSwarm.id,
+        patch: { identities: { verifier: { base_role: "researcher" } } },
+      });
+
+      const sessPreview = engine.previewTeamFlow("balanced", { swarmId: sessionSwarm.id });
+      assert.equal(sessPreview.gate_ok, false);
+      assert.match(sessPreview.gate_reason, /researcher/i);
+
+      const sessWritePlan = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Session write", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { swarmId: sessionSwarm.id, repoRoot: repoGlobal },
+      );
+      assert.equal(sessWritePlan.primary, null);
+      assert.equal(sessWritePlan.reviewer, null);
+
+      const sessReadPlan = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Session research", task: "read", strategy: "auto", risk: "normal", preview: true }),
+        { swarmId: sessionSwarm.id, repoRoot: repoGlobal },
+      );
+      assert.equal(sessReadPlan.primary?.staff_id, "scoped-seat");
+
+      const sessSnap = await engine.getDashboardSnapshot(sessionSwarm.id, { surface: "global" });
+      const sessCanvasHtml = renderGlobalStaff(sessSnap, {}, "all", "", false);
+      assert.equal(sessCanvasHtml.includes("✓ 异厂商门禁"), false);
+      assert.ok(sessCanvasHtml.includes("⚠ 非正式审校席"));
+      assert.ok(sessCanvasHtml.includes("只读 · 调研席"));
+
+      // Direction 2 (Reverse override): Global overrides verifier -> researcher, while project & session override back to verifier.
+      db.deleteAppKv("team_flow_profile_v1");
+      await engine.updateDispatchPolicy({
+        scope: "global_ui",
+        patch: { identities: { verifier: { base_role: "researcher" } } },
+      });
+
+      // Global context now blocks scoped-seat from default review_slots, preview, and write schedule, keeping read.
+      assert.deepEqual(engine.getTeamFlowProfile().modes.balanced.review_slots, []);
+      assert.equal(engine.previewTeamFlow("balanced").gate_ok, false);
+      const globalBlockedWrite = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Global write", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoUnscoped },
+      );
+      assert.equal(globalBlockedWrite.primary, null);
+      assert.equal(globalBlockedWrite.reviewer, null);
+      const globalRead = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Global read", task: "read", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoUnscoped },
+      );
+      assert.equal(globalRead.primary?.staff_id, "scoped-seat");
+
+      // Project reverse override: verifier -> verifier.
+      await engine.updateDispatchPolicy({
+        scope: "project",
+        repo_root: repoRevProject,
+        patch: { identities: { verifier: { base_role: "verifier" } } },
+      });
+      assert.deepEqual(
+        engine.getTeamFlowProfile({ repoRoot: repoRevProject }).modes.balanced.review_slots.map((s) => s.staff_id),
+        ["scoped-seat"],
+      );
+      assert.equal(engine.previewTeamFlow("balanced", { repoRoot: repoRevProject }).gate_ok, true);
+      const projRevWrite = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Project reverse write", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot: repoRevProject },
+      );
+      assert.equal(projRevWrite.primary?.staff_id, "writer-codex");
+      assert.equal(projRevWrite.reviewer?.staff_id, "scoped-seat");
+      assert.equal(projRevWrite.reviewer?.role, "verifier");
+
+      const projRevDispatch = await engine.dispatchStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Project reverse dispatch", task: "write", strategy: "auto", risk: "normal", request_id: "req-proj-rev-ok" }),
+        { repoRoot: repoRevProject },
+      );
+      assert.equal(projRevDispatch.status, "dispatched");
+      assert.equal(projRevDispatch.plan.reviewer?.staff_id, "scoped-seat");
+      assert.equal(projRevDispatch.plan.reviewer?.role, "verifier");
+
+      const projRevSnap = await engine.getDashboardSnapshot(null, { surface: "global", repoRoot: repoRevProject });
+      const projRevCanvas = renderGlobalStaff(projRevSnap, {}, "all", "", false);
+      assert.ok(projRevCanvas.includes("✓ 异厂商门禁"));
+      assert.ok(projRevCanvas.includes("✓ 可正式审校"));
+
+      // Session reverse override: verifier -> verifier on unscoped repo.
+      const revSwarm = await engine.createSwarm({
+        title: "Session reverse verifier swarm",
+        repo_root: repoUnscoped,
+        base_branch: "main",
+      });
+      await engine.updateDispatchPolicy({
+        scope: "session",
+        swarm_id: revSwarm.id,
+        patch: { identities: { verifier: { base_role: "verifier" } } },
+      });
+      assert.deepEqual(
+        engine.getTeamFlowProfile({ swarmId: revSwarm.id }).modes.balanced.review_slots.map((s) => s.staff_id),
+        ["scoped-seat"],
+      );
+      assert.equal(engine.previewTeamFlow("balanced", { swarmId: revSwarm.id }).gate_ok, true);
+      const sessRevWrite = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Session reverse write", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { swarmId: revSwarm.id, repoRoot: repoUnscoped },
+      );
+      assert.equal(sessRevWrite.primary?.staff_id, "writer-codex");
+      assert.equal(sessRevWrite.reviewer?.staff_id, "scoped-seat");
+      const sessRevRead = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Session reverse read", task: "read", strategy: "auto", risk: "normal", preview: true }),
+        { swarmId: revSwarm.id, repoRoot: repoUnscoped },
+      );
+      assert.equal(sessRevRead.primary?.staff_id, "scoped-seat");
+      const sessRevSnap = await engine.getDashboardSnapshot(revSwarm.id, { surface: "global" });
+      const sessRevCanvas = renderGlobalStaff(sessRevSnap, {}, "all", "", false);
+      assert.ok(sessRevCanvas.includes("✓ 异厂商门禁"));
+      assert.ok(sessRevCanvas.includes("✓ 可正式审校"));
     } finally {
       engine.shutdown();
       db.close();

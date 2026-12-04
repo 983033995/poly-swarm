@@ -43,6 +43,7 @@ import {
   buildDefaultTeamFlowProfile,
   detectHostContext,
   isFormalReviewerRole,
+  isStrictReadonlyBackendFromHealth,
   matchesTeamFlowSlot,
   resolveCouncilParticipants,
   resolveStaffEffectiveRole,
@@ -322,7 +323,7 @@ export function renderCompanyRegistry(
         : companyStatusMeta(entry.status);
       const isSelected = Boolean(agyMatch && selectedAgyCompanyId === entry.id);
       const cooling = (entry.cooldown_until ?? 0) > now;
-      const readonlyOk = healthMap.get(entry.backend)?.supports_strict_readonly === 1 && entry.backend !== "opencode";
+      const readonlyOk = isStrictReadonlyBackendFromHealth(entry.backend, healthMap.get(entry.backend), snap.custom_agents);
       const modelHint = (entry.default_model ?? "").toLowerCase();
       const freeTier =
         modelHint.includes("flash") ||
@@ -1279,7 +1280,7 @@ export function renderGlobalStaff(
   const performanceByStaff = new Map((snap.staff_performance ?? []).map((entry) => [entry.staff_id, entry]));
 
   const isStrictReadonlyBackend = (backend: RealBackendId) =>
-    health.get(backend)?.supports_strict_readonly === 1 && backend !== "opencode";
+    isStrictReadonlyBackendFromHealth(backend, health.get(backend), snap.custom_agents);
   const effectiveRoleOf = (member: StaffRosterMember) =>
     resolveStaffEffectiveRole(member, snap.dispatch_policy?.identities);
   const isMemberStrictReadonly = (member: StaffRosterMember) => {
@@ -1665,7 +1666,7 @@ export function renderGlobalStaff(
                 <div class="staff-pedestal-foot">
                   ${member.bio ? `<p class="staff-card-bio">${esc(member.bio)}</p>` : ""}
                   <div class="pill-row">
-                    <span class="badge">${esc(member.role)}</span>
+                    <span class="badge">${esc(effRole)}</span>
                     ${member.effort ? `<span class="badge">${esc(member.effort)}</span>` : ""}
                     ${isEconomyHint(member) ? `<span class="badge badge-free">$0 / ${words("经济", "Economy")}</span>` : ""}
                     ${spend?.priced_turns ? `<span class="badge badge-ok" title="${words("供应商/公司总成本（非该员工）", "Provider/company total cost (not this employee)")}">${esc(usd(spend.known_cost_usd))}</span>` : ""}
@@ -2413,7 +2414,7 @@ export function renderGlobalRules(snap: DashboardSnapshot, state: RuleViewState)
   const isReadOnlyHistory = state.historyBrowsingMode;
   const policy = snap.dispatch_policy ?? null;
 
-  const hasProject = Boolean(snap.swarm?.repo_root);
+  const hasProject = Boolean(snap.swarm?.repo_root || policy?.layers.some((l) => l.layer === "project" && l.path));
   const hasSession = Boolean(snap.swarm?.id);
   let activeScope = state.policyEditScope;
   if (activeScope === "project" && !hasProject) activeScope = "global_ui";

@@ -79,8 +79,10 @@ import { isStaffAvatarId } from "../shared/avatars.js";
 import { areRoleSkillPaths, MAX_ROLE_SKILLS } from "../shared/role_skills.js";
 import {
   buildDefaultTeamFlowProfile,
+  defaultBackendSupportsStrictReadonly,
   detectHostContext,
   isFormalReviewerRole,
+  isStrictReadonlyBackendFromHealth,
   matchesTeamFlowSlot,
   normalizeTeamFlowProfile,
   resolveCouncilParticipants,
@@ -251,6 +253,8 @@ export const TEAM_FLOW_REQUEST = z.strictObject({
     })
     .optional(),
   expected_revision: z.number().int().min(0).optional(),
+  swarm_id: z.string().trim().min(1).max(120).nullable().optional(),
+  repo_root: z.string().trim().min(1).max(4096).nullable().optional(),
   action_token: z.string().optional(),
 });
 export const AGY_COMPANY_REQUEST = z.object({
@@ -1997,8 +2001,9 @@ export class PolySwarmEngine extends EventEmitter {
   }
 
   private defaultStaffAssignment(staff: StaffRosterMember, policy: ResolvedDispatchPolicy) {
-    const template = staff.identity_id ? policy.identities[staff.identity_id] : null;
-    const identity = template?.enabled ? staff.identity_id ?? undefined : undefined;
+    const identityId = staff.identity_id?.trim() || undefined;
+    const template = identityId ? policy.identities[identityId] : null;
+    const identity = template?.enabled ? identityId : undefined;
     const role = identity && template && READONLY_BUILTIN_IDENTITIES.has(identity) && !isReadonlyRole(staff.role)
       ? isReadonlyRole(template.base_role) ? template.base_role : "verifier" : staff.role;
     return { identity, role };
@@ -2084,7 +2089,7 @@ export class PolySwarmEngine extends EventEmitter {
       profiles,
       (reviewer, author) => this.isIndependentReviewer(reviewer, author),
       excluded,
-      this.getTeamFlowProfile(),
+      this.getTeamFlowProfile(target),
     );
     if (!plan.primary && unbound) {
       plan.reasons.splice(-1, 0, request.task === "write"
@@ -7748,23 +7753,33 @@ export class PolySwarmEngine extends EventEmitter {
     });
   }
 
-  getTeamFlowProfile(): TeamFlowProfile {
+  getTeamFlowProfile(target?: {
+    swarmId?: string | null;
+    repoRoot?: string | null;
+  }): TeamFlowProfile {
     const roster = this.getStaffRoster();
-    const policy = this.resolvePolicy();
+    const policy = this.resolvePolicy(target);
     const stored = this.db.getTeamFlowProfile();
     if (!stored) return buildDefaultTeamFlowProfile(roster, policy.identities);
     return normalizeTeamFlowProfile(stored, roster, policy.identities);
   }
 
-  saveTeamFlowProfile(input: {
-    enabled?: boolean;
-    active_mode?: TeamFlowMode;
-    modes?: Partial<Record<TeamFlowMode, TeamFlowModeConfig>>;
-    expected_revision?: number;
-  }): TeamFlowProfile {
+  saveTeamFlowProfile(
+    input: {
+      enabled?: boolean;
+      active_mode?: TeamFlowMode;
+      modes?: Partial<Record<TeamFlowMode, TeamFlowModeConfig>>;
+      expected_revision?: number;
+    },
+    target?: {
+      swarmId?: string | null;
+      repoRoot?: string | null;
+    },
+  ): TeamFlowProfile {
     return this.db.talentTransaction(() => {
       const roster = this.getStaffRoster();
-      const base = this.getTeamFlowProfile();
+      const policy = this.resolvePolicy(target);
+      const base = this.getTeamFlowProfile(target);
       const merged: TeamFlowProfile = {
         ...base,
         enabled: input.enabled ?? base.enabled,
@@ -7775,22 +7790,39 @@ export class PolySwarmEngine extends EventEmitter {
           rigorous: input.modes?.rigorous ?? base.modes.rigorous,
         },
       };
-      return this.db.saveTeamFlowProfile(merged, input.expected_revision, roster);
+      return this.db.saveTeamFlowProfile(merged, input.expected_revision, roster, policy.identities);
     });
   }
 
-  resetTeamFlowProfile(expectedRevision?: number): TeamFlowProfile {
+  resetTeamFlowProfile(
+    expectedRevision?: number,
+    target?: {
+      swarmId?: string | null;
+      repoRoot?: string | null;
+    },
+  ): TeamFlowProfile {
     return this.db.talentTransaction(() => {
       const roster = this.getStaffRoster();
-      const policy = this.resolvePolicy();
+      const policy = this.resolvePolicy(target);
       const defaults = buildDefaultTeamFlowProfile(roster, policy.identities);
-      return this.db.saveTeamFlowProfile(defaults, expectedRevision, roster);
+      return this.db.saveTeamFlowProfile(defaults, expectedRevision, roster, policy.identities);
     });
   }
 
   previewTeamFlow(
     mode?: TeamFlowMode,
-    hostOrOpts?: HostContext | { clientName?: string | null; transport?: "mcp" | "http" },
+    hostOrOpts?:
+      | HostContext
+      | {
+          clientName?: string | null;
+          transport?: "mcp" | "http";
+          swarmId?: string | null;
+          repoRoot?: string | null;
+        },
+    target?: {
+      swarmId?: string | null;
+      repoRoot?: string | null;
+    },
   ): {
     team_flow: TeamFlowProfile;
     mode: TeamFlowMode;
@@ -7801,14 +7833,19 @@ export class PolySwarmEngine extends EventEmitter {
     gate_ok: boolean;
     gate_reason: string;
   } {
-    const profile = this.getTeamFlowProfile();
+    const resolvedTarget =
+      target ??
+      (hostOrOpts && !("host" in hostOrOpts) && (hostOrOpts.swarmId || hostOrOpts.repoRoot)
+        ? { swarmId: hostOrOpts.swarmId ?? null, repoRoot: hostOrOpts.repoRoot ?? null }
+        : undefined);
+    const profile = this.getTeamFlowProfile(resolvedTarget);
     const activeMode = mode ?? profile.active_mode;
     const modeConfig = profile.modes[activeMode];
     const hostContext =
       hostOrOpts && "host" in hostOrOpts ? hostOrOpts : this.resolveHostContext(hostOrOpts);
     const roster = this.getStaffRoster();
     const rosterById = new Map(roster.map((m) => [m.id, m]));
-    const policy = this.resolvePolicy();
+    const policy = this.resolvePolicy(resolvedTarget);
     const candidates = roster.map(rosterMemberToCouncilCandidate);
     const healthMap = new Map(this.db.listBackendHealth().map((b) => [b.backend, b]));
 
@@ -7854,16 +7891,14 @@ export class PolySwarmEngine extends EventEmitter {
       }
       return null;
     };
-    const isStrictReadonlyBackend = (backend: RealBackendId): boolean => {
-      if (backend === "opencode") return false;
-      const health = healthMap.get(backend);
-      if (health) return health.supports_strict_readonly === 1;
-      try {
-        return this.registry.get(backend).capabilities.supportsStrictReadonly;
-      } catch {
-        return false;
-      }
-    };
+    const isStrictReadonlyBackend = (backend: RealBackendId): boolean =>
+      isStrictReadonlyBackendFromHealth(backend, healthMap.get(backend), undefined, (id) => {
+        try {
+          return this.registry.get(id).capabilities.supportsStrictReadonly;
+        } catch {
+          return defaultBackendSupportsStrictReadonly(id, listCustomAgentSpecs(this.config.configPath));
+        }
+      });
     const isExecEligible = (cand: CouncilSeatCandidate | null) => {
       const member = cand ? rosterById.get(cand.staff_id) : undefined;
       const role = effectiveRoleOf(cand);
@@ -8928,16 +8963,17 @@ export class PolySwarmEngine extends EventEmitter {
     }));
     const backendConfigs = this.getBackendConfigs();
     const staffRoster = this.getStaffRoster();
-    const teamFlow = this.getTeamFlowProfile();
+    const policyTarget = {
+      swarmId: swarm?.id ?? null,
+      repoRoot: swarm?.repo_root ?? opts?.repoRoot ?? null,
+    };
+    const teamFlow = this.getTeamFlowProfile(policyTarget);
     const hostContext = opts?.hostContext ?? this.resolveHostContext({
       clientName: opts?.clientName,
       transport: opts?.transport ?? "http",
     });
     const uiFocus = this.getUiFocus(focusScopeId);
-    const dispatchPolicy = this.resolvePolicy({
-      swarmId: swarm?.id ?? null,
-      repoRoot: swarm?.repo_root ?? null,
-    });
+    const dispatchPolicy = this.resolvePolicy(policyTarget);
     let lifecycle: SwarmLifecycleContext | null = null;
     if (swarm) {
       this.ensureSwarmBackfilled(swarm);

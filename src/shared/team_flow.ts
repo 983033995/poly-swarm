@@ -20,6 +20,31 @@ const BUILTIN_REAL_BACKENDS = new Set<BuiltinRealBackendId>([
   "agy", "claude-code", "codex", "cursor", "grok", "opencode", "qoder", "codebuddy", "trae",
 ]);
 
+const NON_STRICT_READONLY_BACKENDS = new Set<string>(["opencode", "claude-code"]);
+
+export function defaultBackendSupportsStrictReadonly(
+  backend: RealBackendId,
+  customAgents?: readonly { id: string; supports_strict_readonly?: boolean }[],
+): boolean {
+  if (NON_STRICT_READONLY_BACKENDS.has(backend)) return false;
+  if (backend.startsWith("custom:")) {
+    return customAgents?.find((item) => item.id === backend)?.supports_strict_readonly === true;
+  }
+  return BUILTIN_REAL_BACKENDS.has(backend as BuiltinRealBackendId);
+}
+
+export function isStrictReadonlyBackendFromHealth(
+  backend: RealBackendId,
+  health?: { supports_strict_readonly?: number | null } | null,
+  customAgents?: readonly { id: string; supports_strict_readonly?: boolean }[],
+  registryCheck?: (id: RealBackendId) => boolean,
+): boolean {
+  if (backend === "opencode") return false;
+  if (health) return health.supports_strict_readonly === 1;
+  if (registryCheck) return registryCheck(backend);
+  return defaultBackendSupportsStrictReadonly(backend, customAgents);
+}
+
 function isRealBackendId(value: string): value is RealBackendId {
   return BUILTIN_REAL_BACKENDS.has(value as BuiltinRealBackendId) || /^custom:[a-z0-9][a-z0-9_-]{0,63}$/.test(value);
 }

@@ -756,7 +756,7 @@ function computeRenderDigest(): string {
       state.selectedArchiveConvId, state.archiveUnassignedOpen, state.archiveRenamingConvId,
       state.globalTab === "history" ? snap.conversation_archives : null,
       state.policyEditScope, state.expandedIdentityId ?? "", state.newIdentityOpen, state.savingPolicy,
-      state.advancedRulesOpen ? [policySig, snap.dispatch_policy, state.selectedSwarmId ?? "", snap.swarm?.id ?? ""] : null,
+      policySig, snap.dispatch_policy, state.selectedSwarmId ?? "", snap.swarm?.id ?? "", snap.swarm?.repo_root ?? "",
       state.modelsLoading, state.modelsLoaded, state.backendModels,
       state.savingAllConfigs, state.savingBackends.size, draftsSig,
       backendsSig, snap.backend_configs ?? {},
@@ -1180,9 +1180,7 @@ const pollScheduler = createPollScheduler<{
     const request = ++dashboardRequest;
     const scope =
       surf === "global" &&
-      state.advancedRulesOpen &&
       state.globalTab === "hr" &&
-      state.policyEditScope !== "global_ui" &&
       state.selectedSwarmId;
     const target = dashboardTarget({
       surface: surf,
@@ -1195,7 +1193,6 @@ const pollScheduler = createPollScheduler<{
     if (scope) {
       target.args.swarm_id = scope;
       delete target.args.conversation_id;
-      delete target.args.repo_root;
     }
     const query = new URLSearchParams(
       Object.entries(target.args).map(([k, v]) => [k, typeof v === "boolean" ? (v ? "1" : "0") : v]),
@@ -1888,7 +1885,7 @@ async function savePolicyUpdate(params: {
       {
         scope: params.scope,
         ...(snap?.swarm?.id ? { swarm_id: snap.swarm.id } : {}),
-        ...(snap?.swarm?.repo_root ? { repo_root: snap.swarm.repo_root } : {}),
+        ...(snap?.swarm?.repo_root || state.repoRoot ? { repo_root: snap?.swarm?.repo_root ?? state.repoRoot } : {}),
         surface: surf,
         ...(params.patch !== undefined ? { patch: params.patch } : {}),
         ...(params.reset ? { reset: true } : {}),
@@ -3770,10 +3767,17 @@ async function persistTeamFlow(payload: Record<string, unknown>, toastMsg?: stri
   state.teamFlowSaving = true;
   render();
   try {
-    const body = { ...payload, action_token: state.snapshot.ui_action_token };
+    const swarmId = state.snapshot?.swarm?.id ?? state.selectedSwarmId;
+    const repoRoot = state.snapshot?.swarm?.repo_root ?? state.repoRoot;
+    const requestPayload = {
+      ...payload,
+      ...(swarmId ? { swarm_id: swarmId } : {}),
+      ...(repoRoot ? { repo_root: repoRoot } : {}),
+    };
+    const body = { ...requestPayload, action_token: state.snapshot.ui_action_token };
     const res = await callBackendTool<{ team_flow: TeamFlowProfile; host_context?: HostContext }>(
       "app_team_flow",
-      payload,
+      requestPayload,
       { method: "POST", url: "/api/team-flow", body },
     );
     if (state.snapshot && res.team_flow) {

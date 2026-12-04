@@ -1603,6 +1603,7 @@ export class PolySwarmDB {
     profile: Omit<TeamFlowProfile, "revision" | "updated_at"> | TeamFlowProfile,
     expectedRevision?: number,
     fallbackRoster: readonly StaffRosterMember[] = [],
+    identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
   ): TeamFlowProfile {
     return this.talentTransaction(() => {
       const existingRaw = readKv(this.talent, TEAM_FLOW_PROFILE_KV_KEY);
@@ -1613,7 +1614,7 @@ export class PolySwarmDB {
       if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
         throw new TeamFlowRevisionConflictError(expectedRevision, currentRevision);
       }
-      const normalized = normalizeTeamFlowProfile(profile, fallbackRoster);
+      const normalized = normalizeTeamFlowProfile(profile, fallbackRoster, identities);
       const next: TeamFlowProfile = {
         ...normalized,
         version: 1,
