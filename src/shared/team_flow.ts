@@ -401,4 +401,3 @@ export function detectHostContext(opts?: {
     client_name: clientName,
   };
 }
-

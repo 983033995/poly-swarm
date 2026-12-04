@@ -904,6 +904,7 @@ export function createPolySwarmMcpServer(
           "attach",
           "reopen",
           "new_wave",
+          "preview_council",
           "freeze_plan",
           "get_plan",
         ]),
@@ -956,6 +957,7 @@ export function createPolySwarmMcpServer(
           .optional(),
         ...FINISH_ACTION_OPTIONS.shape,
         replaced_by: z.string().optional().describe("For supersede, the worker name taking over this seat."),
+        mode: z.enum(["economy", "balanced", "rigorous"]).optional().describe("Routing tier for preview_council (defaults to the saved active tier)."),
         request_id: z.string().optional().describe("Idempotency key for freeze_plan."),
         acceptance: z.array(z.string()).optional().describe("Acceptance criteria for freeze_plan."),
         host_vendor_family: z.string().nullable().optional(),
@@ -1001,7 +1003,7 @@ export function createPolySwarmMcpServer(
             const performance = new Map(engine.db.listStaffPerformance().map((entry) => [entry.staff_id, entry]));
             const staff = engine.getStaffRoster().filter((entry) => entry.enabled).map((entry) => ({
               id: entry.id, name: entry.name, backend: entry.backend, model: entry.model, role: entry.role,
-              company_id: entry.company_id ?? entry.backend,
+              company_id: entry.company_id ?? null,
               performance: performance.get(entry.id) ?? null,
             }));
             return okJson("Enabled Talent Park employees. Dispatch with staff_id to use their configured seat. Performance counts observed turns in this service only, not review or task success.", { staff });
@@ -1286,6 +1288,15 @@ export function createPolySwarmMcpServer(
             );
             return okJson(`Discarded unmerged deliverable for @${args.name}.`, {
               deliverable: deliverable as unknown as Record<string, unknown> | null,
+            });
+          }
+
+          case "preview_council": {
+            const { team_flow, mode, council } = engine.previewTeamFlow(args.mode, {
+              clientName: detectedClientName(), transport: "mcp",
+            });
+            return okJson("Council seat preview only; no workers started.", {
+              routing_enabled: team_flow.enabled, mode, council,
             });
           }
 

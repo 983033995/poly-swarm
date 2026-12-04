@@ -698,6 +698,17 @@ if (process.argv[2] === "app-server") {
       const novaId = staffAdded.structuredContent?.staff_roster?.find((m) => m.name === "Nova")?.id;
       assert.ok(novaId);
 
+      const modelRoster = await client.request("tools/call", {
+        name: "poly_swarm", arguments: { action: "staff" },
+      }) as { structuredContent: { staff: Array<{ id: string; company_id: string | null }> } };
+      assert.equal(modelRoster.structuredContent.staff.find((s) => s.id === novaId)?.company_id, null);
+      const council = await client.request("tools/call", {
+        name: "poly_swarm", arguments: { action: "preview_council", mode: "rigorous" },
+      }) as { structuredContent: { mode: string; routing_enabled: boolean; council: { enabled: boolean } } };
+      assert.equal(council.structuredContent.mode, "rigorous");
+      assert.equal(council.structuredContent.routing_enabled, false);
+      assert.equal(council.structuredContent.council.enabled, true);
+
       const staffDeleted = (await client.request("tools/call", {
         name: "app_staff_roster",
         arguments: { op: "delete", id: novaId },
