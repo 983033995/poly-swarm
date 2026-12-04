@@ -19,6 +19,8 @@ rtk node scripts/task-timing-report.mjs --db /path/to/poly-swarm.db --json
 
 脚本按每个有派发边的 swarm 计算从首次协调者派发到已关闭 swarm 的最后一个 `done`、`review_pass` 或 `merged` 事件的墙钟时间；运行中的 swarm 即使某个 worker 已发 `[done]` 仍保持开放，已关闭但缺少末端事件时才使用 `swarms.updated_at`。turn 执行时间按数据库记录的 `duration_ms` 求和；同时报告 turn 时间窗并集和墙钟中未落在任何 turn 活动窗内的时间。审校执行时间是其中 verifier/reviewer turn 的求和，仍可能与作者执行重叠。
 
+有原始派单消息时，以消息时间为起点，派发边只用于确认发生过派发；边可能在首轮启动后才入账。缺原始消息的旧记录才回退到边的时间。
+
 审校统计按证据分层：`worker_delivery_reviews` 中 `applied_to_state=1`、非 `backfill`、reviewer 独立角色、同一个已完成只读 turn、board verdict 与审查 SHA 相符的记录，才计入已应用的独立正式审校。没有应用账本但能从只读 verifier turn、审校员到作者的绑定关系和完整 SHA 复核的历史消息，会单独报告；它可以证明有独立审校活动，不能证明历史状态门禁已结算。其余 `review_pass` / `review_fail` 只算未核实标记，因此协调者手工审查不会冒充正式审校。
 
 跨 SHA 的同一缺陷只按审校正文中显式、非缩进、非引用的一行 `Finding-ID: <id>` 识别；围栏代码块（反引号或 `~~~`）里的文字会忽略。ID 格式遵循实时解析规则：以字母开头，后跟 2–63 个字母、数字、点、下划线、斜线或连字符。只统计同一作者下的已应用正式 `review_fail` 中同一标识出现在至少两个不同完整 SHA 的情况，避免不同作者碰巧使用相同 ID 被误算为复发。旧记录没有稳定 ID 时脚本会报告证据覆盖缺失，不根据相似描述猜测“同一缺陷”。

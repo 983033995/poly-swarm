@@ -595,6 +595,7 @@ export interface WorkerSummary extends WorkerRecord {
   channels: string[];
   latest_turn: TurnRecord | null;
   latest_event: WorkerEvent | null;
+  pending_dispatch_seq?: number | null;
   usage: UsageAggregate;
   pending_approval_count?: number;
   takeover?: TerminalTakeoverInfo;
@@ -1246,6 +1247,82 @@ export interface TeamTaskProjection {
   };
 }
 
+export type TeamFlowMode = "economy" | "balanced" | "rigorous";
+
+export type CouncilMode = "host_plus_one" | "dual_external";
+
+export interface TeamFlowSlotRef {
+  staff_id?: string | null;
+  backend: RealBackendId;
+  company_id?: string | null;
+  model?: string | null;
+  effort?: string | null;
+}
+
+export interface TeamFlowModeConfig {
+  council_enabled: boolean;
+  council_mode: CouncilMode;
+  council_pool: TeamFlowSlotRef[];
+  execute_slots: TeamFlowSlotRef[];
+  review_slots: TeamFlowSlotRef[];
+}
+
+export interface TeamFlowProfile {
+  version: 1;
+  revision: number;
+  enabled: boolean;
+  active_mode: TeamFlowMode;
+  modes: Record<TeamFlowMode, TeamFlowModeConfig>;
+  updated_at: number;
+}
+
+export type HostClientKind = "antigravity" | "codex" | "workbuddy" | "cursor" | "claude-code" | "http" | "unknown";
+
+export interface HostContext {
+  host: HostClientKind;
+  vendor_family: string | null;
+  client_name?: string | null;
+}
+
+export interface CouncilSeatCandidate {
+  staff_id: string;
+  name: string;
+  backend: RealBackendId;
+  company_id: string | null;
+  role: WorkerRole;
+  capability: CapabilityTag;
+  model: string | null;
+  effort: string | null;
+  vendor_family?: string;
+}
+
+export interface CouncilResolution<T extends CouncilSeatCandidate = CouncilSeatCandidate> {
+  enabled: boolean;
+  mode: CouncilMode;
+  host_participates: boolean;
+  host_context: HostContext;
+  primary_external: T | null;
+  secondary_external: T | null;
+  skipped: Array<{
+    staff_id: string;
+    name: string;
+    vendor_family: string;
+    reason: "same_vendor_as_host" | "duplicate_vendor_family" | "ineligible";
+  }>;
+}
+
+export interface CouncilPlanRecord {
+  swarm_id: string;
+  plan_id: string;
+  revision: number;
+  request_id: string;
+  summary: string;
+  acceptance: string[];
+  host_vendor_family: string | null;
+  council_workers: string[];
+  frozen_at: number;
+}
+
 export interface DashboardSnapshot {
   surface?: "workbench" | "inline" | "global";
   swarm: SwarmRecord | null;
@@ -1292,6 +1369,9 @@ export interface DashboardSnapshot {
   backend_configs: Partial<Record<RealBackendId, BackendConfigEntry>>;
   staff_roster?: StaffRosterMember[];
   staff_performance?: StaffPerformance[];
+  team_flow?: TeamFlowProfile;
+  host_context?: HostContext;
+  council_plan?: CouncilPlanRecord | null;
   dispatch_policy?: ResolvedDispatchPolicy | null;
   dispatch_graph?: DispatchGraph | null;
   active_risks?: ActiveRiskItem[];

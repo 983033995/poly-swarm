@@ -7,7 +7,7 @@
 [![Platform](https://img.shields.io/badge/Platform-macOS%20(primary)-5ba4c9.svg)](docs/technical-reference.md)
 [![MCP Apps](https://img.shields.io/badge/MCP-Apps%20%2B%20ACP-c86432.svg)](docs/technical-reference.md)
 
-[简体中文](README.md) · [Get started](#get-started) · [Supported CLIs](#cli-adapters--strict-readonly-matrix) · [Roadmap (v0.6)](#roadmap-v06) · [Contributing](CONTRIBUTING.md)
+[简体中文](README.md) · [Get started](#get-started) · [Supported CLIs](#cli-adapters--strict-readonly-matrix) · [Team Flow](#team-flow-in-v06) · [Contributing](CONTRIBUTING.md)
 
 ![Poly Swarm workbench with member seats, progress, and activity](docs/media/workbench.png)
 
@@ -88,15 +88,13 @@ Further reading:
 
 ---
 
-## Roadmap (v0.6)
+## Team Flow in v0.6
 
-> Planned for the next milestone ([docs/next-iteration-plan.md](docs/next-iteration-plan.md)); the v0.5 baseline above is available on `main`.
+Open **Talent Park → Team Flow** and drag staff into the Council, execution and independent review stations. When routing is enabled, the scheduler prioritizes those seats for the effective task tier. Turn it off to keep the original scheduling order. Hosts using `--share-talent` share these settings. A write task still requires registered company bindings and an independent strict-readonly verifier.
 
-![Poly Swarm v0.6 Team Flow Architecture Preview](docs/media/talent-orgflow-redesign.png)
+The workbench can queue instructions or interrupt and redirect a running worker. The board can show workspace images, and the delivery panel shows commit SHAs, review blocks and drift.
 
-- **Drag-and-drop Team Flow Canvas**: Consolidate the current HR employee gallery and dispatch sandbox into an editable 3-stage pipeline (**`Council → Implement → Independent Review → Merge`**), letting users drag their CLI badges directly into primary/fallback slots while retaining the existing dark charcoal & 3D avatar identity.
-- **Host-aware Council Deduplication**: Share `talent.db` across hosts while automatically assigning the active chat host to the left Council slot and skipping same-vendor candidates on the right slot.
-- **Group-chat Intervention & Bundle Slimming**: Add queued/interrupt controls for mid-turn `@` interventions, inline image rendering on the board, and bundle reduction to keep `dist/dashboard.html` well under the 2 MiB MCP resource ceiling.
+[Design blueprint](docs/next-iteration-plan.md) · [Real delivery acceptance criteria](docs/review-iteration.md). Local mock tests do not establish real-world timing gains.
 
 ---
 

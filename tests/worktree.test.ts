@@ -12,12 +12,16 @@ import {
 
 const tmpDirs: string[] = [];
 
+async function configureFixtureAuthor(dir: string): Promise<void> {
+  await runGit(dir, ["config", "--local", "user.name", "Poly Test"]);
+  await runGit(dir, ["config", "--local", "user.email", "poly@example.com"]);
+}
+
 async function initTempRepo(): Promise<string> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "poly-wt-"));
   tmpDirs.push(dir);
   await runGit(dir, ["init", "-b", "main"]);
-  await runGit(dir, ["config", "user.name", "Poly Test"]);
-  await runGit(dir, ["config", "user.email", "poly@example.com"]);
+  await configureFixtureAuthor(dir);
   fs.writeFileSync(path.join(dir, "README.md"), "hello\n", "utf8");
   fs.writeFileSync(path.join(dir, "shared.txt"), "line1\n", "utf8");
   await runGit(dir, ["add", "-A"]);
@@ -524,6 +528,7 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const prep = await wm.prepareWorkspace(repo, "sw-clone-gc", "w1", "branch");
+    await configureFixtureAuthor(prep.workspacePath);
     fs.writeFileSync(path.join(prep.workspacePath, "clone.txt"), "clone\n", "utf8");
     await wm.commitAllIfDirty(prep.workspacePath, "clone change");
     const seatHead = await headOid(prep.workspacePath);
@@ -672,6 +677,7 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const prep = await wm.prepareWorkspace(repo, "sw-clone-replay", "w1", "branch");
+    await configureFixtureAuthor(prep.workspacePath);
     fs.writeFileSync(path.join(prep.workspacePath, "c1.txt"), "c1\n", "utf8");
     await wm.commitAllIfDirty(prep.workspacePath, "c1");
     const merged = await wm.mergeWorkerBranch(repo, prep.worktreeBranch!, prep.workspacePath, {
@@ -785,6 +791,7 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const prep = await wm.prepareWorkspace(repo, "sw-clone-lag", "w1", "branch");
+    await configureFixtureAuthor(prep.workspacePath);
     fs.writeFileSync(path.join(prep.workspacePath, "lag.txt"), "lag\n", "utf8");
     await wm.commitAllIfDirty(prep.workspacePath, "lag change");
     const seatHead = await headOid(prep.workspacePath);
@@ -917,6 +924,7 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const prep = await wm.prepareWorkspace(repo, "sw-clone-ref", "w1", "branch");
+    await configureFixtureAuthor(prep.workspacePath);
     fs.writeFileSync(path.join(prep.workspacePath, "ref.txt"), "ref\n", "utf8");
     await wm.commitAllIfDirty(prep.workspacePath, "ref change");
     const seatHead = await headOid(prep.workspacePath);
@@ -951,6 +959,7 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const prep = await wm.prepareWorkspace(repo, "sw-clone-refs", "w1", "branch");
+    await configureFixtureAuthor(prep.workspacePath);
     fs.writeFileSync(path.join(prep.workspacePath, "base.txt"), "base\n", "utf8");
     await wm.commitAllIfDirty(prep.workspacePath, "base change");
     const seatHead = await headOid(prep.workspacePath);
@@ -1099,6 +1108,7 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const prep = await wm.prepareWorkspace(repo, "sw-clone-parent-swap", "w1", "branch");
+    await configureFixtureAuthor(prep.workspacePath);
     fs.writeFileSync(path.join(prep.workspacePath, "clean.txt"), "clean\n", "utf8");
     await wm.commitAllIfDirty(prep.workspacePath, "clean change");
     const seatHead = await headOid(prep.workspacePath);

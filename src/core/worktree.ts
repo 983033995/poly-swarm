@@ -589,7 +589,7 @@ export class WorkspaceManager {
     const [headRes, branch, statusRes] = await Promise.all([
       runGit(dir, ["rev-parse", "HEAD"]).catch(() => null),
       this.getCurrentBranch(dir),
-      runGit(dir, ["status", "--porcelain=v1", "-z", "-uall"]),
+      runGit(dir, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"]),
     ]);
     snap.headSha = headRes?.stdout.trim() || null;
     snap.branch = branch;
@@ -737,7 +737,7 @@ export class WorkspaceManager {
       this.getCurrentBranchResult(dir),
       runGit(dir, ["rev-parse", "--short", "HEAD"]).catch(() => null),
       runGit(dir, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(() => null),
-      runGit(dir, ["status", "--porcelain=v1", "-z", "-uall"]),
+      runGit(dir, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"]),
     ]);
     const rawFull = fullHead?.stdout.trim() || null;
     return {
@@ -1802,7 +1802,7 @@ export class WorkspaceManager {
 
   async commitAllIfDirty(dir: string, message: string): Promise<boolean> {
     if (!(await this.isGitRepo(dir))) return false;
-    const { stdout } = await runGit(dir, ["status", "--porcelain"]);
+    const { stdout } = await runGit(dir, ["--no-optional-locks", "status", "--porcelain"]);
     if (!stdout.trim()) return false;
     await runGit(dir, ["add", "-A"]);
     await runGit(dir, ["commit", "-m", message]);

@@ -5,6 +5,8 @@ import type {
   PendingDispatchRecord,
   StaffRosterMember,
   SwarmRecord,
+  TeamFlowProfile,
+  TeamFlowSlotRef,
   TeamTaskProjection,
   TeamTaskReasonCode,
   TeamTaskTemplate,
@@ -13,6 +15,8 @@ import type {
   WorkerRole,
   WorkspaceMode,
 } from "../shared/types.js";
+import { matchesTeamFlowSlot, resolveCouncilParticipants } from "../shared/team_flow.js";
+export { matchesTeamFlowSlot, resolveCouncilParticipants };
 import type {
   AuthorReviewSlotState,
   FormalReviewBlockRecord,
@@ -562,17 +566,36 @@ function effortTier(effort: string | null) {
   }
 }
 
+function slotRankForSeat(seat: ScheduledStaffProfile, slots: readonly TeamFlowSlotRef[]): number {
+  const idx = slots.findIndex((slot) =>
+    matchesTeamFlowSlot(
+      {
+        staff_id: seat.staff_id,
+        backend: seat.backend,
+        company_id: seat.company_id,
+        model: seat.model,
+        effort: seat.effort,
+      },
+      slot,
+    ),
+  );
+  return idx >= 0 ? idx : Number.MAX_SAFE_INTEGER;
+}
+
 export function selectScheduledStaff(
   request: StaffScheduleRequest,
   profiles: ScheduledStaffProfile[],
   independent: (reviewer: ScheduledStaffProfile, author: ScheduledStaffProfile) => boolean,
   excluded: StaffSchedulePlan["excluded"],
+  teamFlow?: TeamFlowProfile | null,
 ): StaffSchedulePlan {
   const strategy: EffectiveStrategy = request.risk === "high" || request.strategy === "rigorous" ? "rigorous"
     : request.strategy === "economy" || request.risk === "low" ? "economy" : "balanced";
+  const flowConfig = teamFlow?.enabled ? teamFlow.modes[strategy] : null;
   const reasons = [strategy === "rigorous" ? "Prefer registered higher effort, then policy route and current load; effort is a hint, not measured quality."
     : strategy === "economy" ? "Prefer lower known reference cost, then current load and route; unknown costs are not zero."
     : "Prefer seats with fewer running turns, then policy route and lower known reference cost."];
+  if (flowConfig) reasons.push("Apply enabled Team Flow tier priority before cost/load tie-breakers.");
   if (request.risk === "high" && request.strategy !== "rigorous") reasons.push("High risk selects rigorous routing.");
   const plan: StaffSchedulePlan = { strategy: request.strategy, effective_strategy: strategy, task: request.task,
     risk: request.risk, primary: null, reviewer: null, reasons, excluded };
@@ -582,30 +605,58 @@ export function selectScheduledStaff(
     if (strategy === "rigorous") return [-effortTier(s.effort), s.route_priority, s.running_turns, cost];
     return [s.running_turns, s.route_priority, cost];
   };
-  const ordered = [...profiles].sort((a, b) => {
-    const left = metrics(a), right = metrics(b);
-    for (let i = 0; i < left.length; i++) {
-      if (left[i] !== right[i]) return left[i]! - right[i]!;
-    }
-    return a.staff_id < b.staff_id ? -1 : a.staff_id > b.staff_id ? 1 : 0;
-  });
+  const sortWithSlots = (list: readonly ScheduledStaffProfile[], slots: readonly TeamFlowSlotRef[]) =>
+    [...list].sort((a, b) => {
+      if (flowConfig && slots.length > 0) {
+        const ra = slotRankForSeat(a, slots);
+        const rb = slotRankForSeat(b, slots);
+        if (ra !== rb) return ra - rb;
+      }
+      const left = metrics(a), right = metrics(b);
+      for (let i = 0; i < left.length; i++) {
+        if (left[i] !== right[i]) return left[i]! - right[i]!;
+      }
+      return a.staff_id < b.staff_id ? -1 : a.staff_id > b.staff_id ? 1 : 0;
+    });
+
   if (request.task === "read") {
-    plan.primary = ordered.find((seat) => seat.role === "researcher" || seat.role === "verifier") ?? null;
+    const orderedRead = sortWithSlots(profiles, flowConfig?.review_slots ?? []);
+    plan.primary = orderedRead.find((seat) => seat.role === "researcher" || seat.role === "verifier") ?? null;
     reasons.push(plan.primary ? "One strict readonly seat; no write or merge." : "No eligible strict readonly employee.");
     return plan;
   }
-  const reviewers = ordered.filter((seat) => seat.role === "verifier");
-  const pairs: Array<{ author: ScheduledStaffProfile; reviewer: ScheduledStaffProfile; cost: number }> = [];
-  for (const author of ordered.filter((seat) => seat.role === "author" || seat.role === "worker")) {
+
+  const orderedWriters = sortWithSlots(profiles, flowConfig?.execute_slots ?? []);
+  const reviewers = sortWithSlots(profiles, flowConfig?.review_slots ?? []).filter((seat) => seat.role === "verifier");
+  const pairs: Array<{ author: ScheduledStaffProfile; reviewer: ScheduledStaffProfile; cost: number; execRank: number; revRank: number }> = [];
+  for (const author of orderedWriters.filter((seat) => seat.role === "author" || seat.role === "worker")) {
     const reviewer = reviewers.find((seat) => independent(seat, author));
     if (reviewer) {
-      pairs.push({ author, reviewer, cost: author.reference_usd == null || reviewer.reference_usd == null
-        ? Number.MAX_VALUE : author.reference_usd + reviewer.reference_usd });
+      pairs.push({
+        author,
+        reviewer,
+        cost: author.reference_usd == null || reviewer.reference_usd == null
+          ? Number.MAX_VALUE : author.reference_usd + reviewer.reference_usd,
+        execRank: flowConfig ? slotRankForSeat(author, flowConfig.execute_slots) : Number.MAX_SAFE_INTEGER,
+        revRank: flowConfig ? slotRankForSeat(reviewer, flowConfig.review_slots) : Number.MAX_SAFE_INTEGER,
+      });
     } else plan.excluded.push({ staff_id: author.staff_id, reason: "No eligible independent verifier for this writer." });
   }
-  if (strategy === "economy") pairs.sort((a, b) => a.cost - b.cost);
-  if (strategy === "balanced") pairs.sort((a, b) =>
-    (a.author.running_turns + a.reviewer.running_turns) - (b.author.running_turns + b.reviewer.running_turns));
+  if (flowConfig) {
+    pairs.sort((a, b) => {
+      if (a.execRank !== b.execRank) return a.execRank - b.execRank;
+      if (a.revRank !== b.revRank) return a.revRank - b.revRank;
+      if (strategy === "economy") return a.cost - b.cost;
+      if (strategy === "balanced") {
+        return (a.author.running_turns + a.reviewer.running_turns) - (b.author.running_turns + b.reviewer.running_turns);
+      }
+      return 0;
+    });
+  } else {
+    if (strategy === "economy") pairs.sort((a, b) => a.cost - b.cost);
+    if (strategy === "balanced") pairs.sort((a, b) =>
+      (a.author.running_turns + a.reviewer.running_turns) - (b.author.running_turns + b.reviewer.running_turns));
+  }
   if (pairs[0]) {
     plan.primary = pairs[0].author;
     plan.reviewer = pairs[0].reviewer;

@@ -20,6 +20,7 @@ import {
   CUSTOM_AGENT_REQUEST,
   FINISH_ACTION_OPTIONS,
   FinishBlockedError,
+  TEAM_FLOW_REQUEST,
   UI_PREFERENCES_PATCH,
 } from "../core/engine.js";
 import { packBoardMessagesWithinBudget, packWorkerInspectWithinBudget } from "./mcp_budget.js";
@@ -347,6 +348,7 @@ export function createPolySwarmMcpServer(
     instructions: "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.",
   });
   const workflowRunner = new WorkflowRunner(engine);
+  const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : undefined);
 
   registerAppResource(
     server,
@@ -430,6 +432,8 @@ export function createPolySwarmMcpServer(
         repoRoot,
         surface,
         autoSelectLatest,
+        clientName: detectedClientName(),
+        transport: "mcp",
         ...(codex ? { bind: false } : {}),
       });
       const trustedMatch = Boolean(
@@ -481,6 +485,8 @@ export function createPolySwarmMcpServer(
         repoRoot: args.repo_root,
         surface: "global",
         autoSelectLatest: false,
+        clientName: detectedClientName(),
+        transport: "mcp",
         bind: false,
       });
       const onlineCount = snapshot.backends.filter((b) => b.installed === 1).length;
@@ -898,6 +904,9 @@ export function createPolySwarmMcpServer(
           "attach",
           "reopen",
           "new_wave",
+          "preview_council",
+          "freeze_plan",
+          "get_plan",
         ]),
         ...SESSION_FIELDS,
         title: z.string().optional(),
@@ -948,6 +957,11 @@ export function createPolySwarmMcpServer(
           .optional(),
         ...FINISH_ACTION_OPTIONS.shape,
         replaced_by: z.string().optional().describe("For supersede, the worker name taking over this seat."),
+        mode: z.enum(["economy", "balanced", "rigorous"]).optional().describe("Routing tier for preview_council (defaults to the saved active tier)."),
+        request_id: z.string().optional().describe("Idempotency key for freeze_plan."),
+        acceptance: z.array(z.string()).optional().describe("Acceptance criteria for freeze_plan."),
+        host_vendor_family: z.string().nullable().optional(),
+        council_workers: z.array(z.string()).optional(),
       }),
     },
     async (raw, extra) => {
@@ -989,7 +1003,7 @@ export function createPolySwarmMcpServer(
             const performance = new Map(engine.db.listStaffPerformance().map((entry) => [entry.staff_id, entry]));
             const staff = engine.getStaffRoster().filter((entry) => entry.enabled).map((entry) => ({
               id: entry.id, name: entry.name, backend: entry.backend, model: entry.model, role: entry.role,
-              company_id: entry.company_id ?? entry.backend,
+              company_id: entry.company_id ?? null,
               performance: performance.get(entry.id) ?? null,
             }));
             return okJson("Enabled Talent Park employees. Dispatch with staff_id to use their configured seat. Performance counts observed turns in this service only, not review or task success.", { staff });
@@ -1276,6 +1290,51 @@ export function createPolySwarmMcpServer(
               deliverable: deliverable as unknown as Record<string, unknown> | null,
             });
           }
+
+          case "preview_council": {
+            const binding = args.conversation_id ? engine.db.getSessionBinding(args.conversation_id) : null;
+            if (codex && args.swarm_id && args.swarm_id !== binding?.active_swarm_id) {
+              return errJson("The selected task is not bound to this Codex chat.");
+            }
+            const swarmId = args.swarm_id ?? binding?.active_swarm_id ?? undefined;
+            const current = swarmId ? engine.db.getSwarm(swarmId) : null;
+            if (swarmId && !current) return errJson("The requested task was not found.");
+            const context = {
+              clientName: detectedClientName(), transport: "mcp" as const,
+              swarmId, repoRoot: current?.repo_root ?? args.repo_root,
+            };
+            const { team_flow, mode, council } = engine.previewTeamFlow(args.mode, context);
+            return okJson("Council seat preview only; no workers started.", {
+              routing_enabled: team_flow.enabled, mode, council,
+            });
+          }
+
+          case "freeze_plan": {
+            if (!args.swarm_id) return errJson("freeze_plan requires 'swarm_id'.");
+            if (!args.request_id?.trim()) return errJson("freeze_plan requires 'request_id'.");
+            if (!args.summary?.trim()) return errJson("freeze_plan requires 'summary'.");
+            const result = await engine.freezeCouncilPlan({
+              swarm_id: args.swarm_id,
+              request_id: args.request_id,
+              summary: args.summary,
+              acceptance: args.acceptance,
+              host_vendor_family: args.host_vendor_family,
+              council_workers: args.council_workers,
+            });
+            return okJson(
+              `${result.deduplicated ? "Reused" : "Frozen"} council plan ${result.plan.plan_id} r${result.plan.revision}.`,
+              result as unknown as Record<string, unknown>,
+            );
+          }
+
+          case "get_plan": {
+            if (!args.swarm_id) return errJson("get_plan requires 'swarm_id'.");
+            const plan = engine.getCouncilPlan(args.swarm_id);
+            return okJson(
+              plan ? `Council plan ${plan.plan_id} r${plan.revision}` : "No frozen council plan.",
+              { plan: plan as unknown as Record<string, unknown> | null },
+            );
+          }
         }
       } catch (err) {
         if (err instanceof FinishBlockedError) {
@@ -1326,8 +1385,11 @@ export function createPolySwarmMcpServer(
           tag: (args.tag as MessageTag | undefined) ?? (brief ? "brief" : "update"),
           text: typeof args.text === "string" ? args.text : `@${args.text.recipient} ${renderTaskBrief(args.text)}`,
         });
+        const reviewDispatch = res.review_dispatch?.map(({ reviewer, status, reason }) =>
+          ` @${reviewer}: formal review ${status} (${reason}).`,
+        ).join("") ?? "";
         return okJson(
-          `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.`,
+          `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.${reviewDispatch}`,
           res as unknown as Record<string, unknown>,
         );
       } catch (err) {
@@ -1547,6 +1609,8 @@ export function createPolySwarmMcpServer(
         conversationId: args.conversation_id,
         repoRoot,
         autoSelectLatest,
+        clientName: detectedClientName(),
+        transport: "mcp",
         bind: false,
       });
       const workbenchUrl = codex && args.surface === "inline" && snap.swarm ? getWorkbenchUrl?.(snap.swarm.id) : undefined;
@@ -1677,20 +1741,29 @@ export function createPolySwarmMcpServer(
         text: z.string(),
         channel: z.string().optional(),
         suppress_wake: z.boolean().optional(),
+        interrupt_running: z.boolean().optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
+        const suppressWake = Boolean(args.suppress_wake);
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: "user",
           channel: args.channel ?? "main",
           tag: "update",
           text: args.text,
-          suppressWake: Boolean(args.suppress_wake),
+          suppressWake,
         });
-        return okJson(`Posted #${res.message.seq}`, res as unknown as Record<string, unknown>);
+        const interrupted =
+          Boolean(args.interrupt_running) && !suppressWake
+            ? engine.interruptMentionedRunningWorkers(args.swarm_id, res.message)
+            : [];
+        return okJson(`Posted #${res.message.seq}`, {
+          ...(res as unknown as Record<string, unknown>),
+          interrupted,
+        });
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }
@@ -1701,10 +1774,12 @@ export function createPolySwarmMcpServer(
     "app_worker_action",
     {
       title: "App: Worker Action",
-      description: "Internal UI tool for cancel/switch/merge/kill/finish/gc/retire/supersede/discard/refresh_backends actions.",
+      description:
+        "Internal UI tool for cancel/interrupt_and_redirect/switch/merge/kill/finish/gc/retire/supersede/discard/refresh_backends actions.",
       inputSchema: z.object({
         action: z.enum([
           "cancel",
+          "interrupt_and_redirect",
           "switch",
           "merge",
           "kill",
@@ -1717,6 +1792,7 @@ export function createPolySwarmMcpServer(
         ]),
         swarm_id: z.string().optional(),
         name: z.string().optional(),
+        trigger_seq: z.number().int().positive().optional(),
         backend: BACKEND_ENUM.optional(),
         model: z.string().optional(),
         effort: z.string().optional(),
@@ -1774,6 +1850,13 @@ export function createPolySwarmMcpServer(
         if (args.action === "cancel") {
           const cancelled = engine.cancelWorkerTurn(args.swarm_id, args.name);
           return okJson(cancelled ? "Cancelled" : "No running turn", { cancelled });
+        }
+        if (args.action === "interrupt_and_redirect") {
+          const res = engine.interruptAndRedirectWorker(args.swarm_id, args.name, args.trigger_seq);
+          return okJson(
+            `Redirected @${res.worker_name} to #${res.trigger_seq}`,
+            res as unknown as Record<string, unknown>,
+          );
         }
         if (args.action === "switch") {
           if (!args.backend) return errJson("backend is required for switch.");
@@ -1981,6 +2064,7 @@ export function createPolySwarmMcpServer(
         });
         const snapshot = await engine.getDashboardSnapshot(args.swarm_id ?? null, {
           surface: args.surface,
+          repoRoot: args.repo_root ?? null,
         });
         return okJson("Updated dispatch policy", {
           dispatch_policy: dispatchPolicy as unknown as Record<string, unknown>,
@@ -2086,6 +2170,70 @@ export function createPolySwarmMcpServer(
           capability: args.member.capability as CapabilityTag | undefined,
         });
         return okJson("Saved employee profile", { staff_roster: next });
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_team_flow",
+    {
+      title: "App: Configure Team Flow",
+      description:
+        "Internal UI tool to inspect, preview, save, or reset the shared TeamFlowProfile with host-aware Council deduplication.",
+      inputSchema: TEAM_FLOW_REQUEST,
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const hostOpts = { clientName: detectedClientName(), transport: "mcp" as const };
+        const target = {
+          swarmId: args.swarm_id ?? null,
+          repoRoot: args.repo_root ?? null,
+        };
+        if (args.op === "get" || args.op === "preview") {
+          return okJson("ok", engine.previewTeamFlow(args.mode, { ...hostOpts, ...target }));
+        }
+        if (args.op === "reset") {
+          engine.resetTeamFlowProfile(args.expected_revision, target);
+          return okJson("Reset team flow", engine.previewTeamFlow(undefined, { ...hostOpts, ...target }));
+        }
+        engine.saveTeamFlowProfile({
+          ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+          ...(args.active_mode !== undefined ? { active_mode: args.active_mode } : {}),
+          ...(args.modes ? { modes: args.modes } : {}),
+          ...(args.expected_revision !== undefined ? { expected_revision: args.expected_revision } : {}),
+        }, target);
+        return okJson("Saved team flow", engine.previewTeamFlow(undefined, { ...hostOpts, ...target }));
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_read_board_image",
+    {
+      title: "App: Read Contained Board Image",
+      description: "Internal UI tool to safely read an image artifact inside the active swarm workspace as a bounded data URI.",
+      inputSchema: z.object({
+        swarm_id: z.string(),
+        path: z.string(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const media = engine.resolveContainedSwarmMedia(args.swarm_id, args.path, 512 * 1024);
+        const buf = fs.readFileSync(media.absPath);
+        const dataUri = `data:${media.mime};base64,${buf.toString("base64")}`;
+        return okJson("ok", {
+          data_uri: dataUri,
+          mime: media.mime,
+          size: media.size,
+          path: args.path,
+        });
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }

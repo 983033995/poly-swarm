@@ -27,3 +27,7 @@ description: Dispatch local Poly Swarm CLI workers from the current Codex chat, 
 - 宿主无法显示或展开工作台时，保留回执中原样的 `workbench_url`，以 Markdown 链接供用户打开；无需再次派发。
 
 Use only the installed MCP tools. Do not launch the provider CLIs directly, create a separate Codex chat, or write to the SQLite database from the shell. Poly Swarm's workers are external CLI members; Codex's native Subagents panel is separate.
+
+## v0.6：按需联合定案
+
+用户需要写前会诊时，先用 `poly_swarm(action="preview_council")` 读取当前宿主、模式和按顺位去重的外部席位；预览不启动成员。只有流程和该模式的联合定案均启用时才按配置派发。复用本窗口，不为本窗口再开工位；将选中的外部席位通过既有派发入口按 `staff_id` 作为严格只读调研派发。缺员、账号未绑定或只读资质不足时说明原因，不以写席替代。获得实际意见后用 `freeze_plan` 在该任务下记录摘要和验收项；同一次冻结重试复用 `request_id`，用 `get_plan` 读取最新版本。写前意见不作为写后的正式审校。

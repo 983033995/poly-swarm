@@ -39,7 +39,8 @@ describe("task timing report CLI", () => {
       insertMessage.run(10, "sw-test", "verifier2", "review_fail", `[review_fail] commit: ${"d".repeat(40)}\nFinding-ID: INT-7`, "review-author2", 230_000);
       insertMessage.run(11, "sw-test", "verifier", "review_pass", `@coordinator [review_pass] commit: ${"c".repeat(40)}`, "format-resend", 260_000);
       insertMessage.run(12, "sw-test", "verifier", "review_pass", `@coordinator [review_pass] commit: ${"e".repeat(40)}`, "historical-review", 265_000);
-      db.prepare("INSERT INTO dispatch_edges VALUES(?,?,?,?,?,?,?)").run(1, "sw-test", "coordinator", "author", "dispatch", 1, 1_000);
+      // The coordinator's brief precedes the first turn, but the graph edge can be written after it.
+      db.prepare("INSERT INTO dispatch_edges VALUES(?,?,?,?,?,?,?)").run(1, "sw-test", "coordinator", "author", "dispatch", 1, 2_001);
       db.prepare("INSERT INTO dispatch_edges VALUES(?,?,?,?,?,?,?)").run(2, "sw-test", "coordinator", "author2", "dispatch", 9, 220_000);
       db.prepare("INSERT INTO worker_deliverables VALUES(?,?,?,?,?)").run("delivery-1", "sw-test", "author-id", 1, "live");
       db.prepare("INSERT INTO worker_deliverables VALUES(?,?,?,?,?)").run("delivery-2", "sw-test", "author-id", 2, "live");

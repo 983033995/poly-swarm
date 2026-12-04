@@ -13,6 +13,9 @@ import {
   CUSTOM_AGENT_REQUEST,
   FINISH_ACTION_OPTIONS,
   FinishBlockedError,
+  SwarmMediaError,
+  TEAM_FLOW_REQUEST,
+  TeamFlowRevisionConflictError,
   UI_PREFERENCES_PATCH,
 } from "../core/engine.js";
 import type {
@@ -317,6 +320,55 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         return;
       }
 
+      if (req.method === "GET" && url.pathname === "/api/team-flow") {
+        const previewMode = url.searchParams.get("mode");
+        const mode =
+          previewMode === "economy" || previewMode === "balanced" || previewMode === "rigorous"
+            ? previewMode
+            : undefined;
+        const swarmId = url.searchParams.get("swarm_id")?.trim() || null;
+        const repoRoot = url.searchParams.get("repo_root")?.trim() || null;
+        sendJson(res, 200, engine.previewTeamFlow(mode, { transport: "http", swarmId, repoRoot }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/team-flow") {
+        assertUiOrigin(req, server);
+        const raw = await readJsonBody(req);
+        assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
+        const parsed = TEAM_FLOW_REQUEST.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        const { op, mode, enabled, active_mode, modes, expected_revision, swarm_id, repo_root } = parsed.data;
+        const target = {
+          swarmId: swarm_id ?? null,
+          repoRoot: repo_root ?? null,
+        };
+        try {
+          if (op === "get" || op === "preview") {
+            sendJson(res, 200, engine.previewTeamFlow(mode, { transport: "http", ...target }));
+            return;
+          }
+          if (op === "reset") {
+            engine.resetTeamFlowProfile(expected_revision, target);
+            sendJson(res, 200, engine.previewTeamFlow(undefined, { transport: "http", ...target }));
+            return;
+          }
+          engine.saveTeamFlowProfile({
+            ...(enabled !== undefined ? { enabled } : {}),
+            ...(active_mode !== undefined ? { active_mode } : {}),
+            ...(modes ? { modes } : {}),
+            ...(expected_revision !== undefined ? { expected_revision } : {}),
+          }, target);
+          sendJson(res, 200, engine.previewTeamFlow(undefined, { transport: "http", ...target }));
+        } catch (err) {
+          if (err instanceof TeamFlowRevisionConflictError) {
+            throw new HttpError(409, err.message);
+          }
+          throw err;
+        }
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === "/api/staff-roster") {
         sendJson(res, 200, { staff_roster: engine.getStaffRoster() });
         return;
@@ -462,7 +514,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           patch,
           reset: Boolean(body.reset),
         });
-        const snapshot = await engine.getDashboardSnapshot(swarmId, { surface });
+        const snapshot = await engine.getDashboardSnapshot(swarmId, { surface, repoRoot });
         sendJson(res, 200, { dispatch_policy: dispatchPolicy, snapshot });
         return;
       }
@@ -499,17 +551,41 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         return;
       }
 
+      if (req.method === "GET" && url.pathname === "/api/swarm-media") {
+        const swarmId = url.searchParams.get("swarm_id")?.trim() || "";
+        const rawPath = url.searchParams.get("path")?.trim() || "";
+        if (!swarmId || !rawPath) {
+          throw new HttpError(400, "swarm_id and path query parameters are required");
+        }
+        const media = engine.resolveContainedSwarmMedia(swarmId, rawPath, 10 * 1024 * 1024);
+        const buf = fs.readFileSync(media.absPath);
+        res.writeHead(200, {
+          "Content-Type": media.mime,
+          "Content-Length": buf.byteLength,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, max-age=60",
+        });
+        res.end(buf);
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/api/board") {
         const body = await readJsonBody(req);
+        const swarmId = String(body.swarm_id || "");
+        const suppressWake = Boolean(body.suppress_wake);
         const result = await engine.postMessage({
-          swarm_id: String(body.swarm_id || ""),
+          swarm_id: swarmId,
           sender: "user",
           channel: typeof body.channel === "string" ? body.channel : "main",
           tag: "update",
           text: String(body.text || ""),
-          suppressWake: Boolean(body.suppress_wake),
+          suppressWake,
         });
-        sendJson(res, 200, result);
+        const interrupted =
+          Boolean(body.interrupt_running) && !suppressWake
+            ? engine.interruptMentionedRunningWorkers(swarmId, result.message)
+            : [];
+        sendJson(res, 200, { ...result, interrupted });
         return;
       }
 
@@ -605,6 +681,18 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
             sendJson(res, 200, { cancelled: engine.cancelWorkerTurn(swarmId, name) });
             return;
           }
+          if (action === "interrupt_and_redirect") {
+            if (!swarmId || !name) {
+              throw new HttpError(400, "swarm_id and name are required for interrupt_and_redirect");
+            }
+            const rawSeq = body.trigger_seq;
+            if (rawSeq !== undefined && (!Number.isInteger(rawSeq) || Number(rawSeq) <= 0)) {
+              throw new HttpError(400, "trigger_seq must be a positive integer");
+            }
+            const triggerSeq = rawSeq !== undefined ? Number(rawSeq) : undefined;
+            sendJson(res, 200, engine.interruptAndRedirectWorker(swarmId, name, triggerSeq));
+            return;
+          }
           if (action === "switch") {
             const nextBackend = String(body.backend || "");
             if (!isValidBackendId(nextBackend)) {
@@ -648,7 +736,10 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      const status = err instanceof HttpError || err instanceof TeamActionError ? err.status : 500;
+      const status =
+        err instanceof HttpError || err instanceof TeamActionError || err instanceof SwarmMediaError
+          ? err.status
+          : 500;
       sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
     }
   });
