@@ -2602,7 +2602,11 @@ export class PolySwarmEngine extends EventEmitter {
       intent_id: string | null;
       trigger_seq: number;
     } | null;
-  }): Promise<{ message: BoardMessage; woken: string[] }> {
+  }): Promise<{
+    message: BoardMessage;
+    woken: string[];
+    review_dispatch?: Array<{ reviewer: string; status: "blocked" | "queued"; reason: string }>;
+  }> {
     const swarm = this.assertSwarmWritable(input.swarm_id);
 
     const resolvedTag: MessageTag = input.tag ?? inferMessageTag(input.text);
@@ -2890,6 +2894,7 @@ export class PolySwarmEngine extends EventEmitter {
 
     // Handle coordinator explicit [brief] targets on non-isolated vs isolated authors.
     const isolatedBriefTargets: Array<{ verifier: WorkerRecord; author: WorkerRecord; evalOid: string; deliverable: WorkerDeliverableRecord }> = [];
+    const reviewDispatch: Array<{ reviewer: string; status: "blocked" | "queued"; reason: string }> = [];
     if (formalExplicitVerifiers.length > 0) {
       const seenInheritAuthors = new Set<string>();
       for (const v of formalExplicitVerifiers) {
@@ -2912,6 +2917,12 @@ export class PolySwarmEngine extends EventEmitter {
             sameOid(open.source_oid, evalRes.headOid)
           ) {
             isolatedBriefTargets.push({ verifier: v, author: targetAuthor, evalOid: evalRes.headOid, deliverable: open });
+          } else {
+            reviewDispatch.push({
+              reviewer: v.name,
+              status: "blocked",
+              reason: evalRes.reason ?? (!open || open.state === "draft" ? "no_submitted_revision" : "source_oid_mismatch"),
+            });
           }
           continue;
         }
@@ -3395,7 +3406,10 @@ export class PolySwarmEngine extends EventEmitter {
       if (!effectiveSuppressWake && isolatedBriefTargets.length > 0) {
         for (const item of isolatedBriefTargets) {
           const latestOpen = this.db.getOpenDeliverable(item.author.id);
-          if (!latestOpen || latestOpen.state === "draft" || !sameOid(latestOpen.source_oid, item.evalOid)) continue;
+          if (!latestOpen || latestOpen.state === "draft" || !sameOid(latestOpen.source_oid, item.evalOid)) {
+            reviewDispatch.push({ reviewer: item.verifier.name, status: "blocked", reason: "submission_changed_before_dispatch" });
+            continue;
+          }
           const schedRes = scheduleFormalReviewInTx(host, {
             swarm,
             author: item.author,
@@ -3409,6 +3423,10 @@ export class PolySwarmEngine extends EventEmitter {
           });
           if (schedRes.wokenVerifier && !wokenNames.includes(schedRes.wokenVerifier)) {
             wokenNames.push(schedRes.wokenVerifier);
+          } else if (schedRes.queuedPending) {
+            reviewDispatch.push({ reviewer: item.verifier.name, status: "queued", reason: "waiting_for_active_review" });
+          } else if (!schedRes.wokenVerifier) {
+            reviewDispatch.push({ reviewer: item.verifier.name, status: "blocked", reason: "requested_reviewer_ineligible" });
           }
         }
       }
@@ -3561,7 +3579,7 @@ export class PolySwarmEngine extends EventEmitter {
       this.scheduleWorkerRun(input.swarm_id, workerName, message.seq, { alreadyEnqueued: true });
     }
 
-    return { message, woken: toWake };
+    return { message, woken: toWake, ...(reviewDispatch.length ? { review_dispatch: reviewDispatch } : {}) };
   }
 
   private resolveHeadOidSync(dir: string): string | null {

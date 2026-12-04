@@ -1365,8 +1365,11 @@ export function createPolySwarmMcpServer(
           tag: (args.tag as MessageTag | undefined) ?? (brief ? "brief" : "update"),
           text: typeof args.text === "string" ? args.text : `@${args.text.recipient} ${renderTaskBrief(args.text)}`,
         });
+        const reviewDispatch = res.review_dispatch?.map(({ reviewer, status, reason }) =>
+          ` @${reviewer}: formal review ${status} (${reason}).`,
+        ).join("") ?? "";
         return okJson(
-          `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.`,
+          `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.${reviewDispatch}`,
           res as unknown as Record<string, unknown>,
         );
       } catch (err) {

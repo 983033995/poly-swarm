@@ -856,6 +856,7 @@ describe("review scheduling & delivery protocol gating", () => {
       text: "[brief] @rev-same force same vendor",
     });
     assert.deepEqual(badBrief.woken, []);
+    assert.deepEqual(badBrief.review_dispatch, [{ reviewer: "rev-same", status: "blocked", reason: "requested_reviewer_ineligible" }]);
     assert.equal(opencodeCap.length, 0);
 
     // Dirty worktree blocks explicit coordinator [brief] @rev1 too.
@@ -867,6 +868,7 @@ describe("review scheduling & delivery protocol gating", () => {
       text: "[brief] @rev1 check dirty",
     });
     assert.deepEqual(dirtyBrief.woken, []);
+    assert.deepEqual(dirtyBrief.review_dispatch, [{ reviewer: "rev1", status: "blocked", reason: "dirty_worktree" }]);
     assert.equal(revCap.length, 1);
     fs.rmSync(path.join(author.workspace_path, "dirty.txt"));
 
