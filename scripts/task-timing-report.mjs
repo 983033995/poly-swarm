@@ -234,22 +234,10 @@ function loadDatabase(dbPath) {
     const workers = all(db, `SELECT id,swarm_id,name,role,review_of${workerColumns.has("agy_account_id") ? ",agy_account_id" : ",NULL AS agy_account_id"}${workerColumns.has("company_id") ? ",company_id" : ",NULL AS company_id"} FROM workers`);
     const workerBySwarmName = new Map(workers.map((row) => [`${row.swarm_id}\0${row.name}`, row]));
     const messages = all(db, "SELECT seq,swarm_id,sender,tag,text,turn_id,created_at FROM board_messages ORDER BY seq");
-    const dispatches = all(db, `SELECT e.swarm_id,e.to_node AS worker_name,e.seq,e.created_at
+    // A dispatch edge may be recorded after its turn starts; the triggering brief is the start.
+    const dispatches = all(db, `SELECT e.swarm_id,e.to_node AS worker_name,e.seq,COALESCE(m.created_at,e.created_at) AS created_at
       FROM dispatch_edges e LEFT JOIN board_messages m ON m.swarm_id=e.swarm_id AND m.seq=e.seq
       WHERE e.kind='dispatch' AND e.from_node='coordinator' AND (m.tag='brief' OR m.tag IS NULL)`);
-    const dispatchKeys = new Set(dispatches.map((row) => `${row.swarm_id}\0${row.worker_name}\0${row.seq}`));
-    for (const msg of messages) {
-      if (msg.sender !== "coordinator" || msg.tag !== "brief") continue;
-      const recipients = all(db, `SELECT to_node AS worker_name,seq,created_at FROM dispatch_edges
-        WHERE swarm_id=? AND seq=? AND kind='dispatch' AND from_node='coordinator'`, msg.swarm_id, msg.seq);
-      for (const recipient of recipients) {
-        const key = `${msg.swarm_id}\0${recipient.worker_name}\0${recipient.seq}`;
-        if (!dispatchKeys.has(key)) {
-          dispatches.push({ swarm_id: msg.swarm_id, worker_name: recipient.worker_name, seq: msg.seq, created_at: msg.created_at });
-          dispatchKeys.add(key);
-        }
-      }
-    }
     const turnSelect = `SELECT t.id,t.swarm_id,t.worker_name,t.backend,t.mode,t.status,t.error_kind,t.started_at,t.ended_at,t.duration_ms${turnColumns.has("company_id") ? ",t.company_id" : ",NULL AS company_id"}${turnColumns.has("actual_model") ? ",t.actual_model" : ",NULL AS actual_model"},
       w.role,w.review_of${workerColumns.has("company_id") ? ",w.company_id" : ",NULL"} AS worker_company_id${workerColumns.has("agy_account_id") ? ",w.agy_account_id" : ",NULL AS agy_account_id"}
       FROM turns t LEFT JOIN workers w ON w.swarm_id=t.swarm_id AND w.name=t.worker_name ORDER BY t.started_at,t.id`;
