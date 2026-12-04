@@ -1,6 +1,6 @@
 # Poly-Swarm 项目交接文档
 
-> **基线声明**：本文档对齐 Poly-Swarm 当前仓库已提交 `HEAD` 基线（`v0.5.0`）；仅描述已合入基线的机制与实代码结构，不将工作树中尚未合入的特性写成已合入。快速上手见 [README](./README.md)，英文说明见 [README.en.md](./README.en.md)，运行细节见 [technical-reference.md](./docs/technical-reference.md)。
+> v0.6 增加三站式团队流程、共享配置、联合定案、黑板图片及运行中改派。当前使用说明见 [README](./README.md)，真实交付验收见 [review-iteration.md](./docs/review-iteration.md)。下文保留 v0.5 架构交接快照；工具清单及测试数量以当前源码为准。
 
 ---
 

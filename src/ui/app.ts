@@ -5695,7 +5695,7 @@ function bindDomEvents(): void {
         const triggerSeq = Number(btn.dataset.seq);
         if (!Number.isInteger(triggerSeq) || triggerSeq <= 0) return;
         try {
-          await callBackendTool(
+          const receipt = await callBackendTool<{ cancelled: boolean }>(
             "app_worker_action",
             {
               action: "interrupt_and_redirect",
@@ -5706,10 +5706,10 @@ function bindDomEvents(): void {
             { method: "POST", url: "/api/worker-action" },
           );
           showToast(
-            tr(
+            receipt.cancelled ? tr(
               `已中止旧轮并改派 @${worker} → #${triggerSeq}`,
               `Interrupted and redirected @${worker} to #${triggerSeq}`,
-            ),
+            ) : tr("指令仍在排队", "Instruction remains queued"),
           );
           await refreshDashboard();
         } catch (err) {
@@ -6182,7 +6182,7 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     state.selectedSwarmId = embedded.swarmId;
     state.surfaceMode = "workbench";
   } else if (isMcpMode) {
-    const app = new App({ name: "Poly Swarm", version: "0.5.0" });
+    const app = new App({ name: "Poly Swarm", version: "0.6.0" });
     mcpApp = app;
     const consumeResult = (snap: DashboardSnapshot) => {
       if (snap.active_conversation_id && state.conversationId && snap.active_conversation_id !== state.conversationId) return;

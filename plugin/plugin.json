@@ -1,7 +1,7 @@
 {
   "name": "poly-swarm",
   "displayName": "Poly Swarm",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Heterogeneous CLI multi-agent orchestrator (agy, cursor, grok, opencode, codex, qoder, codebuddy, trae) with shared board, git worktree isolation, strict-readonly verification, and live MCP App dashboard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

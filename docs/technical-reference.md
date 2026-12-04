@@ -2,7 +2,7 @@
 
 [简体中文](../README.md) · [English](../README.en.md)
 
-Heterogeneous CLI multi-agent orchestrator and Antigravity MCP App (`v0.5.0`).
+Heterogeneous CLI multi-agent orchestrator and Antigravity MCP App. For v0.6 Team Flow, see the [README](../README.en.md#team-flow-in-v06).
 
 ## Supported CLI Backends
 

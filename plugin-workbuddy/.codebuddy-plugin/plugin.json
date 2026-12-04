@@ -1,6 +1,6 @@
 {
   "name": "poly-swarm",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "在 WorkBuddy 中调度本机 CLI 成员，并打开实时工作台或全局总控。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",

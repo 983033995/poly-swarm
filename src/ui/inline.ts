@@ -1762,7 +1762,7 @@ async function main(injectedMcpApp?: App | null): Promise<void> {
   }
 
   if (browser.isMcp) {
-    const client = injectedMcpApp ?? new App({ name: "Poly Swarm Nodes", version: "0.5.0" }, __POLY_SWARM_EMBED_WORKBENCH__ ? {
+    const client = injectedMcpApp ?? new App({ name: "Poly Swarm Nodes", version: "0.6.0" }, __POLY_SWARM_EMBED_WORKBENCH__ ? {
       availableDisplayModes: ["inline", "fullscreen"],
     } : {});
     app = client;

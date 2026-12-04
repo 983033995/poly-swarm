@@ -7,7 +7,7 @@
 [![Platform](https://img.shields.io/badge/Platform-macOS%20(primary)-5ba4c9.svg)](docs/technical-reference.md)
 [![MCP Apps](https://img.shields.io/badge/MCP-Apps%20%2B%20ACP-c86432.svg)](docs/technical-reference.md)
 
-[English](README.en.md) · [快速上手](#快速上手) · [支持的 CLI](#cli-适配器与只读门禁矩阵) · [演进路线 (v0.6)](#演进路线v06) · [参与贡献](CONTRIBUTING.md)
+[English](README.en.md) · [快速上手](#快速上手) · [支持的 CLI](#cli-适配器与只读门禁矩阵) · [v0.6 团队流程](#v06-团队流程) · [参与贡献](CONTRIBUTING.md)
 
 ![Poly Swarm 工作台：成员席位、状态和单轮执行记录](docs/media/workbench.png)
 
@@ -87,16 +87,13 @@ pnpm install --frozen-lockfile
 
 ---
 
-## 演进路线（v0.6）
+## v0.6 团队流程
 
-> 以下内容为 **下一阶段规划中（v0.6 Blueprint）**，当前 `HEAD` 已完整实现上述 v0.5 基线能力。
+打开「人才园区 → 团队架构」，为联合定案、执行和正式审校拖入首选与替补工牌。启用流程后，会按任务档位优先选用这些席位；关闭后沿用原调度。跨宿主共享配置需要 `--share-talent`。正式写任务仍需要已绑定有效公司的作者和跨厂商严格只读审校员。
 
-![Poly Swarm v0.6 团队流程架构图设计预览](docs/media/talent-orgflow-redesign.png)
+群聊中可以排队发送新指令，也可以立即中止正在执行的成员并改派。黑板可预览工作区内的图片；交付区显示提交 SHA、审校阻断及提交漂移。
 
-下一轮升级（详案见 [docs/next-iteration-plan.md](docs/next-iteration-plan.md)）聚焦在不改动「项目档案」「总部设置」的前提下，将原「全局 HR 立体工牌馆 + 调度沙盘」合二为一为 **「可自主拖拽编排的人员流程架构图」**：
-- **流程化自主排兵**：`① 联合定案（按需开关） → ② 研发执行 → ③ 独立审校 → 老板确认合入`，直接把底部「我的 3D 工牌池」拖入对应环节排主备顺序，彻底告别前置 HR 注册与 16 岗表单。
-- **联合定案 · 宿主自感知自动去重**：基于跨端共享的 `talent.db`，默认由当前主会话自动占定案左槽，右槽自动跳过同厂商工牌并顺延匹配异厂商强脑，绝不重复起同厂商进程。
-- **群聊协作与包体优化**：补充老板 `@` 插话执行期排队/中止改派控制、黑板图像渲染支持，以及 UI 包体减负（确保 `dist/dashboard.html` 低于 2 MiB 硬上限）。
+[设计蓝图](docs/next-iteration-plan.md) · [双宿主真实交付验收口径](docs/review-iteration.md)。本地 Mock 测试不能证明真实交付耗时已改善。
 
 ---
 

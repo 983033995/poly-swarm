@@ -71,7 +71,7 @@ function queryCodexModels(binaryPath: string, override?: BackendOverrideConfig):
       if (complete && code === 0) resolve(mergeModelOptions(models, []));
       else reject(new Error("Unable to read the Codex model catalog."));
     });
-    send({ id: requestId, method: "initialize", params: { clientInfo: { name: "poly-swarm", version: "0.5.0" } } });
+    send({ id: requestId, method: "initialize", params: { clientInfo: { name: "poly-swarm", version: "0.6.0" } } });
   });
 }
 
