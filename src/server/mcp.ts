@@ -1292,9 +1292,18 @@ export function createPolySwarmMcpServer(
           }
 
           case "preview_council": {
-            const { team_flow, mode, council } = engine.previewTeamFlow(args.mode, {
-              clientName: detectedClientName(), transport: "mcp",
-            });
+            const binding = args.conversation_id ? engine.db.getSessionBinding(args.conversation_id) : null;
+            if (codex && args.swarm_id && args.swarm_id !== binding?.active_swarm_id) {
+              return errJson("The selected task is not bound to this Codex chat.");
+            }
+            const swarmId = args.swarm_id ?? binding?.active_swarm_id ?? undefined;
+            const current = swarmId ? engine.db.getSwarm(swarmId) : null;
+            if (swarmId && !current) return errJson("The requested task was not found.");
+            const context = {
+              clientName: detectedClientName(), transport: "mcp" as const,
+              swarmId, repoRoot: current?.repo_root ?? args.repo_root,
+            };
+            const { team_flow, mode, council } = engine.previewTeamFlow(args.mode, context);
             return okJson("Council seat preview only; no workers started.", {
               routing_enabled: team_flow.enabled, mode, council,
             });

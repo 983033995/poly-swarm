@@ -708,6 +708,10 @@ if (process.argv[2] === "app-server") {
       assert.equal(council.structuredContent.mode, "rigorous");
       assert.equal(council.structuredContent.routing_enabled, false);
       assert.equal(council.structuredContent.council.enabled, true);
+      const missingScope = await client.request("tools/call", {
+        name: "poly_swarm", arguments: { action: "preview_council", swarm_id: "sw-missing" },
+      }) as { isError?: boolean };
+      assert.equal(missingScope.isError, true);
 
       const staffDeleted = (await client.request("tools/call", {
         name: "app_staff_roster",
