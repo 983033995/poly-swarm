@@ -410,4 +410,148 @@ describe("Slice 3 UX, interrupt redirect, contained media, and plan freeze", () 
       db.close();
     }
   });
+
+  it("persists per-swarm freeze results across A/B/A out-of-order retries, restarts, and message failures atomically", async () => {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-slice3-aba-db-");
+    let db = new PolySwarmDB(dataDir, {
+      file: path.join(dataDir, "talent.db"),
+      legacyFiles: [],
+    });
+    let engine = new PolySwarmEngine({
+      db,
+      config: loadPolySwarmConfig("/nonexistent-path"),
+    });
+
+    try {
+      const swarm1 = await engine.createSwarm({
+        title: "A/B/A freeze swarm 1",
+        repo_root: repo,
+        base_branch: "main",
+      });
+      const swarm2 = await engine.createSwarm({
+        title: "A/B/A freeze swarm 2",
+        repo_root: repo,
+        base_branch: "main",
+      });
+
+      const resA = await engine.freezeCouncilPlan({
+        swarm_id: swarm1.id,
+        request_id: "req-A",
+        summary: "Plan A",
+        acceptance: ["A1"],
+      });
+      assert.equal(resA.deduplicated, false);
+      assert.equal(resA.plan.revision, 1);
+      assert.equal(resA.plan.summary, "Plan A");
+
+      const resB = await engine.freezeCouncilPlan({
+        swarm_id: swarm1.id,
+        request_id: "req-B",
+        summary: "Plan B",
+        acceptance: ["B1"],
+      });
+      assert.equal(resB.deduplicated, false);
+      assert.equal(resB.plan.plan_id, resA.plan.plan_id);
+      assert.equal(resB.plan.revision, 2);
+      assert.equal(resB.plan.summary, "Plan B");
+
+      // Out-of-order retry of A must NOT overwrite B/r2 or emit r3 / duplicate [plan_frozen].
+      const replayA = await engine.freezeCouncilPlan({
+        swarm_id: swarm1.id,
+        request_id: "req-A",
+        summary: "Plan A stale retry",
+      });
+      assert.equal(replayA.deduplicated, true);
+      assert.equal(replayA.plan.plan_id, resA.plan.plan_id);
+      assert.equal(replayA.plan.revision, 1);
+      assert.equal(replayA.plan.request_id, "req-A");
+      assert.equal(replayA.plan.summary, "Plan A");
+
+      assert.equal(engine.getCouncilPlan(swarm1.id)?.revision, 2);
+      assert.equal(engine.getCouncilPlan(swarm1.id)?.request_id, "req-B");
+      assert.equal(engine.getCouncilPlan(swarm1.id)?.summary, "Plan B");
+      const snapAfterReplay = await engine.getDashboardSnapshot(swarm1.id);
+      assert.equal(snapAfterReplay.council_plan?.revision, 2);
+      assert.equal(snapAfterReplay.council_plan?.summary, "Plan B");
+
+      const frozenMsgsBeforeRestart = db
+        .readBoardMessages({ swarm_id: swarm1.id, since: 0, limit: 100 })
+        .filter((m) => m.text.includes("[plan_frozen]"));
+      assert.equal(frozenMsgsBeforeRestart.length, 2);
+
+      // Reopen DB + engine: persisted request result survives restart, replay still keeps B/r2.
+      engine.shutdown();
+      db.close();
+      db = new PolySwarmDB(dataDir, {
+        file: path.join(dataDir, "talent.db"),
+        legacyFiles: [],
+      });
+      engine = new PolySwarmEngine({
+        db,
+        config: loadPolySwarmConfig("/nonexistent-path"),
+      });
+
+      const replayAAfterRestart = await engine.freezeCouncilPlan({
+        swarm_id: swarm1.id,
+        request_id: "req-A",
+        summary: "Plan A",
+      });
+      assert.equal(replayAAfterRestart.deduplicated, true);
+      assert.equal(replayAAfterRestart.plan.revision, 1);
+      assert.equal(replayAAfterRestart.plan.summary, "Plan A");
+      assert.equal(engine.getCouncilPlan(swarm1.id)?.revision, 2);
+      assert.equal(engine.getCouncilPlan(swarm1.id)?.summary, "Plan B");
+
+      // Same request_id on a different swarm is isolated per swarm.
+      const swarm2ResA = await engine.freezeCouncilPlan({
+        swarm_id: swarm2.id,
+        request_id: "req-A",
+        summary: "Swarm 2 Plan A",
+      });
+      assert.equal(swarm2ResA.deduplicated, false);
+      assert.equal(swarm2ResA.plan.revision, 1);
+      assert.equal(swarm2ResA.plan.swarm_id, swarm2.id);
+
+      // Plan + board message save atomically: if postBoardMessage throws, plan & request KV roll back.
+      const origPostBoardMessage = db.postBoardMessage.bind(db);
+      db.postBoardMessage = (() => {
+        throw new Error("Simulated board insert failure");
+      }) as typeof db.postBoardMessage;
+      await assert.rejects(
+        engine.freezeCouncilPlan({
+          swarm_id: swarm1.id,
+          request_id: "req-atomic-fail",
+          summary: "Should roll back",
+        }),
+        /Simulated board insert failure/,
+      );
+      db.postBoardMessage = origPostBoardMessage;
+
+      assert.equal(engine.getCouncilPlan(swarm1.id)?.revision, 2);
+      assert.equal(engine.getCouncilPlan(swarm1.id)?.summary, "Plan B");
+      const frozenMsgsAfterFail = db
+        .readBoardMessages({ swarm_id: swarm1.id, since: 0, limit: 100 })
+        .filter((m) => m.text.includes("[plan_frozen]"));
+      assert.equal(frozenMsgsAfterFail.length, 2);
+
+      // Retrying the failed request_id after recovery proceeds cleanly to r3 with 1 new message.
+      const recoveredC = await engine.freezeCouncilPlan({
+        swarm_id: swarm1.id,
+        request_id: "req-atomic-fail",
+        summary: "Recovered Plan C",
+      });
+      assert.equal(recoveredC.deduplicated, false);
+      assert.equal(recoveredC.plan.revision, 3);
+      assert.equal(recoveredC.plan.summary, "Recovered Plan C");
+      assert.equal(engine.getCouncilPlan(swarm1.id)?.revision, 3);
+      const frozenMsgsFinal = db
+        .readBoardMessages({ swarm_id: swarm1.id, since: 0, limit: 100 })
+        .filter((m) => m.text.includes("[plan_frozen]"));
+      assert.equal(frozenMsgsFinal.length, 3);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
 });

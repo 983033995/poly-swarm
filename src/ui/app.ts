@@ -142,6 +142,8 @@ import {
 import {
   buildDefaultTeamFlowProfile,
   cloneTeamFlowProfile,
+  isFormalReviewerRole,
+  resolveStaffEffectiveRole,
   sameTeamFlowSlot,
   slotRefFromRosterMember,
 } from "../shared/team_flow.js";
@@ -686,7 +688,7 @@ function currentSurface(): "workbench" | "global" {
 let draggingStaffId: string | null = null;
 
 function effectiveTeamFlowProfile(snap: DashboardSnapshot): TeamFlowProfile {
-  return state.teamFlowDraft ?? snap.team_flow ?? buildDefaultTeamFlowProfile(snap.staff_roster ?? []);
+  return state.teamFlowDraft ?? snap.team_flow ?? buildDefaultTeamFlowProfile(snap.staff_roster ?? [], snap.dispatch_policy?.identities);
 }
 
 function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
@@ -3821,6 +3823,15 @@ function mutateTeamFlowDraft(
 function assignStaffToFlowStation(station: FlowStationKey, staffId: string): void {
   const member = state.snapshot?.staff_roster?.find((m) => m.id === staffId);
   if (!member || !member.enabled) return;
+  const effectiveRole = resolveStaffEffectiveRole(member, state.snapshot?.dispatch_policy?.identities);
+  if (station === "review" && !isFormalReviewerRole(effectiveRole)) {
+    showToast(tr("调研/非审校席不可加入 ③ 独立审校（仅支持 verifier）", "Only verifier seats can join ③ Review"));
+    return;
+  }
+  if (station === "execute" && effectiveRole !== "author" && effectiveRole !== "worker") {
+    showToast(tr("只读席不可加入 ② 研发执行（仅支持 author/worker）", "Only author/worker seats can join ② Execute"));
+    return;
+  }
   const slot = slotRefFromRosterMember(member);
   const key = stationSlotsKey(station);
   mutateTeamFlowDraft((draft) => {

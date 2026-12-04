@@ -80,6 +80,7 @@ import { areRoleSkillPaths, MAX_ROLE_SKILLS } from "../shared/role_skills.js";
 import {
   buildDefaultTeamFlowProfile,
   detectHostContext,
+  isFormalReviewerRole,
   matchesTeamFlowSlot,
   normalizeTeamFlowProfile,
   resolveCouncilParticipants,
@@ -208,6 +209,15 @@ const AGY_ACCOUNT_ID_RE = /^[a-f0-9]{24}$/;
 const AGY_COMPANY_ID_RE = /^agy-[a-f0-9]{24}$/;
 const companyIdFor = (accountId: string) => `agy-${accountId}`;
 export const AGY_COMPANY_ID = z.string().regex(AGY_COMPANY_ID_RE);
+
+function councilPlanKey(swarmId: string): string {
+  return `council_plan:${swarmId}`;
+}
+
+function councilPlanRequestKey(swarmId: string, requestId: string): string {
+  const digest = crypto.createHash("sha256").update(JSON.stringify([swarmId, requestId])).digest("hex");
+  return `council_plan_req:${swarmId}:${digest}`;
+}
 
 export const TEAM_FLOW_SLOT_SCHEMA = z.strictObject({
   staff_id: z.string().trim().min(1).max(64).nullable().optional(),
@@ -7740,9 +7750,10 @@ export class PolySwarmEngine extends EventEmitter {
 
   getTeamFlowProfile(): TeamFlowProfile {
     const roster = this.getStaffRoster();
+    const policy = this.resolvePolicy();
     const stored = this.db.getTeamFlowProfile();
-    if (!stored) return buildDefaultTeamFlowProfile(roster);
-    return normalizeTeamFlowProfile(stored, roster);
+    if (!stored) return buildDefaultTeamFlowProfile(roster, policy.identities);
+    return normalizeTeamFlowProfile(stored, roster, policy.identities);
   }
 
   saveTeamFlowProfile(input: {
@@ -7771,7 +7782,8 @@ export class PolySwarmEngine extends EventEmitter {
   resetTeamFlowProfile(expectedRevision?: number): TeamFlowProfile {
     return this.db.talentTransaction(() => {
       const roster = this.getStaffRoster();
-      const defaults = buildDefaultTeamFlowProfile(roster);
+      const policy = this.resolvePolicy();
+      const defaults = buildDefaultTeamFlowProfile(roster, policy.identities);
       return this.db.saveTeamFlowProfile(defaults, expectedRevision, roster);
     });
   }
@@ -7796,6 +7808,7 @@ export class PolySwarmEngine extends EventEmitter {
       hostOrOpts && "host" in hostOrOpts ? hostOrOpts : this.resolveHostContext(hostOrOpts);
     const roster = this.getStaffRoster();
     const rosterById = new Map(roster.map((m) => [m.id, m]));
+    const policy = this.resolvePolicy();
     const candidates = roster.map(rosterMemberToCouncilCandidate);
     const healthMap = new Map(this.db.listBackendHealth().map((b) => [b.backend, b]));
 
@@ -7829,28 +7842,65 @@ export class PolySwarmEngine extends EventEmitter {
     const reviewCandidates = pickInOrder(modeConfig.review_slots);
     const primaryExec = executeCandidates[0] ?? null;
     const primaryRev = reviewCandidates[0] ?? null;
-    const isStrictRev = (cand: CouncilSeatCandidate | null) =>
-      Boolean(
+    const effectiveRoleOf = (cand: CouncilSeatCandidate | null): WorkerRole | null => {
+      const member = cand ? rosterById.get(cand.staff_id) : undefined;
+      return member ? this.defaultStaffAssignment(member, policy).role : null;
+    };
+    const effectiveModelOf = (cand: CouncilSeatCandidate): string | null => {
+      if (cand.model) return cand.model;
+      if (cand.company_id) {
+        const company = this.db.getCompany(cand.company_id);
+        if (company?.default_model) return company.default_model;
+      }
+      return null;
+    };
+    const isStrictReadonlyBackend = (backend: RealBackendId): boolean => {
+      if (backend === "opencode") return false;
+      const health = healthMap.get(backend);
+      if (health) return health.supports_strict_readonly === 1;
+      try {
+        return this.registry.get(backend).capabilities.supportsStrictReadonly;
+      } catch {
+        return false;
+      }
+    };
+    const isExecEligible = (cand: CouncilSeatCandidate | null) => {
+      const member = cand ? rosterById.get(cand.staff_id) : undefined;
+      const role = effectiveRoleOf(cand);
+      return Boolean(cand && member?.enabled && (role === "author" || role === "worker"));
+    };
+    const isStrictRev = (cand: CouncilSeatCandidate | null) => {
+      const member = cand ? rosterById.get(cand.staff_id) : undefined;
+      const role = effectiveRoleOf(cand);
+      return Boolean(
         cand &&
-          rosterById.get(cand.staff_id)?.enabled &&
-          ["verifier", "researcher"].includes(cand.role) &&
-          healthMap.get(cand.backend)?.supports_strict_readonly === 1 &&
-          cand.backend !== "opencode",
+          member?.enabled &&
+          role !== null &&
+          isFormalReviewerRole(role) &&
+          isStrictReadonlyBackend(cand.backend),
       );
+    };
 
     let gateOk = false;
     let gateReason = "Missing primary execute or review candidate.";
     if (primaryExec && primaryRev) {
-      if (!isStrictRev(primaryRev)) {
+      const revMember = rosterById.get(primaryRev.staff_id);
+      const revRole = effectiveRoleOf(primaryRev);
+      const execFamily = inferVendorFamily(primaryExec.backend, effectiveModelOf(primaryExec));
+      const revFamily = inferVendorFamily(primaryRev.backend, effectiveModelOf(primaryRev));
+      if (!isExecEligible(primaryExec)) {
+        gateReason = `Executor '${primaryExec.name}' (${primaryExec.backend}) is disabled or not an author/worker seat.`;
+      } else if (!revMember?.enabled) {
+        gateReason = `Reviewer '${primaryRev.name}' (${primaryRev.backend}) is disabled.`;
+      } else if (!revRole || !isFormalReviewerRole(revRole)) {
+        gateReason = `Reviewer '${primaryRev.name}' has role '${revRole ?? primaryRev.role}' and is not eligible for formal review (requires 'verifier').`;
+      } else if (!isStrictRev(primaryRev)) {
         gateReason = `Reviewer '${primaryRev.name}' (${primaryRev.backend}) is not strict read-only eligible.`;
-      } else if (
-        inferVendorFamily(primaryExec.backend, primaryExec.model) ===
-        inferVendorFamily(primaryRev.backend, primaryRev.model)
-      ) {
-        gateReason = `Same vendor family (${inferVendorFamily(primaryExec.backend, primaryExec.model)}) is blocked by the cross-vendor review gate.`;
+      } else if (primaryExec.backend === primaryRev.backend || execFamily === revFamily) {
+        gateReason = `Same vendor family (${execFamily}) is blocked by the cross-vendor review gate.`;
       } else {
         gateOk = true;
-        gateReason = `${inferVendorFamily(primaryExec.backend, primaryExec.model)} <-> ${inferVendorFamily(primaryRev.backend, primaryRev.model)} cross-vendor strict read-only gate ready.`;
+        gateReason = `${execFamily} <-> ${revFamily} cross-vendor strict read-only gate ready.`;
       }
     }
 
@@ -7939,7 +7989,7 @@ export class PolySwarmEngine extends EventEmitter {
   }
 
   getCouncilPlan(swarmId: string): CouncilPlanRecord | null {
-    const raw = this.db.getAppKv<CouncilPlanRecord>(`council_plan:${swarmId}`);
+    const raw = this.db.getAppKv<CouncilPlanRecord>(councilPlanKey(swarmId));
     if (!raw || typeof raw !== "object" || !raw.plan_id) return null;
     return raw;
   }
@@ -7976,15 +8026,30 @@ export class PolySwarmEngine extends EventEmitter {
         ? input.host_vendor_family?.trim() || null
         : this.resolveHostContext().vendor_family;
 
-    const { plan, deduplicated } = this.db.transaction(() => {
-      const existing = this.getCouncilPlan(input.swarm_id);
-      if (existing && existing.request_id === requestId) {
-        return { plan: existing, deduplicated: true };
+    const { plan, deduplicated, boardMessage } = this.db.transaction(() => {
+      this.assertSwarmWritable(input.swarm_id);
+      const planKey = councilPlanKey(input.swarm_id);
+      const reqKey = councilPlanRequestKey(input.swarm_id, requestId);
+      const existingLatest = this.getCouncilPlan(input.swarm_id);
+      const existingRequest =
+        this.db.getAppKv<CouncilPlanRecord>(reqKey) ??
+        (existingLatest && existingLatest.request_id === requestId ? existingLatest : null);
+      if (existingRequest) {
+        return { plan: existingRequest, deduplicated: true, boardMessage: null as BoardMessage | null };
       }
+
+      // Backfill legacy latest record into per-request store before advancing revision.
+      if (existingLatest) {
+        const priorReqKey = councilPlanRequestKey(input.swarm_id, existingLatest.request_id);
+        if (!this.db.getAppKv<CouncilPlanRecord>(priorReqKey)) {
+          this.db.setAppKv(priorReqKey, existingLatest);
+        }
+      }
+
       const next: CouncilPlanRecord = {
         swarm_id: input.swarm_id,
-        plan_id: existing?.plan_id ?? `plan-${crypto.randomUUID().slice(0, 8)}`,
-        revision: (existing?.revision ?? 0) + 1,
+        plan_id: existingLatest?.plan_id ?? `plan-${crypto.randomUUID().slice(0, 8)}`,
+        revision: (existingLatest?.revision ?? 0) + 1,
         request_id: requestId,
         summary,
         acceptance,
@@ -7992,26 +8057,28 @@ export class PolySwarmEngine extends EventEmitter {
         council_workers: councilWorkers,
         frozen_at: Date.now(),
       };
-      this.db.setAppKv(`council_plan:${input.swarm_id}`, next);
-      return { plan: next, deduplicated: false };
-    });
-
-    if (!deduplicated) {
       const lines = [
-        `[plan_frozen] ${plan.plan_id} · r${plan.revision}`,
-        plan.summary,
+        `[plan_frozen] ${next.plan_id} · r${next.revision}`,
+        next.summary,
       ];
-      if (plan.acceptance.length > 0) {
-        lines.push(`Acceptance: ${plan.acceptance.join("; ")}`);
+      if (next.acceptance.length > 0) {
+        lines.push(`Acceptance: ${next.acceptance.join("; ")}`);
       }
-      await this.postMessage({
+      this.db.setAppKv(planKey, next);
+      this.db.setAppKv(reqKey, next);
+      const posted = this.db.postBoardMessage({
         swarm_id: input.swarm_id,
         sender: "coordinator",
         channel: "main",
         tag: "update",
         text: lines.join("\n"),
-        suppressWake: true,
+        suppress_wake: true,
       });
+      return { plan: next, deduplicated: false, boardMessage: posted.message };
+    });
+
+    if (boardMessage) {
+      this.emit("board:message", boardMessage);
     }
     return { plan, deduplicated };
   }

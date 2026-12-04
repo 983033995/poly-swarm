@@ -290,4 +290,164 @@ describe("Team Flow persistence, scheduling, and host-aware Council deduplicatio
       db.close();
     }
   });
+
+  it("excludes researcher from default review_slots and previewTeamFlow gate while keeping verifier and ordinary research", () => {
+    const dataDir = makeDir("poly-flow-roles-");
+    const db = new PolySwarmDB(dataDir);
+    const config = loadPolySwarmConfig(path.join(dataDir, "backends.json"));
+    const engine = new PolySwarmEngine({ db, config });
+
+    try {
+      // 1) Built-in default roster must never put researcher seats (even high-effort grok/architect) into review_slots.
+      const defaultFlow = engine.getTeamFlowProfile();
+      const defaultRoster = new Map(engine.getStaffRoster().map((m) => [m.id, m]));
+      for (const mode of ["economy", "balanced", "rigorous"] as const) {
+        const slots = defaultFlow.modes[mode].review_slots;
+        assert.ok(slots.length > 0, `expected default verifier slots for ${mode}`);
+        for (const slot of slots) {
+          const member = defaultRoster.get(slot.staff_id ?? "");
+          assert.equal(member?.role, "verifier", `${mode}.review_slots must only contain verifier, got ${member?.id}:${member?.role}`);
+        }
+        assert.equal(
+          defaultFlow.modes[mode].council_pool.some((slot) => defaultRoster.get(slot.staff_id ?? "")?.role === "researcher"),
+          true,
+          `${mode}.council_pool should still include researcher/architect seats`,
+        );
+      }
+
+      // 2) Custom roster: high-effort researcher + lower-effort verifier + author.
+      const now = Date.now();
+      const customRoster: StaffRosterMember[] = [
+        {
+          id: "st-author",
+          name: "AuthorCodex",
+          title: "实现",
+          avatar: "leo",
+          backend: "codex",
+          model: "gpt-6.2-sol",
+          effort: "high",
+          role: "author",
+          capability: "author",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "st-researcher",
+          name: "DeepResearcher",
+          title: "调研",
+          avatar: "theo",
+          backend: "grok",
+          model: "grok-4.7",
+          effort: "xhigh",
+          role: "researcher",
+          capability: "research",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "st-verifier",
+          name: "FormalVerifier",
+          title: "审校",
+          avatar: "aria",
+          backend: "agy",
+          model: "gemini-4-pro",
+          effort: null,
+          role: "verifier",
+          capability: "verifier",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+      ];
+      db.setAppKv("staff_roster", customRoster);
+
+      const built = buildDefaultTeamFlowProfile(customRoster);
+      assert.deepEqual(
+        built.modes.rigorous.review_slots.map((s) => s.staff_id),
+        ["st-verifier"],
+      );
+
+      // 3) Explicitly placing researcher into review_slots[0] (even with strict readonly backend & cross-vendor) must fail previewTeamFlow gate.
+      engine.saveTeamFlowProfile({
+        enabled: true,
+        active_mode: "balanced",
+        modes: {
+          ...built.modes,
+          balanced: {
+            ...built.modes.balanced,
+            execute_slots: [{ staff_id: "st-author", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [
+              { staff_id: "st-researcher", backend: "grok", company_id: null, model: "grok-4.7", effort: "xhigh" },
+              { staff_id: "st-verifier", backend: "agy", company_id: null, model: "gemini-4-pro", effort: null },
+            ],
+          },
+        },
+        expected_revision: 0,
+      });
+
+      const blockedPreview = engine.previewTeamFlow("balanced");
+      assert.equal(blockedPreview.gate_ok, false);
+      assert.match(blockedPreview.gate_reason, /verifier/i);
+
+      // 4) Switching review_slots[0] to legitimate verifier passes previewTeamFlow gate.
+      engine.saveTeamFlowProfile({
+        modes: {
+          ...built.modes,
+          balanced: {
+            ...built.modes.balanced,
+            execute_slots: [{ staff_id: "st-author", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [{ staff_id: "st-verifier", backend: "agy", company_id: null, model: "gemini-4-pro", effort: null }],
+          },
+        },
+        expected_revision: 1,
+      });
+      const validPreview = engine.previewTeamFlow("balanced");
+      assert.equal(validPreview.gate_ok, true);
+
+      // 5) selectScheduledStaff: write tasks reject researcher even if listed in review_slots; read tasks still allow researcher.
+      const profiles: ScheduledStaffProfile[] = [
+        makeSeat({ staff_id: "st-author", backend: "codex", model: "gpt-6.2-sol", role: "author", capability: "author" }),
+        makeSeat({ staff_id: "st-researcher", backend: "grok", model: "grok-4.7", role: "researcher", capability: "research" }),
+      ];
+      const flowWithResearcherReview: TeamFlowProfile = {
+        ...built,
+        enabled: true,
+        modes: {
+          ...built.modes,
+          balanced: {
+            ...built.modes.balanced,
+            execute_slots: [{ staff_id: "st-author", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: null }],
+            review_slots: [{ staff_id: "st-researcher", backend: "grok", company_id: null, model: "grok-4.7", effort: null }],
+          },
+        },
+      };
+
+      const writeWithoutVerifier = selectScheduledStaff(
+        { brief: "Modify code", task: "write", strategy: "auto", risk: "normal", preview: true },
+        profiles,
+        strictVendorIndependent,
+        [],
+        flowWithResearcherReview,
+      );
+      assert.equal(writeWithoutVerifier.effective_strategy, "balanced");
+      assert.equal(writeWithoutVerifier.primary, null);
+      assert.equal(writeWithoutVerifier.reviewer, null);
+
+      const readResearch = selectScheduledStaff(
+        { brief: "Explore module boundaries", task: "read", strategy: "auto", risk: "normal", preview: true },
+        profiles,
+        strictVendorIndependent,
+        [],
+        flowWithResearcherReview,
+      );
+      assert.equal(readResearch.effective_strategy, "balanced");
+      assert.equal(readResearch.primary?.staff_id, "st-researcher");
+      assert.equal(readResearch.reviewer, null);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
 });

@@ -7333,6 +7333,64 @@ describe("Poly Swarm UI view models", () => {
       );
       assert.ok(warnHtml.includes("⚠ 同厂商 / 非只读拦截"));
 
+      // Researcher must not pass formal review gate or show "✓ 可正式审校", while remaining searchable under readonly filter & eligible for Council.
+      const researcherRoster: StaffRosterMember[] = [
+        { id: "st-codex", name: "DevCodex", title: "主力开发", avatar: "leo", backend: "codex", model: "gpt-6.2-sol", effort: "high", role: "author", capability: "author", enabled: true, created_at: 1, updated_at: 1 },
+        { id: "st-grok-res", name: "TheoRes", title: "深度调研", avatar: "theo", backend: "grok", model: "grok-4.7", effort: "xhigh", role: "researcher", capability: "research", enabled: true, created_at: 1, updated_at: 1 },
+        { id: "st-agy-ver", name: "AriaVer", title: "独立审校", avatar: "aria", backend: "agy", model: "gemini-4-pro", effort: null, role: "verifier", capability: "verifier", enabled: true, created_at: 1, updated_at: 1 },
+      ];
+      const makeBackends = (): DashboardSnapshot["backends"] => [
+        makeHealth("agy", 1),
+        makeHealth("codex", 1),
+        { ...makeHealth("agy", 1), backend: "grok" },
+      ];
+      const resSnap = makeSnapshot({
+        staff_roster: researcherRoster,
+        backends: makeBackends(),
+      });
+      const resInReviewFlowOpts = {
+        hostContext: { host: "antigravity" as const, vendor_family: "google", client_name: "Antigravity" },
+        teamFlow: {
+          version: 1 as const,
+          revision: 3,
+          enabled: true,
+          active_mode: "balanced" as const,
+          updated_at: 1000,
+          modes: {
+            economy: { council_enabled: false, council_mode: "host_plus_one" as const, council_pool: [], execute_slots: [], review_slots: [] },
+            balanced: {
+              council_enabled: true,
+              council_mode: "host_plus_one" as const,
+              council_pool: [{ staff_id: "st-grok-res", backend: "grok" as const, company_id: null, model: "grok-4.7", effort: "xhigh" }],
+              execute_slots: [{ staff_id: "st-codex", backend: "codex" as const, company_id: null, model: "gpt-6.2-sol", effort: "high" }],
+              review_slots: [{ staff_id: "st-grok-res", backend: "grok" as const, company_id: null, model: "grok-4.7", effort: "xhigh" }],
+            },
+            rigorous: { council_enabled: true, council_mode: "dual_external" as const, council_pool: [], execute_slots: [], review_slots: [] },
+          },
+        },
+      };
+      const researcherWarnHtml = renderGlobalStaff(resSnap, {}, "all", "", false, resInReviewFlowOpts);
+      assert.ok(researcherWarnHtml.includes("⚠ 同厂商 / 非只读拦截"));
+      assert.equal(researcherWarnHtml.includes("✓ 异厂商门禁"), false);
+      assert.ok(researcherWarnHtml.includes("⚠ 非正式审校席"));
+      assert.ok(researcherWarnHtml.includes("只读 · 调研席"));
+      assert.ok(/data-action="flow-assign-staff"[^>]*data-station="review"[^>]*data-staff-id="st-grok-res"[^>]*\sdisabled\b/.test(researcherWarnHtml));
+      assert.equal(/data-action="flow-assign-staff"[^>]*data-station="council"[^>]*data-staff-id="st-grok-res"[^>]*\sdisabled\b/.test(researcherWarnHtml), false);
+
+      // Ordinary readonly filter still discovers researcher (and verifier) without marking researcher as formal review ready.
+      const readonlyFilteredHtml = renderGlobalStaff(resSnap, {}, "readonly", "", false, resInReviewFlowOpts);
+      assert.ok(readonlyFilteredHtml.includes('draggable="true" data-staff-id="st-grok-res"'));
+      assert.ok(readonlyFilteredHtml.includes('draggable="true" data-staff-id="st-agy-ver"'));
+      assert.equal(readonlyFilteredHtml.includes('draggable="true" data-staff-id="st-codex"'), false);
+
+      // Default team flow fallback selects legitimate verifier (not high-effort researcher) and passes cross-vendor gate.
+      const defaultCanvasHtml = renderGlobalStaff(resSnap, {}, "all", "", false, {
+        hostContext: { host: "antigravity" as const, vendor_family: "google", client_name: "Antigravity" },
+      });
+      assert.ok(defaultCanvasHtml.includes("✓ 异厂商门禁"));
+      assert.ok(defaultCanvasHtml.includes("✓ 可正式审校"));
+      assert.equal(/data-action="flow-assign-staff"[^>]*data-station="review"[^>]*data-staff-id="st-agy-ver"[^>]*\sdisabled\b/.test(defaultCanvasHtml), false);
+
       const closedRules = renderAdvancedRulesModal(snap, {
         policyEditScope: "global_ui",
         historyBrowsingMode: false,

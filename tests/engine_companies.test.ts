@@ -2349,4 +2349,110 @@ describe("reviewed_change team task contract and projection", () => {
       db.close();
     }
   });
+
+  it("blocks researcher from formal write review across planStaffSchedule and previewTeamFlow while preserving task=read and verifier", async () => {
+    const { db, engine } = makeEngine({
+      backends: Object.fromEntries(
+        ["claude-code", "cursor", "opencode", "qoder", "trae", "codebuddy"].map((id) => [id, { enabled: false }]),
+      ),
+      requireIndependentReviewForMerge: false,
+    });
+    try {
+      const repoRoot = await initRepo();
+      for (const backend of ["codex", "grok", "agy"] as const) {
+        installFakeAdapter(engine, backend);
+        db.upsertCompany({ id: `fixture-${backend}`, backend, name: backend });
+      }
+      const baseRoster = [
+        {
+          id: "writer-codex",
+          name: "writer-codex",
+          backend: "codex" as const,
+          company_id: "fixture-codex",
+          model: "gpt-6.2-sol",
+          effort: "high",
+          role: "author" as const,
+          capability: "author" as const,
+        },
+        {
+          id: "researcher-grok",
+          name: "researcher-grok",
+          backend: "grok" as const,
+          company_id: "fixture-grok",
+          model: "grok-4.7",
+          effort: "xhigh",
+          role: "researcher" as const,
+          capability: "research" as const,
+        },
+      ];
+      db.setAppKv("staff_roster", baseRoster);
+
+      // Save Team Flow putting researcher-grok in review_slots[0]: preview and write schedule both reject it.
+      engine.saveTeamFlowProfile({
+        enabled: true,
+        active_mode: "balanced",
+        modes: {
+          economy: { council_enabled: false, council_mode: "host_plus_one", council_pool: [], execute_slots: [], review_slots: [] },
+          balanced: {
+            council_enabled: false,
+            council_mode: "host_plus_one",
+            council_pool: [{ staff_id: "researcher-grok", backend: "grok", company_id: "fixture-grok", model: "grok-4.7", effort: "xhigh" }],
+            execute_slots: [{ staff_id: "writer-codex", backend: "codex", company_id: "fixture-codex", model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [{ staff_id: "researcher-grok", backend: "grok", company_id: "fixture-grok", model: "grok-4.7", effort: "xhigh" }],
+          },
+          rigorous: { council_enabled: false, council_mode: "host_plus_one", council_pool: [], execute_slots: [], review_slots: [] },
+        },
+        expected_revision: 0,
+      });
+
+      assert.equal(engine.previewTeamFlow("balanced").gate_ok, false);
+      const blockedWrite = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Write fix", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot },
+      );
+      assert.equal(blockedWrite.effective_strategy, "balanced");
+      assert.equal(blockedWrite.primary, null);
+      assert.equal(blockedWrite.reviewer, null);
+      assert.ok(blockedWrite.excluded.some((item) => item.staff_id === "researcher-grok"));
+
+      // Ordinary research (task: "read") still schedules researcher-grok cleanly.
+      const readPlan = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Inspect architecture", task: "read", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot },
+      );
+      assert.equal(readPlan.primary?.staff_id, "researcher-grok");
+      assert.equal(readPlan.reviewer, null);
+
+      // Add legitimate cross-vendor verifier and reset Team Flow defaults: default review_slots picks verifier, not researcher.
+      db.setAppKv("staff_roster", [
+        ...baseRoster,
+        {
+          id: "verifier-agy",
+          name: "verifier-agy",
+          backend: "agy" as const,
+          company_id: "fixture-agy",
+          model: "gemini-4-pro",
+          effort: null,
+          role: "verifier" as const,
+          capability: "verifier" as const,
+        },
+      ]);
+      const resetFlow = engine.resetTeamFlowProfile(1);
+      assert.deepEqual(
+        resetFlow.modes.rigorous.review_slots.map((s) => s.staff_id),
+        ["verifier-agy"],
+      );
+      assert.equal(engine.previewTeamFlow("balanced").gate_ok, true);
+
+      const writePlan = await engine.planStaffSchedule(
+        STAFF_SCHEDULE_SCHEMA.parse({ brief: "Write fix", task: "write", strategy: "auto", risk: "normal", preview: true }),
+        { repoRoot },
+      );
+      assert.equal(writePlan.primary?.staff_id, "writer-codex");
+      assert.equal(writePlan.reviewer?.staff_id, "verifier-agy");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
 });

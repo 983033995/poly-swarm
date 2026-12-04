@@ -42,8 +42,10 @@ import { isReadonlyBuiltinIdentity, READONLY_BUILTIN_IDENTITY_IDS } from "../sha
 import {
   buildDefaultTeamFlowProfile,
   detectHostContext,
+  isFormalReviewerRole,
   matchesTeamFlowSlot,
   resolveCouncilParticipants,
+  resolveStaffEffectiveRole,
   rosterMemberToCouncilCandidate,
 } from "../shared/team_flow.js";
 import { inferVendorFamily } from "../shared/vendor_family.js";
@@ -1278,8 +1280,18 @@ export function renderGlobalStaff(
 
   const isStrictReadonlyBackend = (backend: RealBackendId) =>
     health.get(backend)?.supports_strict_readonly === 1 && backend !== "opencode";
-  const isMemberReadonlyEligible = (member: StaffRosterMember) =>
-    member.enabled && ["verifier", "researcher"].includes(member.role) && isStrictReadonlyBackend(member.backend);
+  const effectiveRoleOf = (member: StaffRosterMember) =>
+    resolveStaffEffectiveRole(member, snap.dispatch_policy?.identities);
+  const isMemberStrictReadonly = (member: StaffRosterMember) => {
+    const role = effectiveRoleOf(member);
+    return member.enabled && (role === "verifier" || role === "researcher") && isStrictReadonlyBackend(member.backend);
+  };
+  const isMemberFormalReviewEligible = (member: StaffRosterMember) =>
+    member.enabled && isFormalReviewerRole(effectiveRoleOf(member)) && isStrictReadonlyBackend(member.backend);
+  const isMemberExecuteEligible = (member: StaffRosterMember) => {
+    const role = effectiveRoleOf(member);
+    return member.enabled && (role === "author" || role === "worker");
+  };
   const vendorTitleFor = (member: { backend: RealBackendId; company_id?: string | null }) => {
     const company = agyCompanies.get(member.company_id ?? "");
     return company?.name ?? (
@@ -1301,7 +1313,7 @@ export function renderGlobalStaff(
     dataDir: snap.data_dir,
     transport: "http",
   });
-  const teamFlow = flowOptions.teamFlow ?? snap.team_flow ?? buildDefaultTeamFlowProfile(roster);
+  const teamFlow = flowOptions.teamFlow ?? snap.team_flow ?? buildDefaultTeamFlowProfile(roster, snap.dispatch_policy?.identities);
   const activeMode = teamFlow.active_mode;
   const modeCfg = teamFlow.modes[activeMode];
   const saving = Boolean(flowOptions.saving);
@@ -1334,6 +1346,7 @@ export function renderGlobalStaff(
 
   const primaryExecuteSlot = modeCfg.execute_slots[0];
   const primaryExecuteMember = primaryExecuteSlot ? resolveSlotMember(primaryExecuteSlot) : undefined;
+  const primaryExecuteEligible = primaryExecuteMember ? isMemberExecuteEligible(primaryExecuteMember) : false;
   const primaryExecuteFamily = primaryExecuteMember
     ? vendorFamilyOf(primaryExecuteMember)
     : primaryExecuteSlot
@@ -1347,20 +1360,34 @@ export function renderGlobalStaff(
     : primaryReviewSlot
       ? inferVendorFamily(primaryReviewSlot.backend, primaryReviewSlot.model)
       : null;
-  const primaryReviewReadonly = primaryReviewMember ? isMemberReadonlyEligible(primaryReviewMember) : false;
+  const primaryReviewRole = primaryReviewMember ? effectiveRoleOf(primaryReviewMember) : null;
+  const primaryReviewEligible = primaryReviewMember ? isMemberFormalReviewEligible(primaryReviewMember) : false;
+  const sameBackendBlocked = Boolean(
+    primaryExecuteMember &&
+    primaryReviewMember &&
+    primaryExecuteMember.backend === primaryReviewMember.backend,
+  );
   const crossVendorGateOk = Boolean(
+    primaryExecuteEligible &&
+    primaryReviewEligible &&
     primaryExecuteFamily &&
     primaryReviewFamily &&
-    primaryReviewReadonly &&
+    !sameBackendBlocked &&
     primaryExecuteFamily !== primaryReviewFamily,
   );
   const gateDetailText = !primaryExecuteSlot || !primaryReviewSlot
     ? words("需先配置执行与审校首选席位", "Assign execute and review slots")
-    : !primaryReviewReadonly
-      ? words("审校首选缺少只读资质", "Primary reviewer lacks strict read-only lock")
-      : primaryExecuteFamily === primaryReviewFamily
-        ? words(`同厂商 (${primaryReviewFamily}) 将触发门禁拦截`, `Same vendor (${primaryReviewFamily}) blocked by gate`)
-        : words(`${primaryExecuteFamily} ↔ ${primaryReviewFamily} · 严格只读`, `${primaryExecuteFamily} ↔ ${primaryReviewFamily} · strict read-only`);
+    : !primaryExecuteMember || !primaryExecuteEligible
+      ? words("执行首选需为已启用的实现席位", "Primary executor must be an enabled writer")
+      : !primaryReviewMember || !primaryReviewMember.enabled
+        ? words("审校首选席位不可用或已停用", "Primary reviewer is unavailable or disabled")
+        : !primaryReviewRole || !isFormalReviewerRole(primaryReviewRole)
+          ? words("调研/非审校席不可用于正式审校（仅支持 verifier）", "Non-verifier role cannot perform formal review (requires verifier)")
+          : !primaryReviewEligible
+            ? words("审校首选缺少只读资质", "Primary reviewer lacks strict read-only lock")
+            : sameBackendBlocked || primaryExecuteFamily === primaryReviewFamily
+              ? words(`同厂商 (${primaryReviewFamily}) 将触发门禁拦截`, `Same vendor (${primaryReviewFamily}) blocked by gate`)
+              : words(`${primaryExecuteFamily} ↔ ${primaryReviewFamily} · 严格只读`, `${primaryExecuteFamily} ↔ ${primaryReviewFamily} · strict read-only`);
 
   const renderSlotControls = (station: "council" | "execute" | "review", idx: number, total: number) => `<div class="flow-slot-actions">
     <button type="button" class="btn-mini-icon" data-action="flow-move-slot" data-station="${station}" data-index="${idx}" data-dir="up" ${idx === 0 || saving ? "disabled" : ""} aria-label="${words("上移", "Move up")}">↑</button>
@@ -1416,8 +1443,15 @@ export function renderGlobalStaff(
         const skipReason = member ? skippedCouncilReasons.get(member.id) : undefined;
         const isActiveCouncil = station === "council" && member && activeCouncilIds.has(member.id);
         const isHostSkipped = station === "council" && skipReason === "same_vendor_as_host";
-        const reviewBad = station === "review" && member && !isMemberReadonlyEligible(member);
-        const reviewSameVendor = station === "review" && Boolean(primaryExecuteFamily && vf === primaryExecuteFamily);
+        const memberEffRole = member ? effectiveRoleOf(member) : null;
+        const slotDisabledBad = (station === "execute" || station === "review") && member && !member.enabled;
+        const execRoleBad = station === "execute" && member && member.enabled && !isMemberExecuteEligible(member);
+        const reviewRoleBad = station === "review" && member && memberEffRole !== null && !isFormalReviewerRole(memberEffRole);
+        const reviewRoBad = station === "review" && member && memberEffRole !== null && isFormalReviewerRole(memberEffRole) && !isStrictReadonlyBackend(member.backend);
+        const reviewSameVendor = station === "review" && Boolean(
+          (primaryExecuteMember && member && primaryExecuteMember.backend === member.backend) ||
+          (primaryExecuteFamily && vf === primaryExecuteFamily),
+        );
         const tierLabel =
           station === "council"
             ? (isActiveCouncil ? words("已选中", "Selected") : `#${idx + 1}`)
@@ -1450,7 +1484,10 @@ export function renderGlobalStaff(
               ${isHostSkipped ? `<span class="badge badge-dim">${label("sameHostSkipped")}</span>` : ""}
               ${skipReason === "duplicate_vendor_family" ? `<span class="badge badge-dim">${words("同厂商顺延", "Duplicate vendor")}</span>` : ""}
               ${skipReason === "ineligible" ? `<span class="badge badge-warn">${words("已停用", "Disabled")}</span>` : ""}
-              ${reviewBad ? `<span class="badge badge-warn">⚠ ${words("非严格只读", "No RO lock")}</span>` : ""}
+              ${slotDisabledBad ? `<span class="badge badge-warn">⚠ ${label("disabled")}</span>` : ""}
+              ${execRoleBad ? `<span class="badge badge-warn">⚠ ${words("非实现席", "Not writer")}</span>` : ""}
+              ${reviewRoleBad ? `<span class="badge badge-warn">⚠ ${words("非正式审校席", "Not verifier")}</span>` : ""}
+              ${reviewRoBad ? `<span class="badge badge-warn">⚠ ${words("非严格只读", "No RO lock")}</span>` : ""}
               ${reviewSameVendor ? `<span class="badge badge-warn">⚠ ${words("同执行厂商", "Same vendor")}</span>` : ""}
             </div>
           </div>
@@ -1464,7 +1501,7 @@ export function renderGlobalStaff(
     const hay = `${member.name} ${member.title} ${member.backend} ${member.model} ${member.bio ?? ""} ${agyCompanies.get(member.company_id ?? "")?.name ?? ""}`;
     if (!matches(hay)) return false;
     if (filter === "all") return true;
-    if (filter === "readonly") return isMemberReadonlyEligible(member);
+    if (filter === "readonly") return isMemberStrictReadonly(member);
     return member.capability === filter;
   });
 
@@ -1540,7 +1577,7 @@ export function renderGlobalStaff(
       <div class="flow-gate-bridge" role="status" title="${esc(gateDetailText)}">
         <span class="flow-gate-arrow" aria-hidden="true">→</span>
         <span class="badge ${crossVendorGateOk ? "badge-ok" : "badge-warn"} flow-gate-pill">${crossVendorGateOk ? label("crossVendorGateOk") : label("crossVendorGateWarn")}</span>
-        <small class="muted flow-gate-sub">${gateDetailText}</small>
+        <small class="muted flow-gate-sub">${esc(gateDetailText)}</small>
       </div>
 
       <article class="panel-card flow-station flow-station-review" data-flow-station="review">
@@ -1588,8 +1625,11 @@ export function renderGlobalStaff(
             .map((member) => {
               const performance = performanceByStaff.get(member.id);
               const strictOk = isStrictReadonlyBackend(member.backend);
-              const readonlyReady = isMemberReadonlyEligible(member);
-              const company = agyCompanies.get(member.company_id ?? "");
+              const effRole = effectiveRoleOf(member);
+              const formalReviewReady = isMemberFormalReviewEligible(member);
+              const researchReadonlyReady = isMemberStrictReadonly(member) && !formalReviewReady;
+              const canAssignExec = isMemberExecuteEligible(member);
+              const canAssignReview = member.enabled && isFormalReviewerRole(effRole);
               const spend = member.backend === "agy" && snap.agy_company_usage
                 ? snap.agy_company_usage.find((item) => item.key === (member.company_id ?? "agy")) : usageByBackend.get(member.backend);
               const vendorTitle = vendorTitleFor(member);
@@ -1608,9 +1648,13 @@ export function renderGlobalStaff(
                   </div>
                   <div class="pill-row">
                     <span class="badge staff-vendor-chip"><i class="company-dot" style="--company:${brand(member.backend)}"></i>${esc(vendorTitle)}</span>
-                    <span class="badge ${readonlyReady ? "badge-ok" : ""}">${readonlyReady ? label("readonlyEligible") : label("writeOrAuxOnly")}</span>
+                    ${formalReviewReady
+                      ? `<span class="badge badge-ok">${label("readonlyEligible")}</span>`
+                      : researchReadonlyReady
+                        ? `<span class="badge">${words("只读 · 调研席", "Read-only · research")}</span>`
+                        : `<span class="badge">${label("writeOrAuxOnly")}</span>`}
                     ${!member.enabled ? `<span class="badge">${label("disabled")}</span>` : ""}
-                    ${(!strictOk || member.backend === "opencode") && ["verifier", "researcher"].includes(member.role) ? `<span class="badge badge-warn">⚠ ${label("noReadonlyLock")}</span>` : ""}
+                    ${(!strictOk || member.backend === "opencode") && ["verifier", "researcher"].includes(effRole) ? `<span class="badge badge-warn">⚠ ${label("noReadonlyLock")}</span>` : ""}
                   </div>
                 </div>
                 <div class="staff-showcase">
@@ -1635,8 +1679,8 @@ export function renderGlobalStaff(
                   </small>
                   <div class="staff-quick-assign">
                     <button type="button" class="btn-mini-pill" data-action="flow-assign-staff" data-station="council" data-staff-id="${esc(member.id)}" ${!member.enabled || saving ? "disabled" : ""}>+ ① ${words("定案", "Council")}</button>
-                    <button type="button" class="btn-mini-pill" data-action="flow-assign-staff" data-station="execute" data-staff-id="${esc(member.id)}" ${!member.enabled || saving ? "disabled" : ""}>+ ② ${words("执行", "Exec")}</button>
-                    <button type="button" class="btn-mini-pill" data-action="flow-assign-staff" data-station="review" data-staff-id="${esc(member.id)}" ${!member.enabled || saving ? "disabled" : ""}>+ ③ ${words("审校", "Review")}</button>
+                    <button type="button" class="btn-mini-pill" data-action="flow-assign-staff" data-station="execute" data-staff-id="${esc(member.id)}" ${!canAssignExec || saving ? "disabled" : ""} title="${esc(!canAssignExec && member.enabled ? words("仅 author/worker 角色可加入研发执行", "Only author/worker role can be assigned to Execute") : words("加入 ② 研发执行", "Add to ② Execute"))}">+ ② ${words("执行", "Exec")}</button>
+                    <button type="button" class="btn-mini-pill" data-action="flow-assign-staff" data-station="review" data-staff-id="${esc(member.id)}" ${!canAssignReview || saving ? "disabled" : ""} title="${esc(!canAssignReview && member.enabled ? words("仅 verifier 角色可加入正式审校", "Only verifier role can be assigned to formal Review") : words("加入 ③ 独立审校", "Add to ③ Review"))}">+ ③ ${words("审校", "Review")}</button>
                   </div>
                 </div>
               </article>`;

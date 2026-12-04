@@ -11,7 +11,9 @@ import type {
   TeamFlowModeConfig,
   TeamFlowProfile,
   TeamFlowSlotRef,
+  WorkerRole,
 } from "./types.js";
+import { isReadonlyBuiltinIdentity } from "./role_skills.js";
 import { inferVendorFamily } from "./vendor_family.js";
 
 const BUILTIN_REAL_BACKENDS = new Set<BuiltinRealBackendId>([
@@ -125,13 +127,52 @@ function dedupeSlots(slots: readonly TeamFlowSlotRef[]): TeamFlowSlotRef[] {
   return out;
 }
 
-export function buildDefaultTeamFlowProfile(roster: readonly StaffRosterMember[] = []): TeamFlowProfile {
+const VERIFIER_BUILTIN_IDENTITIES = new Set([
+  "verifier",
+  "sec-auditor",
+  "perf-reviewer",
+  "qa-challenger",
+]);
+
+export function isFormalReviewerRole(role: WorkerRole): boolean {
+  return role === "verifier";
+}
+
+export function resolveStaffEffectiveRole(
+  member: Pick<StaffRosterMember, "role" | "identity_id">,
+  identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
+): WorkerRole {
+  if (member.role === "verifier" || member.role === "researcher") {
+    return member.role;
+  }
+  const id = member.identity_id?.trim();
+  if (!id || !isReadonlyBuiltinIdentity(id)) {
+    return member.role;
+  }
+  if (identities) {
+    const tpl = identities[id];
+    if (!tpl?.enabled) return member.role;
+    return tpl.base_role === "verifier" || tpl.base_role === "researcher" ? tpl.base_role : "verifier";
+  }
+  return VERIFIER_BUILTIN_IDENTITIES.has(id) ? "verifier" : "researcher";
+}
+
+export function buildDefaultTeamFlowProfile(
+  roster: readonly StaffRosterMember[] = [],
+  identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
+): TeamFlowProfile {
   const enabled = roster.filter((m) => m.enabled);
-  const writers = enabled.filter((m) => m.role === "author" || m.role === "worker");
-  const reviewers = enabled.filter((m) => m.role === "verifier" || m.role === "researcher");
+  const roleOf = (m: StaffRosterMember) => resolveStaffEffectiveRole(m, identities);
+  const writers = enabled.filter((m) => {
+    const role = roleOf(m);
+    return role === "author" || role === "worker";
+  });
+  const reviewers = enabled.filter((m) => isFormalReviewerRole(roleOf(m)));
   const councilOrdered = [...enabled].sort((a, b) => {
-    const rank = (m: StaffRosterMember) =>
-      m.capability === "architect" ? 0 : m.role === "verifier" ? 1 : m.role === "researcher" ? 2 : 3;
+    const rank = (m: StaffRosterMember) => {
+      const role = roleOf(m);
+      return m.capability === "architect" ? 0 : role === "verifier" ? 1 : role === "researcher" ? 2 : 3;
+    };
     return rank(a) - rank(b);
   });
 
@@ -142,13 +183,10 @@ export function buildDefaultTeamFlowProfile(roster: readonly StaffRosterMember[]
     } else if (mode === "rigorous") {
       modeWriters.sort((a, b) => effortScore(b.effort) - effortScore(a.effort));
     }
-    const modeReviewers = [...reviewers].sort((a, b) =>
-      mode === "rigorous"
-        ? effortScore(b.effort) - effortScore(a.effort)
-        : a.role === "verifier" && b.role !== "verifier"
-          ? -1
-          : 0,
-    );
+    const modeReviewers = [...reviewers];
+    if (mode === "rigorous") {
+      modeReviewers.sort((a, b) => effortScore(b.effort) - effortScore(a.effort));
+    }
     return {
       council_enabled: mode === "rigorous",
       council_mode: "host_plus_one",
@@ -227,8 +265,9 @@ function sanitizeSlots(raw: unknown, fallback: readonly TeamFlowSlotRef[]): Team
 export function normalizeTeamFlowProfile(
   raw: unknown,
   fallbackRoster: readonly StaffRosterMember[] = [],
+  identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
 ): TeamFlowProfile {
-  const base = buildDefaultTeamFlowProfile(fallbackRoster);
+  const base = buildDefaultTeamFlowProfile(fallbackRoster, identities);
   if (!raw || typeof raw !== "object") return base;
   const obj = raw as Record<string, unknown>;
   const activeMode: TeamFlowMode =
