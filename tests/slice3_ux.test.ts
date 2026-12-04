@@ -165,6 +165,9 @@ describe("Slice 3 UX, interrupt redirect, contained media, and plan freeze", () 
         const snap = await engine.getDashboardSnapshot(swarm.id);
         return snap.workers.find((w) => w.name === "dev")?.state !== "working";
       });
+      // A late click must not replay a message already consumed by the worker.
+      assert.throws(() => engine.interruptAndRedirectWorker(swarm.id, "dev", posted.message.seq), /queued instruction/);
+      assert.deepEqual(engine.interruptMentionedRunningWorkers(swarm.id, posted.message), []);
     } finally {
       engine.shutdown();
       db.close();

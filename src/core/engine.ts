@@ -1719,7 +1719,7 @@ export class PolySwarmEngine extends EventEmitter {
   }
 
   private isWorktreeDirtySync(workspacePath: string): boolean {
-    return Boolean(execFileSync("git", ["status", "--porcelain=v1", "-z", "-uall"], {
+    return Boolean(execFileSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"], {
       cwd: workspacePath, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
     }));
   }
@@ -7879,23 +7879,21 @@ export class PolySwarmEngine extends EventEmitter {
     if (!this.isSeatActive(worker)) {
       throw new Error(`Worker '@${workerName}' seat is not active.`);
     }
-    const resolvedSeq =
-      triggerSeq ??
-      this.db.getPendingDispatch(swarmId, workerName)?.trigger_seq ??
-      this.db.readBoardTail(swarmId, 1)[0]?.seq ??
-      0;
-    if (!Number.isInteger(resolvedSeq) || resolvedSeq <= 0) {
-      throw new Error(`No target message seq available to redirect '@${workerName}'.`);
+    const pending = this.db.getPendingDispatch(swarmId, workerName);
+    const resolvedSeq = triggerSeq ?? pending?.trigger_seq;
+    if (!pending || pending.status !== "pending" || pending.trigger_seq !== resolvedSeq) {
+      throw new Error("Only the current queued instruction can redirect an earlier turn.");
     }
-    if (!this.db.getBoardMessage(swarmId, resolvedSeq)) {
-      throw new Error(`Board message #${resolvedSeq} not found in swarm '${swarmId}'.`);
+    const message = this.db.getBoardMessage(swarmId, resolvedSeq);
+    if (!message || message.sender !== "user" || message.suppress_wake) {
+      throw new Error("Redirect requires a queued user instruction.");
     }
-    const cancelled = this.cancelWorkerTurn(swarmId, workerName, { skipReviewSlotPromotion: true });
-    this.db.transaction(() => {
-      this.preserveUncertainRecoveryBeforeEnqueueInTx(swarmId, workerName);
-      this.db.enqueuePendingDispatch(swarmId, workerName, resolvedSeq);
-    });
-    this.scheduleWorkerRun(swarmId, workerName, resolvedSeq, { alreadyEnqueued: true });
+    const key = this.workerKey(swarmId, workerName);
+    const controller = this.activeControllers.get(key);
+    const cancelled = this.cancelQueuedWaits(key) || Boolean(controller);
+    if (controller) controller.abort();
+    // The accepted instruction is already durable. Let the old claim unwind;
+    // clearing/recreating the queue here can replay an already-started turn.
     return {
       cancelled,
       worker_name: workerName,
@@ -7928,12 +7926,11 @@ export class PolySwarmEngine extends EventEmitter {
     for (const worker of this.db.listWorkers(swarmId)) {
       if (!mentioned.has(worker.name.toLowerCase())) continue;
       if (!this.isSeatActive(worker, seatMap)) continue;
-      const isRunning =
-        worker.state === "working" ||
-        this.runningWorkers.has(this.workerKey(swarmId, worker.name));
-      if (!isRunning) continue;
-      this.interruptAndRedirectWorker(swarmId, worker.name, message.seq);
-      interrupted.push(worker.name);
+      const pending = this.db.getPendingDispatch(swarmId, worker.name);
+      if (pending?.status !== "pending" || pending.trigger_seq !== message.seq) continue;
+      if (this.interruptAndRedirectWorker(swarmId, worker.name, message.seq).cancelled) {
+        interrupted.push(worker.name);
+      }
     }
     return interrupted;
   }
