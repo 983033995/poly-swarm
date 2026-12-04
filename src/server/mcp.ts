@@ -2064,6 +2064,7 @@ export function createPolySwarmMcpServer(
         });
         const snapshot = await engine.getDashboardSnapshot(args.swarm_id ?? null, {
           surface: args.surface,
+          repoRoot: args.repo_root ?? null,
         });
         return okJson("Updated dispatch policy", {
           dispatch_policy: dispatchPolicy as unknown as Record<string, unknown>,
@@ -2187,20 +2188,24 @@ export function createPolySwarmMcpServer(
     async (args) => {
       try {
         const hostOpts = { clientName: detectedClientName(), transport: "mcp" as const };
+        const target = {
+          swarmId: args.swarm_id ?? null,
+          repoRoot: args.repo_root ?? null,
+        };
         if (args.op === "get" || args.op === "preview") {
-          return okJson("ok", engine.previewTeamFlow(args.mode, hostOpts));
+          return okJson("ok", engine.previewTeamFlow(args.mode, { ...hostOpts, ...target }));
         }
         if (args.op === "reset") {
-          engine.resetTeamFlowProfile(args.expected_revision);
-          return okJson("Reset team flow", engine.previewTeamFlow(undefined, hostOpts));
+          engine.resetTeamFlowProfile(args.expected_revision, target);
+          return okJson("Reset team flow", engine.previewTeamFlow(undefined, { ...hostOpts, ...target }));
         }
         engine.saveTeamFlowProfile({
           ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
           ...(args.active_mode !== undefined ? { active_mode: args.active_mode } : {}),
           ...(args.modes ? { modes: args.modes } : {}),
           ...(args.expected_revision !== undefined ? { expected_revision: args.expected_revision } : {}),
-        });
-        return okJson("Saved team flow", engine.previewTeamFlow(undefined, hostOpts));
+        }, target);
+        return okJson("Saved team flow", engine.previewTeamFlow(undefined, { ...hostOpts, ...target }));
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }

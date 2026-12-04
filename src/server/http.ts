@@ -326,7 +326,9 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           previewMode === "economy" || previewMode === "balanced" || previewMode === "rigorous"
             ? previewMode
             : undefined;
-        sendJson(res, 200, engine.previewTeamFlow(mode, { transport: "http" }));
+        const swarmId = url.searchParams.get("swarm_id")?.trim() || null;
+        const repoRoot = url.searchParams.get("repo_root")?.trim() || null;
+        sendJson(res, 200, engine.previewTeamFlow(mode, { transport: "http", swarmId, repoRoot }));
         return;
       }
 
@@ -336,15 +338,19 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
         const parsed = TEAM_FLOW_REQUEST.safeParse(raw);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
-        const { op, mode, enabled, active_mode, modes, expected_revision } = parsed.data;
+        const { op, mode, enabled, active_mode, modes, expected_revision, swarm_id, repo_root } = parsed.data;
+        const target = {
+          swarmId: swarm_id ?? null,
+          repoRoot: repo_root ?? null,
+        };
         try {
           if (op === "get" || op === "preview") {
-            sendJson(res, 200, engine.previewTeamFlow(mode, { transport: "http" }));
+            sendJson(res, 200, engine.previewTeamFlow(mode, { transport: "http", ...target }));
             return;
           }
           if (op === "reset") {
-            engine.resetTeamFlowProfile(expected_revision);
-            sendJson(res, 200, engine.previewTeamFlow(undefined, { transport: "http" }));
+            engine.resetTeamFlowProfile(expected_revision, target);
+            sendJson(res, 200, engine.previewTeamFlow(undefined, { transport: "http", ...target }));
             return;
           }
           engine.saveTeamFlowProfile({
@@ -352,8 +358,8 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
             ...(active_mode !== undefined ? { active_mode } : {}),
             ...(modes ? { modes } : {}),
             ...(expected_revision !== undefined ? { expected_revision } : {}),
-          });
-          sendJson(res, 200, engine.previewTeamFlow(undefined, { transport: "http" }));
+          }, target);
+          sendJson(res, 200, engine.previewTeamFlow(undefined, { transport: "http", ...target }));
         } catch (err) {
           if (err instanceof TeamFlowRevisionConflictError) {
             throw new HttpError(409, err.message);
@@ -508,7 +514,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           patch,
           reset: Boolean(body.reset),
         });
-        const snapshot = await engine.getDashboardSnapshot(swarmId, { surface });
+        const snapshot = await engine.getDashboardSnapshot(swarmId, { surface, repoRoot });
         sendJson(res, 200, { dispatch_policy: dispatchPolicy, snapshot });
         return;
       }

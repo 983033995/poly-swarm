@@ -142,6 +142,9 @@ import {
 import {
   buildDefaultTeamFlowProfile,
   cloneTeamFlowProfile,
+  diffTeamFlowPatch,
+  isFormalReviewerRole,
+  resolveStaffEffectiveRole,
   sameTeamFlowSlot,
   slotRefFromRosterMember,
 } from "../shared/team_flow.js";
@@ -686,7 +689,7 @@ function currentSurface(): "workbench" | "global" {
 let draggingStaffId: string | null = null;
 
 function effectiveTeamFlowProfile(snap: DashboardSnapshot): TeamFlowProfile {
-  return state.teamFlowDraft ?? snap.team_flow ?? buildDefaultTeamFlowProfile(snap.staff_roster ?? []);
+  return state.teamFlowDraft ?? snap.team_flow ?? buildDefaultTeamFlowProfile(snap.staff_roster ?? [], snap.dispatch_policy?.identities);
 }
 
 function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
@@ -754,7 +757,7 @@ function computeRenderDigest(): string {
       state.selectedArchiveConvId, state.archiveUnassignedOpen, state.archiveRenamingConvId,
       state.globalTab === "history" ? snap.conversation_archives : null,
       state.policyEditScope, state.expandedIdentityId ?? "", state.newIdentityOpen, state.savingPolicy,
-      state.advancedRulesOpen ? [policySig, snap.dispatch_policy, state.selectedSwarmId ?? "", snap.swarm?.id ?? ""] : null,
+      policySig, snap.dispatch_policy, state.selectedSwarmId ?? "", snap.swarm?.id ?? "", snap.swarm?.repo_root ?? "",
       state.modelsLoading, state.modelsLoaded, state.backendModels,
       state.savingAllConfigs, state.savingBackends.size, draftsSig,
       backendsSig, snap.backend_configs ?? {},
@@ -1178,9 +1181,7 @@ const pollScheduler = createPollScheduler<{
     const request = ++dashboardRequest;
     const scope =
       surf === "global" &&
-      state.advancedRulesOpen &&
       state.globalTab === "hr" &&
-      state.policyEditScope !== "global_ui" &&
       state.selectedSwarmId;
     const target = dashboardTarget({
       surface: surf,
@@ -1886,7 +1887,7 @@ async function savePolicyUpdate(params: {
       {
         scope: params.scope,
         ...(snap?.swarm?.id ? { swarm_id: snap.swarm.id } : {}),
-        ...(snap?.swarm?.repo_root ? { repo_root: snap.swarm.repo_root } : {}),
+        ...(snap?.swarm?.repo_root || state.repoRoot ? { repo_root: snap?.swarm?.repo_root ?? state.repoRoot } : {}),
         surface: surf,
         ...(params.patch !== undefined ? { patch: params.patch } : {}),
         ...(params.reset ? { reset: true } : {}),
@@ -3768,10 +3769,16 @@ async function persistTeamFlow(payload: Record<string, unknown>, toastMsg?: stri
   state.teamFlowSaving = true;
   render();
   try {
-    const body = { ...payload, action_token: state.snapshot.ui_action_token };
+    const swarmId = state.snapshot?.swarm?.id ?? state.selectedSwarmId;
+    const repoRoot = state.snapshot?.swarm?.repo_root ?? state.repoRoot;
+    const requestPayload = {
+      ...payload,
+      ...(swarmId ? { swarm_id: swarmId } : repoRoot ? { repo_root: repoRoot } : {}),
+    };
+    const body = { ...requestPayload, action_token: state.snapshot.ui_action_token };
     const res = await callBackendTool<{ team_flow: TeamFlowProfile; host_context?: HostContext }>(
       "app_team_flow",
-      payload,
+      requestPayload,
       { method: "POST", url: "/api/team-flow", body },
     );
     if (state.snapshot && res.team_flow) {
@@ -3804,14 +3811,14 @@ function mutateTeamFlowDraft(
   const base = effectiveTeamFlowProfile(snap);
   const draft = cloneTeamFlowProfile(base);
   mutator(draft);
+  const delta = diffTeamFlowPatch(base, draft);
+  if (Object.keys(delta).length === 0) return;
   state.teamFlowDraft = draft;
   render();
   void persistTeamFlow(
     {
       op: "save",
-      enabled: draft.enabled,
-      active_mode: draft.active_mode,
-      modes: draft.modes,
+      ...delta,
       expected_revision: base.revision,
     },
     toastMsg,
@@ -3821,6 +3828,15 @@ function mutateTeamFlowDraft(
 function assignStaffToFlowStation(station: FlowStationKey, staffId: string): void {
   const member = state.snapshot?.staff_roster?.find((m) => m.id === staffId);
   if (!member || !member.enabled) return;
+  const effectiveRole = resolveStaffEffectiveRole(member, state.snapshot?.dispatch_policy?.identities);
+  if (station === "review" && !isFormalReviewerRole(effectiveRole)) {
+    showToast(tr("调研/非审校席不可加入 ③ 独立审校（仅支持 verifier）", "Only verifier seats can join ③ Review"));
+    return;
+  }
+  if (station === "execute" && effectiveRole !== "author" && effectiveRole !== "worker") {
+    showToast(tr("只读席不可加入 ② 研发执行（仅支持 author/worker）", "Only author/worker seats can join ② Execute"));
+    return;
+  }
   const slot = slotRefFromRosterMember(member);
   const key = stationSlotsKey(station);
   mutateTeamFlowDraft((draft) => {

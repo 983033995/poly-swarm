@@ -11,12 +11,39 @@ import type {
   TeamFlowModeConfig,
   TeamFlowProfile,
   TeamFlowSlotRef,
+  WorkerRole,
 } from "./types.js";
+import { isReadonlyBuiltinIdentity } from "./role_skills.js";
 import { inferVendorFamily } from "./vendor_family.js";
 
 const BUILTIN_REAL_BACKENDS = new Set<BuiltinRealBackendId>([
   "agy", "claude-code", "codex", "cursor", "grok", "opencode", "qoder", "codebuddy", "trae",
 ]);
+
+const NON_STRICT_READONLY_BACKENDS = new Set<string>(["opencode", "claude-code"]);
+
+export function defaultBackendSupportsStrictReadonly(
+  backend: RealBackendId,
+  customAgents?: readonly { id: string; supports_strict_readonly?: boolean }[],
+): boolean {
+  if (NON_STRICT_READONLY_BACKENDS.has(backend)) return false;
+  if (backend.startsWith("custom:")) {
+    return customAgents?.find((item) => item.id === backend)?.supports_strict_readonly === true;
+  }
+  return BUILTIN_REAL_BACKENDS.has(backend as BuiltinRealBackendId);
+}
+
+export function isStrictReadonlyBackendFromHealth(
+  backend: RealBackendId,
+  health?: { supports_strict_readonly?: number | null } | null,
+  customAgents?: readonly { id: string; supports_strict_readonly?: boolean }[],
+  registryCheck?: (id: RealBackendId) => boolean,
+): boolean {
+  if (backend === "opencode") return false;
+  if (health) return health.supports_strict_readonly === 1;
+  if (registryCheck) return registryCheck(backend);
+  return defaultBackendSupportsStrictReadonly(backend, customAgents);
+}
 
 function isRealBackendId(value: string): value is RealBackendId {
   return BUILTIN_REAL_BACKENDS.has(value as BuiltinRealBackendId) || /^custom:[a-z0-9][a-z0-9_-]{0,63}$/.test(value);
@@ -125,13 +152,52 @@ function dedupeSlots(slots: readonly TeamFlowSlotRef[]): TeamFlowSlotRef[] {
   return out;
 }
 
-export function buildDefaultTeamFlowProfile(roster: readonly StaffRosterMember[] = []): TeamFlowProfile {
+const VERIFIER_BUILTIN_IDENTITIES = new Set([
+  "verifier",
+  "sec-auditor",
+  "perf-reviewer",
+  "qa-challenger",
+]);
+
+export function isFormalReviewerRole(role: WorkerRole): boolean {
+  return role === "verifier";
+}
+
+export function resolveStaffEffectiveRole(
+  member: Pick<StaffRosterMember, "role" | "identity_id">,
+  identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
+): WorkerRole {
+  if (member.role === "verifier" || member.role === "researcher") {
+    return member.role;
+  }
+  const id = member.identity_id?.trim();
+  if (!id || !isReadonlyBuiltinIdentity(id)) {
+    return member.role;
+  }
+  if (identities) {
+    const tpl = identities[id];
+    if (!tpl?.enabled) return member.role;
+    return tpl.base_role === "verifier" || tpl.base_role === "researcher" ? tpl.base_role : "verifier";
+  }
+  return VERIFIER_BUILTIN_IDENTITIES.has(id) ? "verifier" : "researcher";
+}
+
+export function buildDefaultTeamFlowProfile(
+  roster: readonly StaffRosterMember[] = [],
+  identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
+): TeamFlowProfile {
   const enabled = roster.filter((m) => m.enabled);
-  const writers = enabled.filter((m) => m.role === "author" || m.role === "worker");
-  const reviewers = enabled.filter((m) => m.role === "verifier" || m.role === "researcher");
+  const roleOf = (m: StaffRosterMember) => resolveStaffEffectiveRole(m, identities);
+  const writers = enabled.filter((m) => {
+    const role = roleOf(m);
+    return role === "author" || role === "worker";
+  });
+  const reviewers = enabled.filter((m) => isFormalReviewerRole(roleOf(m)));
   const councilOrdered = [...enabled].sort((a, b) => {
-    const rank = (m: StaffRosterMember) =>
-      m.capability === "architect" ? 0 : m.role === "verifier" ? 1 : m.role === "researcher" ? 2 : 3;
+    const rank = (m: StaffRosterMember) => {
+      const role = roleOf(m);
+      return m.capability === "architect" ? 0 : role === "verifier" ? 1 : role === "researcher" ? 2 : 3;
+    };
     return rank(a) - rank(b);
   });
 
@@ -142,13 +208,10 @@ export function buildDefaultTeamFlowProfile(roster: readonly StaffRosterMember[]
     } else if (mode === "rigorous") {
       modeWriters.sort((a, b) => effortScore(b.effort) - effortScore(a.effort));
     }
-    const modeReviewers = [...reviewers].sort((a, b) =>
-      mode === "rigorous"
-        ? effortScore(b.effort) - effortScore(a.effort)
-        : a.role === "verifier" && b.role !== "verifier"
-          ? -1
-          : 0,
-    );
+    const modeReviewers = [...reviewers];
+    if (mode === "rigorous") {
+      modeReviewers.sort((a, b) => effortScore(b.effort) - effortScore(a.effort));
+    }
     return {
       council_enabled: mode === "rigorous",
       council_mode: "host_plus_one",
@@ -224,11 +287,139 @@ function sanitizeSlots(raw: unknown, fallback: readonly TeamFlowSlotRef[]): Team
   return dedupeSlots(parsed);
 }
 
+export interface TeamFlowModePatch {
+  council_enabled?: boolean;
+  council_mode?: CouncilMode;
+  council_pool?: TeamFlowSlotRef[];
+  execute_slots?: TeamFlowSlotRef[];
+  review_slots?: TeamFlowSlotRef[];
+}
+
+export interface TeamFlowSaveInput {
+  version?: 1;
+  enabled?: boolean;
+  active_mode?: TeamFlowMode;
+  modes?: Partial<Record<TeamFlowMode, TeamFlowModePatch>>;
+}
+
+export interface StoredTeamFlowProfile {
+  version: 1;
+  revision: number;
+  enabled?: boolean;
+  active_mode?: TeamFlowMode;
+  modes: Partial<Record<TeamFlowMode, TeamFlowModePatch>>;
+  updated_at: number;
+}
+
+export function sanitizeStoredTeamFlowProfile(raw: unknown): StoredTeamFlowProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const rawModes = (obj.modes && typeof obj.modes === "object" ? obj.modes : {}) as Record<string, unknown>;
+  const modes: Partial<Record<TeamFlowMode, TeamFlowModePatch>> = {};
+  for (const mode of FLOW_MODES) {
+    const rawCfg = rawModes[mode];
+    if (!rawCfg || typeof rawCfg !== "object") continue;
+    const cfg = rawCfg as Record<string, unknown>;
+    const patch: TeamFlowModePatch = {};
+    if (typeof cfg.council_enabled === "boolean") patch.council_enabled = cfg.council_enabled;
+    if (cfg.council_mode === "dual_external" || cfg.council_mode === "host_plus_one") {
+      patch.council_mode = cfg.council_mode;
+    }
+    if (Array.isArray(cfg.council_pool)) patch.council_pool = sanitizeSlots(cfg.council_pool, []);
+    if (Array.isArray(cfg.execute_slots)) patch.execute_slots = sanitizeSlots(cfg.execute_slots, []);
+    if (Array.isArray(cfg.review_slots)) patch.review_slots = sanitizeSlots(cfg.review_slots, []);
+    if (Object.keys(patch).length > 0) {
+      modes[mode] = patch;
+    }
+  }
+  return {
+    version: 1,
+    revision:
+      typeof obj.revision === "number" && Number.isFinite(obj.revision) && obj.revision >= 0
+        ? Math.trunc(obj.revision)
+        : 0,
+    ...(typeof obj.enabled === "boolean" ? { enabled: obj.enabled } : {}),
+    ...(obj.active_mode === "economy" || obj.active_mode === "balanced" || obj.active_mode === "rigorous"
+      ? { active_mode: obj.active_mode }
+      : {}),
+    modes,
+    updated_at: typeof obj.updated_at === "number" && Number.isFinite(obj.updated_at) ? obj.updated_at : 0,
+  };
+}
+
+export function mergeTeamFlowOverride(
+  existingRaw: unknown,
+  patch: TeamFlowSaveInput,
+  revision: number,
+  updatedAt: number,
+): StoredTeamFlowProfile {
+  const prev = sanitizeStoredTeamFlowProfile(existingRaw);
+  const modes: Partial<Record<TeamFlowMode, TeamFlowModePatch>> = {};
+  for (const mode of FLOW_MODES) {
+    const prevMode = prev?.modes[mode];
+    const patchMode = patch.modes?.[mode];
+    const nextMode: TeamFlowModePatch = {
+      ...(prevMode ? {
+        ...(prevMode.council_enabled !== undefined ? { council_enabled: prevMode.council_enabled } : {}),
+        ...(prevMode.council_mode !== undefined ? { council_mode: prevMode.council_mode } : {}),
+        ...(prevMode.council_pool !== undefined ? { council_pool: prevMode.council_pool.map((s) => ({ ...s })) } : {}),
+        ...(prevMode.execute_slots !== undefined ? { execute_slots: prevMode.execute_slots.map((s) => ({ ...s })) } : {}),
+        ...(prevMode.review_slots !== undefined ? { review_slots: prevMode.review_slots.map((s) => ({ ...s })) } : {}),
+      } : {}),
+    };
+    if (patchMode && typeof patchMode === "object") {
+      if (typeof patchMode.council_enabled === "boolean") nextMode.council_enabled = patchMode.council_enabled;
+      if (patchMode.council_mode === "dual_external" || patchMode.council_mode === "host_plus_one") {
+        nextMode.council_mode = patchMode.council_mode;
+      }
+      if (Array.isArray(patchMode.council_pool)) nextMode.council_pool = sanitizeSlots(patchMode.council_pool, []);
+      if (Array.isArray(patchMode.execute_slots)) nextMode.execute_slots = sanitizeSlots(patchMode.execute_slots, []);
+      if (Array.isArray(patchMode.review_slots)) nextMode.review_slots = sanitizeSlots(patchMode.review_slots, []);
+    }
+    if (Object.keys(nextMode).length > 0) {
+      modes[mode] = nextMode;
+    }
+  }
+  const activeMode: TeamFlowMode =
+    patch.active_mode === "economy" || patch.active_mode === "balanced" || patch.active_mode === "rigorous"
+      ? patch.active_mode
+      : prev?.active_mode ?? "balanced";
+  return {
+    version: 1,
+    revision,
+    enabled: typeof patch.enabled === "boolean" ? patch.enabled : (prev?.enabled ?? false),
+    active_mode: activeMode,
+    modes,
+    updated_at: updatedAt,
+  };
+}
+
+export function diffTeamFlowPatch(base: TeamFlowProfile, draft: TeamFlowProfile): TeamFlowSaveInput {
+  const patch: TeamFlowSaveInput = {};
+  if (draft.enabled !== base.enabled) patch.enabled = draft.enabled;
+  if (draft.active_mode !== base.active_mode) patch.active_mode = draft.active_mode;
+  const modesPatch: Partial<Record<TeamFlowMode, TeamFlowModePatch>> = {};
+  for (const mode of FLOW_MODES) {
+    const prev = base.modes[mode];
+    const next = draft.modes[mode];
+    const m: TeamFlowModePatch = {};
+    if (next.council_enabled !== prev.council_enabled) m.council_enabled = next.council_enabled;
+    if (next.council_mode !== prev.council_mode) m.council_mode = next.council_mode;
+    if (JSON.stringify(next.council_pool) !== JSON.stringify(prev.council_pool)) m.council_pool = next.council_pool;
+    if (JSON.stringify(next.execute_slots) !== JSON.stringify(prev.execute_slots)) m.execute_slots = next.execute_slots;
+    if (JSON.stringify(next.review_slots) !== JSON.stringify(prev.review_slots)) m.review_slots = next.review_slots;
+    if (Object.keys(m).length > 0) modesPatch[mode] = m;
+  }
+  if (Object.keys(modesPatch).length > 0) patch.modes = modesPatch;
+  return patch;
+}
+
 export function normalizeTeamFlowProfile(
   raw: unknown,
   fallbackRoster: readonly StaffRosterMember[] = [],
+  identities?: Record<string, { enabled?: boolean; base_role?: WorkerRole } | undefined> | null,
 ): TeamFlowProfile {
-  const base = buildDefaultTeamFlowProfile(fallbackRoster);
+  const base = buildDefaultTeamFlowProfile(fallbackRoster, identities);
   if (!raw || typeof raw !== "object") return base;
   const obj = raw as Record<string, unknown>;
   const activeMode: TeamFlowMode =

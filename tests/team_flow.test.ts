@@ -7,10 +7,12 @@ import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB, TeamFlowRevisionConflictError } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
 import { selectScheduledStaff, type ScheduledStaffProfile } from "../src/core/staff_scheduler.js";
+import { runGit } from "../src/core/worktree.js";
 import { startDashboardHttpServer } from "../src/server/http.js";
 import {
   buildDefaultTeamFlowProfile,
   detectHostContext,
+  diffTeamFlowPatch,
   resolveCouncilParticipants,
 } from "../src/shared/team_flow.js";
 import type { CouncilSeatCandidate, StaffRosterMember, TeamFlowProfile } from "../src/shared/types.js";
@@ -284,6 +286,350 @@ describe("Team Flow persistence, scheduling, and host-aware Council deduplicatio
         body: JSON.stringify({ ...savePayload, expected_revision: 0 }),
       });
       assert.equal(conflictResp.status, 409);
+    } finally {
+      server.close();
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("excludes researcher from default review_slots and previewTeamFlow gate while keeping verifier and ordinary research", () => {
+    const dataDir = makeDir("poly-flow-roles-");
+    const db = new PolySwarmDB(dataDir);
+    const config = loadPolySwarmConfig(path.join(dataDir, "backends.json"));
+    const engine = new PolySwarmEngine({ db, config });
+
+    try {
+      // 1) Built-in default roster must never put researcher seats (even high-effort grok/architect) into review_slots.
+      const defaultFlow = engine.getTeamFlowProfile();
+      const defaultRoster = new Map(engine.getStaffRoster().map((m) => [m.id, m]));
+      for (const mode of ["economy", "balanced", "rigorous"] as const) {
+        const slots = defaultFlow.modes[mode].review_slots;
+        assert.ok(slots.length > 0, `expected default verifier slots for ${mode}`);
+        for (const slot of slots) {
+          const member = defaultRoster.get(slot.staff_id ?? "");
+          assert.equal(member?.role, "verifier", `${mode}.review_slots must only contain verifier, got ${member?.id}:${member?.role}`);
+        }
+        assert.equal(
+          defaultFlow.modes[mode].council_pool.some((slot) => defaultRoster.get(slot.staff_id ?? "")?.role === "researcher"),
+          true,
+          `${mode}.council_pool should still include researcher/architect seats`,
+        );
+      }
+
+      // 2) Custom roster: high-effort researcher + lower-effort verifier + author.
+      const now = Date.now();
+      const customRoster: StaffRosterMember[] = [
+        {
+          id: "st-author",
+          name: "AuthorCodex",
+          title: "实现",
+          avatar: "leo",
+          backend: "codex",
+          model: "gpt-6.2-sol",
+          effort: "high",
+          role: "author",
+          capability: "author",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "st-researcher",
+          name: "DeepResearcher",
+          title: "调研",
+          avatar: "theo",
+          backend: "grok",
+          model: "grok-4.7",
+          effort: "xhigh",
+          role: "researcher",
+          capability: "research",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "st-verifier",
+          name: "FormalVerifier",
+          title: "审校",
+          avatar: "aria",
+          backend: "agy",
+          model: "gemini-4-pro",
+          effort: null,
+          role: "verifier",
+          capability: "verifier",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+      ];
+      db.setAppKv("staff_roster", customRoster);
+
+      const built = buildDefaultTeamFlowProfile(customRoster);
+      assert.deepEqual(
+        built.modes.rigorous.review_slots.map((s) => s.staff_id),
+        ["st-verifier"],
+      );
+
+      // 3) Explicitly placing researcher into review_slots[0] (even with strict readonly backend & cross-vendor) must fail previewTeamFlow gate.
+      engine.saveTeamFlowProfile({
+        enabled: true,
+        active_mode: "balanced",
+        modes: {
+          ...built.modes,
+          balanced: {
+            ...built.modes.balanced,
+            execute_slots: [{ staff_id: "st-author", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [
+              { staff_id: "st-researcher", backend: "grok", company_id: null, model: "grok-4.7", effort: "xhigh" },
+              { staff_id: "st-verifier", backend: "agy", company_id: null, model: "gemini-4-pro", effort: null },
+            ],
+          },
+        },
+        expected_revision: 0,
+      });
+
+      const blockedPreview = engine.previewTeamFlow("balanced");
+      assert.equal(blockedPreview.gate_ok, false);
+      assert.match(blockedPreview.gate_reason, /verifier/i);
+
+      // 4) Switching review_slots[0] to legitimate verifier passes previewTeamFlow gate.
+      engine.saveTeamFlowProfile({
+        modes: {
+          ...built.modes,
+          balanced: {
+            ...built.modes.balanced,
+            execute_slots: [{ staff_id: "st-author", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [{ staff_id: "st-verifier", backend: "agy", company_id: null, model: "gemini-4-pro", effort: null }],
+          },
+        },
+        expected_revision: 1,
+      });
+      const validPreview = engine.previewTeamFlow("balanced");
+      assert.equal(validPreview.gate_ok, true);
+
+      // 5) selectScheduledStaff: write tasks reject researcher even if listed in review_slots; read tasks still allow researcher.
+      const profiles: ScheduledStaffProfile[] = [
+        makeSeat({ staff_id: "st-author", backend: "codex", model: "gpt-6.2-sol", role: "author", capability: "author" }),
+        makeSeat({ staff_id: "st-researcher", backend: "grok", model: "grok-4.7", role: "researcher", capability: "research" }),
+      ];
+      const flowWithResearcherReview: TeamFlowProfile = {
+        ...built,
+        enabled: true,
+        modes: {
+          ...built.modes,
+          balanced: {
+            ...built.modes.balanced,
+            execute_slots: [{ staff_id: "st-author", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: null }],
+            review_slots: [{ staff_id: "st-researcher", backend: "grok", company_id: null, model: "grok-4.7", effort: null }],
+          },
+        },
+      };
+
+      const writeWithoutVerifier = selectScheduledStaff(
+        { brief: "Modify code", task: "write", strategy: "auto", risk: "normal", preview: true },
+        profiles,
+        strictVendorIndependent,
+        [],
+        flowWithResearcherReview,
+      );
+      assert.equal(writeWithoutVerifier.effective_strategy, "balanced");
+      assert.equal(writeWithoutVerifier.primary, null);
+      assert.equal(writeWithoutVerifier.reviewer, null);
+
+      const readResearch = selectScheduledStaff(
+        { brief: "Explore module boundaries", task: "read", strategy: "auto", risk: "normal", preview: true },
+        profiles,
+        strictVendorIndependent,
+        [],
+        flowWithResearcherReview,
+      );
+      assert.equal(readResearch.effective_strategy, "balanced");
+      assert.equal(readResearch.primary?.staff_id, "st-researcher");
+      assert.equal(readResearch.reviewer, null);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("aligns HTTP /api/team-flow target scoping and missing-health strict-readonly fallback", async () => {
+    const dataDir = makeDir("poly-flow-scoped-http-");
+    const repoBase = makeDir("poly-flow-repo-base-");
+    const repoProject = makeDir("poly-flow-repo-proj-");
+    for (const dir of [repoBase, repoProject]) {
+      await runGit(dir, ["init", "-b", "main"]);
+      await runGit(dir, ["config", "user.name", "Poly Test"]);
+      await runGit(dir, ["config", "user.email", "poly@example.com"]);
+      fs.writeFileSync(path.join(dir, "app.ts"), "export const v = 1;\n", "utf8");
+      await runGit(dir, ["add", "-A"]);
+      await runGit(dir, ["commit", "-m", "init"]);
+    }
+
+    const db = new PolySwarmDB(dataDir);
+    const config = loadPolySwarmConfig(path.join(dataDir, "backends.json"));
+    const engine = new PolySwarmEngine({ db, config });
+    const server = startDashboardHttpServer(engine, 0);
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // Fresh DB has no backend_health rows: fallback matches adapter capabilities (grok=strict, claude-code=non-strict).
+      assert.equal(db.listBackendHealth().length, 0);
+      const now = Date.now();
+      const roster: StaffRosterMember[] = [
+        {
+          id: "st-exec",
+          name: "ExecCodex",
+          title: "实现",
+          avatar: "leo",
+          backend: "codex",
+          model: "gpt-6.2-sol",
+          effort: "high",
+          role: "author",
+          identity_id: "impl",
+          capability: "author",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "st-scoped",
+          name: "ScopedSeat",
+          title: "可覆盖席位",
+          avatar: "theo",
+          backend: "grok",
+          model: "grok-4.7",
+          effort: "xhigh",
+          role: "worker",
+          identity_id: "verifier",
+          capability: "verifier",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "st-claude",
+          name: "ClaudeSeat",
+          title: "非严格只读",
+          avatar: "aria",
+          backend: "claude-code",
+          model: "claude-opus-4-6",
+          effort: null,
+          role: "verifier",
+          capability: "verifier",
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+      ];
+      db.setAppKv("staff_roster", roster);
+
+      const swarm = await engine.createSwarm({
+        title: "Scoped HTTP swarm",
+        repo_root: repoBase,
+        base_branch: "main",
+      });
+
+      // Missing health fallback passes for grok verifier and fails for claude-code verifier.
+      const baseFlow = engine.getTeamFlowProfile();
+      engine.saveTeamFlowProfile({
+        enabled: true,
+        active_mode: "balanced",
+        modes: {
+          ...baseFlow.modes,
+          balanced: {
+            ...baseFlow.modes.balanced,
+            execute_slots: [{ staff_id: "st-exec", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [{ staff_id: "st-claude", backend: "claude-code", company_id: null, model: "claude-opus-4-6", effort: null }],
+          },
+        },
+        expected_revision: 0,
+      });
+      const claudeNoHealth = engine.previewTeamFlow("balanced");
+      assert.equal(claudeNoHealth.gate_ok, false);
+      assert.match(claudeNoHealth.gate_reason, /strict read-only/i);
+
+      engine.saveTeamFlowProfile({
+        modes: {
+          ...baseFlow.modes,
+          balanced: {
+            ...baseFlow.modes.balanced,
+            execute_slots: [{ staff_id: "st-exec", backend: "codex", company_id: null, model: "gpt-6.2-sol", effort: "high" }],
+            review_slots: [{ staff_id: "st-scoped", backend: "grok", company_id: null, model: "grok-4.7", effort: "xhigh" }],
+          },
+        },
+        expected_revision: 1,
+      });
+      assert.equal(engine.previewTeamFlow("balanced").gate_ok, true);
+
+      // Project & session overrides flow through GET/POST /api/team-flow.
+      await engine.updateDispatchPolicy({
+        scope: "project",
+        repo_root: repoProject,
+        patch: { identities: { verifier: { base_role: "researcher" } } },
+      });
+      await engine.updateDispatchPolicy({
+        scope: "session",
+        swarm_id: swarm.id,
+        patch: { identities: { verifier: { base_role: "researcher" } } },
+      });
+
+      const getGlobal = await fetch(`${baseUrl}/api/team-flow?mode=balanced`);
+      assert.equal(((await getGlobal.json()) as { gate_ok: boolean }).gate_ok, true);
+
+      const getProject = await fetch(`${baseUrl}/api/team-flow?mode=balanced&repo_root=${encodeURIComponent(repoProject)}`);
+      const projectPreview = (await getProject.json()) as { gate_ok: boolean; gate_reason: string };
+      assert.equal(projectPreview.gate_ok, false);
+      assert.match(projectPreview.gate_reason, /researcher/i);
+
+      const getSession = await fetch(`${baseUrl}/api/team-flow?mode=balanced&swarm_id=${encodeURIComponent(swarm.id)}`);
+      const sessionPreview = (await getSession.json()) as { gate_ok: boolean; gate_reason: string };
+      assert.equal(sessionPreview.gate_ok, false);
+      assert.match(sessionPreview.gate_reason, /researcher/i);
+
+      const postResetSession = await fetch(`${baseUrl}/api/team-flow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({
+          op: "reset",
+          expected_revision: 2,
+          swarm_id: swarm.id,
+          action_token: engine.getUiActionToken(),
+        }),
+      });
+      assert.equal(postResetSession.status, 200);
+      const resetJson = (await postResetSession.json()) as { team_flow: TeamFlowProfile; gate_ok: boolean };
+      assert.deepEqual(resetJson.team_flow.modes.balanced.review_slots.map((s) => s.staff_id), ["st-claude"]);
+      assert.equal(resetJson.gate_ok, false);
+
+      // Partial HTTP save (toggling enabled/council_enabled via diffTeamFlowPatch) in repoProject must NOT freeze st-claude for repoBase.
+      const baseDefaultsInProj = engine.getTeamFlowProfile({ repoRoot: repoProject });
+      const draftToggle = structuredClone(baseDefaultsInProj);
+      draftToggle.enabled = true;
+      draftToggle.modes.balanced.council_enabled = true;
+      const patch = diffTeamFlowPatch(baseDefaultsInProj, draftToggle);
+      assert.equal(patch.modes?.balanced?.review_slots, undefined);
+      const postPartial = await fetch(`${baseUrl}/api/team-flow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({
+          op: "save",
+          ...patch,
+          expected_revision: 3,
+          repo_root: repoProject,
+          action_token: engine.getUiActionToken(),
+        }),
+      });
+      assert.equal(postPartial.status, 200);
+      const getBaseAfterPartial = await fetch(`${baseUrl}/api/team-flow?mode=balanced&repo_root=${encodeURIComponent(repoBase)}`);
+      const basePreview = (await getBaseAfterPartial.json()) as { team_flow: TeamFlowProfile; gate_ok: boolean };
+      assert.equal(basePreview.team_flow.enabled, true);
+      assert.equal(basePreview.team_flow.modes.balanced.council_enabled, true);
+      assert.deepEqual(basePreview.team_flow.modes.balanced.review_slots.map((s) => s.staff_id), ["st-scoped", "st-claude"]);
+      assert.equal(basePreview.gate_ok, true);
     } finally {
       server.close();
       engine.shutdown();

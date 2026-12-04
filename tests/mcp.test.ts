@@ -2282,3 +2282,64 @@ it("enforces poly_swarm_schedule pre-fallback validation, pre-branch idempotency
     db.close();
   }
 });
+
+it("scopes app_team_flow and app_update_dispatch_policy snapshots by repo_root and swarm_id", async () => {
+  const dataDir = makeTempDir("poly-mcp-team-flow-scope-");
+  const repo = makeTempDir("poly-mcp-team-flow-repo-");
+  await runGit(repo, ["init", "-b", "main"]);
+  await runGit(repo, ["config", "user.name", "Poly Test"]);
+  await runGit(repo, ["config", "user.email", "poly@example.com"]);
+  fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+  await runGit(repo, ["add", "-A"]);
+  await runGit(repo, ["commit", "-m", "init"]);
+
+  const db = new PolySwarmDB(dataDir);
+  const cfgPath = path.join(dataDir, "backends.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({}));
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(cfgPath) });
+  db.setAppKv("staff_roster", [
+    { id: "w1", name: "Writer", role: "author", identity_id: "impl", backend: "codex", model: "gpt-6.2-sol", capability: "author" },
+    { id: "v1", name: "ScopedSeat", role: "worker", identity_id: "verifier", backend: "grok", model: "grok-4.7", capability: "verifier" },
+  ]);
+  const server = createPolySwarmMcpServer(engine, (id) => `http://127.0.0.1:4100/?swarm_id=${id ?? ""}`, false);
+  const toolsMap = (server as unknown as {
+    _registeredTools: Record<string, { handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ isError?: boolean; structuredContent?: Record<string, unknown> }> }>;
+  })._registeredTools;
+  const callTool = (name: string, args: Record<string, unknown>) => toolsMap[name]!.handler(args, {});
+
+  try {
+    const swarm = await engine.createSwarm({ title: "MCP scoped", repo_root: repo, base_branch: "main" });
+
+    // Global baseline passes.
+    const globalPreview = await callTool("app_team_flow", { op: "preview", mode: "balanced" });
+    assert.equal(globalPreview.structuredContent?.gate_ok, true);
+
+    // Project override via app_update_dispatch_policy (without swarm_id) returns scoped snapshot & team_flow.
+    const projPolicyRes = await callTool("app_update_dispatch_policy", {
+      scope: "project",
+      repo_root: repo,
+      surface: "global",
+      patch: { identities: { verifier: { base_role: "researcher" } } },
+    });
+    assert.notEqual(projPolicyRes.isError, true);
+    const projSnap = projPolicyRes.structuredContent?.snapshot as DashboardSnapshot | undefined;
+    assert.equal(projSnap?.dispatch_policy?.identities.verifier?.base_role, "researcher");
+    assert.deepEqual(projSnap?.team_flow?.modes.balanced.review_slots, []);
+
+    // Scoped app_team_flow preview reflects project override, then session reverse override restores verifier.
+    const projPreview = await callTool("app_team_flow", { op: "preview", mode: "balanced", repo_root: repo });
+    assert.equal(projPreview.structuredContent?.gate_ok, false);
+
+    await engine.updateDispatchPolicy({
+      scope: "session",
+      swarm_id: swarm.id,
+      patch: { identities: { verifier: { base_role: "verifier" } } },
+    });
+    const sessPreview = await callTool("app_team_flow", { op: "preview", mode: "balanced", swarm_id: swarm.id });
+    assert.equal(sessPreview.structuredContent?.gate_ok, true);
+  } finally {
+    await server.close();
+    engine.shutdown();
+    db.close();
+  }
+});
