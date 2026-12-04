@@ -1587,6 +1587,7 @@ function render(): void {
     ${staticReceipt.isError ? `<p class="inline-error" role="alert">${esc(staticReceipt.message)}</p>` : `<div class="inline-notice">${esc(staticReceipt.message)}</div>`}`
     : collapsed && workers.length && !showTask
     ? `${renderCollapsedPill(workers, snap, sidebar)}
+      ${task ? renderTeamTask(task) : ""}
       ${guide}
       ${error ? `<p class="inline-error" role="alert">${esc(error)}</p>` : ""}`
     : `<header class="inline-header">
@@ -1639,8 +1640,8 @@ function renderTeamTask(task: NonNullable<ReturnType<typeof projectTeamTaskCard>
   const { evidence } = task;
   return `<section class="task-card${task.needsAttention ? " task-attention" : ""}" aria-label="${label("task.title")}">
     <h2>${esc(task.goal || t("task.title"))}</h2>
-    <div><strong class="node-state${task.needsAttention ? " st-warn" : ""}">${label("task." + task.stage)}</strong> · ${label("task.next")}: ${label("task." + (task.next_actor ?? "none"))}
-    <p class="task-note">${label(task.reasonKey)}</p></div>
+    <div><strong class="node-state${task.needsAttention ? " st-warn" : ""}">${label("task." + task.stage)}</strong> · ${label("task.next")}: ${esc(task.nextText)}
+    ${task.reasonKey ? `<p class="task-note">${label(task.reasonKey)}</p>` : ""}</div>
     ${renderAcceptance(task.acceptance)}
     ${evidence ? `<div><strong>${label("task.evidence")}</strong> · ${esc(evidence.worker_name ?? "")} ${esc(evidence.seqLabel ?? "")} ${evidence.sha ? `<code title="${esc(evidence.sha)}">${esc(evidence.shortSha)}</code>` : ""}</div>` : ""}
   </section>`;

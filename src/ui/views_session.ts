@@ -453,8 +453,8 @@ ${task.worker ? avatar(task.worker, 28, false, snap.staff_roster) : ""}<span><st
 function renderTaskSummary(task: NonNullable<ReturnType<typeof projectTeamTaskCard>>): string {
   const { evidence } = task;
   return `<div class="task-summary"><strong>${esc(task.goal)}</strong>
-<p><b class="badge${task.needsAttention ? " badge-warn" : ""}">${label("task." + task.stage)}</b> · ${label("task.next")}: ${label("task." + (task.next_actor ?? "none"))}</p>
-<p class="muted">${label(task.reasonKey)}</p>
+<p><b class="badge${task.needsAttention ? " badge-warn" : ""}">${label("task." + task.stage)}</b> · ${label("task.next")}: ${esc(task.nextText)}</p>
+${task.reasonKey ? `<p class="muted">${label(task.reasonKey)}</p>` : ""}
 ${task.acceptance.length > 0 ? `<strong>${label("task.acceptance")}</strong><ul>${task.acceptance.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}
 ${evidence ? `<p>${label("task.evidence")}: ${esc(evidence.worker_name ?? "")} ${evidence.seq != null
     ? jump(evidence.seq, [evidence.seqLabel, evidence.shortSha].filter(Boolean).join(" · "), evidence.sha)
@@ -532,15 +532,16 @@ function renderDeliveryOverview(snap: DashboardSnapshot): string {
   return `<section class="panel-card delivery-overview" aria-labelledby="delivery-overview-title">
 <div class="section-head">
 <h2 id="delivery-overview-title" class="section-title">${task ? label("task.title") : words("本轮代码交付", "Code delivery this wave")}</h2>
-<button ${buttonAttrs("go-graph")} data-section="deliverables">${words("查看验收证据", "View delivery evidence")}</button>
+${task?.evidence || ready.length || merged || blocked || pending ? `<button ${buttonAttrs("go-graph")} data-section="deliverables">${words("查看交付详情", "View delivery details")}</button>` : ""}
 </div>
-${task ? renderTaskSummary(task) : `<div class="pill-row">
+${task ? renderTaskSummary(task) : ""}
+${!task?.template && (ready.length || blocked || pending || merged) ? `<div class="pill-row">
 ${ready.length ? `<span class="badge badge-ok">${words("通过独立审校 · 待确认合入", "Independently reviewed · awaiting merge")} ${esc(ready.length)}</span>` : ""}
 ${blocked ? `<span class="badge badge-warn">${words("需要处理", "Needs attention")} ${esc(blocked)}</span>` : ""}
 ${pending ? `<span class="badge">${words(snap.swarm?.status === "active" ? "待提交或审校" : "未合入", snap.swarm?.status === "active" ? "Awaiting submission or review" : "Not merged")} ${esc(pending)}</span>` : ""}
 ${merged ? `<span class="badge badge-ok">${words("已合入", "Merged")} ${esc(merged)}</span>` : ""}
 </div>
-${item?.reviewedSha && review ? `<p class="muted delivery-overview-proof">${esc(nameOf(author, item.workerName))} → ${esc(nameOf(reviewer, review.sender))} · <code title="${esc(item.reviewedSha)}">${esc(item.reviewedSha.slice(0, 12))}</code> → <code>${esc(item.targetBranch)}</code></p>` : ""}`}
+${item?.reviewedSha && review ? `<p class="muted delivery-overview-proof">${esc(nameOf(author, item.workerName))} → ${esc(nameOf(reviewer, review.sender))} · <code title="${esc(item.reviewedSha)}">${esc(item.reviewedSha.slice(0, 12))}</code> → <code>${esc(item.targetBranch)}</code></p>` : ""}` : ""}
 </section>`;
 }
 

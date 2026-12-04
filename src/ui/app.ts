@@ -769,7 +769,7 @@ function computeRenderDigest(): string {
   const workersSig = snap.workers
     .map(
       (w) =>
-        `${w.name}:${w.staff_id ?? ""}:${w.display_name ?? ""}:${w.staff_avatar ?? ""}:${w.state}:${w.backend}:${w.model ?? ""}:${w.usage.turns}:${w.usage.total_tokens}:${w.latest_turn?.id ?? ""}:${w.latest_event?.id ?? ""}:${w.pending_approval_count ?? 0}:${w.seat_state ?? ""}:${w.deliverable_state ?? ""}:${w.merged_count ?? 0}:${w.assignment_state ?? ""}:${w.assignment_verdict ?? ""}`,
+        `${w.name}:${w.staff_id ?? ""}:${w.display_name ?? ""}:${w.staff_avatar ?? ""}:${w.state}:${w.pending_dispatch_seq ?? ""}:${w.backend}:${w.model ?? ""}:${w.usage.turns}:${w.usage.total_tokens}:${w.latest_turn?.id ?? ""}:${w.latest_event?.id ?? ""}:${w.pending_approval_count ?? 0}:${w.seat_state ?? ""}:${w.deliverable_state ?? ""}:${w.merged_count ?? 0}:${w.assignment_state ?? ""}:${w.assignment_verdict ?? ""}`,
     )
     .join("|");
   const risksSig = workbenchRiskDigest(snap);
@@ -802,6 +802,7 @@ function computeRenderDigest(): string {
     snap.swarm?.title ?? "",
     snap.swarm?.status ?? "",
     snap.swarm?.plan_json ?? "",
+    snap.plan?.goal.line,
     teamTaskRenderDigest(snap.team_task),
     snap.swarms, snap.swarm_summaries, snap.channels, snap.usage_by_worker, snap.usage_by_backend,
     snap.session_usage_breakdown, snap.session_usage_by_worker, snap.session_turn_usages,
