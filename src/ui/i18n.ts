@@ -338,7 +338,7 @@ const en: Record<string, string> = {
 };
 
 const taskCopy: Record<TeamTaskStage | NonNullable<TeamTaskNextActor> | TeamTaskReasonCode |
-  "title" | "next" | "none" | "acceptance" | "evidence" | "preview" | "previewHint", [string, string]> = {
+  "title" | "next" | "none" | "acceptance" | "evidence" | "preview" | "previewHint" | "ended" | "standby" | "running" | "queued" | "approval" | "awaitResult" | "awaitStart" | "unassigned" | "handleApproval" | "checkError", [string, string]> = {
   title: ["团队任务", "Team task"],
   next: ["下一步", "Up next"],
   none: ["无需接手", "No action needed"],
@@ -346,6 +346,16 @@ const taskCopy: Record<TeamTaskStage | NonNullable<TeamTaskNextActor> | TeamTask
   evidence: ["交付证据", "Delivery evidence"],
   preview: ["分工预览", "Assignment preview"],
   previewHint: ["仅预览，尚未启动成员。", "Preview only. No workers started."],
+  ended: ["本轮已结束", "Wave ended"],
+  standby: ["待命", "Standing by"],
+  running: ["执行中", "In progress"],
+  queued: ["已排队", "Queued"],
+  approval: ["等待审批", "Awaiting approval"],
+  awaitResult: ["等待成员回报：", "Await results from "],
+  awaitStart: ["等待成员开始：", "Await start by "],
+  unassigned: ["尚未指派", "Not assigned yet"],
+  handleApproval: ["处理待审批请求", "Resolve the pending approval"],
+  checkError: ["查看成员错误记录", "Check the worker error"],
   assigned: ["已分配", "Assigned"],
   implementing: ["实现中", "Implementing"],
   reviewing: ["审校中", "Reviewing"],

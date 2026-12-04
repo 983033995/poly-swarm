@@ -348,6 +348,7 @@ describe("personal team task", () => {
     const card = projectTeamTaskCard(snap)!;
     assert.equal(card.goal, "Fix checkout");
     assert.equal(card.stage, "reviewed");
+    assert.ok(card.template === "reviewed_change");
     assert.equal(card.next_actor, "user");
     assert.equal(card.reason, "review_passed");
     assert.deepEqual(card.acceptance, reviewedTask.acceptance);
@@ -355,11 +356,35 @@ describe("personal team task", () => {
     assert.equal(card.evidence?.seqLabel, "#17");
     assert.equal(card.evidence?.shortSha, "abababab");
     assert.equal(card.evidence?.sha, reviewedTask.evidence?.sha);
-    assert.equal(projectTeamTaskCard({ ...snap, team_task: null }), null);
+    assert.equal(projectTeamTaskCard({ ...snap, swarm: null }), null);
     assert.equal(projectTeamTaskCard({ ...base, team_task: reviewedTask })?.goal, base.swarm?.title);
     assert.equal(projectTeamTaskCard({ ...snap, team_task: {
       ...reviewedTask, stage: "needs_attention", reason: "write_outcome_unknown",
     } })?.needsAttention, true);
+  });
+
+  it("shows ordinary waves without inventing acceptance, handoffs or review outcomes", () => {
+    const base = makeSnapshot();
+    const seat = makeWorker({ name: "analyst" });
+    const ordinary = { ...base, workers: [seat], team_task: null };
+    const cardFor = (worker: WorkerSummary) => projectTeamTaskCard({ ...ordinary, workers: [worker] })!;
+    const idle = cardFor(seat);
+    assert.equal(idle.goal, base.swarm?.title);
+    assert.equal(idle.nextText, t("task.unassigned"));
+    assert.equal(idle.evidence, undefined);
+    assert.deepEqual(idle.acceptance, []);
+    const queued = cardFor({ ...seat, pending_dispatch_seq: 0 });
+    assert.equal(queued.stage, "queued");
+    assert.match(queued.nextText, /@analyst/);
+    assert.equal(cardFor({ ...seat, state: "working" }).stage, "running");
+    assert.equal(cardFor({ ...seat, state: "working", pending_approval_count: 1 }).stage, "approval");
+    assert.equal(cardFor({ ...seat, state: "error", seat_state: "retired" }).stage, "standby");
+    const ended = projectTeamTaskCard({ ...ordinary, swarm: { ...base.swarm!, status: "done" } })!;
+    assert.equal(ended.stage, "ended");
+    assert.equal(ended.nextText, t("task.none"));
+    const html = renderDeliverablesPanel({ ...ordinary, workers: [{ ...seat, state: "working", name: "<b>analyst</b>" }] }, true);
+    assert.match(html, /&lt;b&gt;analyst&lt;\/b&gt;/);
+    assert.ok(!html.includes(t("task.acceptance")) && !html.includes(t("task.evidence")));
   });
 
   it("invalidates rendering when any displayed task field changes", () => {
@@ -7133,7 +7158,13 @@ describe("Poly Swarm UI view models", () => {
             ...returnedSnap, projected: false, inline_mode: "recap", default_collapsed: true,
           } });
           assert.match(markup, /team-pill-bar is-recap/);
-          assert.doesNotMatch(markup, /class="task-card"/);
+          assert.match(markup, /class="task-card"[\s\S]*Verified Wave/);
+          mockApp.ontoolresult?.({ structuredContent: {
+            ...returnedSnap, team_task: null, projected: false, inline_mode: "recap", default_collapsed: true,
+          } });
+          assert.match(markup, /team-pill-bar is-recap/);
+          assert.match(markup, /class="task-card"[\s\S]*Verified Wave[\s\S]*尚未指派/);
+          assert.doesNotMatch(markup, /验收清单|交付证据|审校通过/);
         } else {
           assert.equal(st.hydrationBlocked, true);
           assert.equal(st.staticReceipt?.status, "dispatched");

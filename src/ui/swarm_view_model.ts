@@ -78,25 +78,44 @@ import type {
   WorkerSummary,
   WorkbenchTab,
 } from "../shared/types.js";
-import { getLanguage } from "./i18n.js";
+import { getLanguage, t } from "./i18n.js";
 import { summarizeToolStep } from "./trace_model.js";
 
-export function projectTeamTaskCard(snap: Pick<DashboardSnapshot, "team_task" | "plan"> & {
+export function projectTeamTaskCard(snap: Pick<DashboardSnapshot, "team_task" | "plan" | "workers" | "deliverables" | "staff_roster"> & {
   swarm: (NonNullable<DashboardSnapshot["swarm"]> & { goal?: string | null }) | null;
 }) {
+  if (!snap.swarm) return null;
+  const goal = snap.swarm.goal?.trim() || snap.plan?.goal.line?.trim() || snap.swarm.title;
   const task = snap.team_task;
-  if (!task) return null;
-  const evidence = task.evidence;
+  function formatEvidence(evidence?: TeamTaskProjection["evidence"]) {
+    return evidence && (evidence.worker_name || evidence.seq != null || evidence.sha) ? {
+      ...evidence, seqLabel: evidence.seq != null ? `#${evidence.seq}` : undefined, shortSha: evidence.sha?.slice(0, 8),
+    } : undefined;
+  }
+  if (task) return {
+    ...task, goal, needsAttention: task.stage === "needs_attention", reasonKey: "task." + task.reason,
+    nextText: t("task." + (task.next_actor ?? "none")), evidence: formatEvidence(task.evidence),
+  };
+
+  const seats = snap.workers.filter(w => !w.seat_state || w.seat_state === "active");
+  const running = seats.filter(w => w.state === "working");
+  const queued = seats.filter(w => w.pending_dispatch_seq != null);
+  const closed = snap.swarm.status !== "active";
+  const approval = seats.some(w => (w.pending_approval_count ?? 0) > 0);
+  const stage = closed ? "ended" : approval ? "approval" : running.length ? "running" :
+    queued.length ? "queued" : seats.some(w => w.state === "error") ? "needs_attention" : "standby";
+  const owners = stage === "running" ? running : stage === "queued" ? queued : [];
+  const duplicateNames = duplicateWorkerDisplayNames(seats, snap.staff_roster);
+  const nextText = owners.length
+    ? t(stage === "running" ? "task.awaitResult" : "task.awaitStart") + owners.map(w => workerHeadingLabel(w, snap.staff_roster, duplicateNames)).join(", ")
+    : t(closed ? "task.none" : approval ? "task.handleApproval" : stage === "needs_attention" ? "task.checkError" : "task.unassigned");
+  const review = Object.values(snap.deliverables ?? {}).filter(d => d.latest_review?.tag === "review_pass" || d.latest_review?.tag === "review_fail")
+    .sort((a, b) => b.latest_review!.seq - a.latest_review!.seq)[0];
   return {
-    ...task,
-    goal: snap.swarm?.goal?.trim() || snap.plan?.goal.line || snap.swarm?.title || "",
-    needsAttention: task.stage === "needs_attention",
-    reasonKey: "task." + task.reason,
-    evidence: evidence && (evidence.worker_name || evidence.seq != null || evidence.sha) ? {
-      ...evidence,
-      seqLabel: evidence.seq != null ? `#${evidence.seq}` : undefined,
-      shortSha: evidence.sha?.slice(0, 8),
-    } : undefined,
+    template: null, goal, stage, nextText, needsAttention: stage === "needs_attention" || approval && !closed,
+    reasonKey: null, acceptance: [], evidence: formatEvidence(review?.latest_review ? {
+      worker_name: review.latest_review.sender, seq: review.latest_review.seq, sha: review.reviewed_sha ?? undefined,
+    } : undefined),
   };
 }
 

@@ -1556,8 +1556,8 @@ function render(): void {
   const snap = snapshot;
   const workers = snap?.workers ?? [];
   const task = snap && projectTeamTaskCard(snap);
-  const showTask = task && inlineMode !== "recap";
-  const previousMembers = showTask ? root.querySelectorAll<HTMLDetailsElement>(".task-members")[0] : undefined;
+  const groupMembers = task?.template === "reviewed_change" && inlineMode !== "recap";
+  const previousMembers = groupMembers ? root.querySelectorAll<HTMLDetailsElement>(".task-members")[0] : undefined;
   const previousSummary = previousMembers?.firstElementChild;
   const languageButton = `<button type="button" class="inline-btn" data-action="language" ${preferenceBusy ? "disabled" : ""} aria-label="${label("language")}">${getLanguage() === "en" ? "EN / 中" : "中 / EN"}</button>`;
   const alive = snap?.ui_focus?.workbench_alive === true;
@@ -1585,21 +1585,22 @@ function render(): void {
       <div class="badge-meta">${esc(staticReceipt.status)}</div></div></div>
     <div class="inline-tools">${languageButton}</div></header>
     ${staticReceipt.isError ? `<p class="inline-error" role="alert">${esc(staticReceipt.message)}</p>` : `<div class="inline-notice">${esc(staticReceipt.message)}</div>`}`
-    : collapsed && workers.length && !showTask
+    : collapsed && workers.length && !groupMembers
     ? `${renderCollapsedPill(workers, snap, sidebar)}
+      ${task ? renderTeamTask(task) : ""}
       ${guide}
       ${error ? `<p class="inline-error" role="alert">${esc(error)}</p>` : ""}`
     : `<header class="inline-header">
     <div class="badge-brand">${renderBrandLogoSvg(26)}<div><strong>${task ? label("task.title") : esc(snap?.swarm?.title ?? "Poly Swarm")}</strong>
       <div class="badge-meta">${snap?.swarm ? `${esc(workers.length)} ${words("席位", "seats")} · ${esc(compact(snap.usage_totals.total_tokens))} tokens · ${cost(snap.usage_totals)}` : label(snap ? "noProject" : "inlineLoading")}</div></div></div>
     <div class="inline-tools">${sidebar}${languageButton}
-      ${workers.length && !showTask ? `<button type="button" class="inline-btn" data-action="collapse" aria-expanded="true">${words("收起成员 ⌃", "Hide team ⌃")}</button>` : ""}</div></header>
+      ${workers.length && !groupMembers ? `<button type="button" class="inline-btn" data-action="collapse" aria-expanded="true">${words("收起成员 ⌃", "Hide team ⌃")}</button>` : ""}</div></header>
     ${task ? renderTeamTask(task) : ""}
     ${guide}
     ${workers.length && snap ? (() => {
       const dups = duplicateWorkerDisplayNames(workers, snap.staff_roster);
       const nodes = `<div class="nodes-card">${workers.map((w) => renderWorker(w, snap, dups)).join("")}</div>`;
-      return showTask ? `<details class="task-members" data-wave="${esc(snap.swarm?.id)}"${previousMembers?.dataset.wave === snap.swarm?.id && previousMembers?.open ? " open" : ""}><summary>${label("employees")} · ${esc(workers.length)}</summary>${nodes}</details>` : nodes;
+      return groupMembers ? `<details class="task-members" data-wave="${esc(snap.swarm?.id)}"${previousMembers?.dataset.wave === snap.swarm?.id && previousMembers?.open ? " open" : ""}><summary>${label("employees")} · ${esc(workers.length)}</summary>${nodes}</details>` : nodes;
     })() : ""}
     ${error ? `<p class="inline-error" role="alert">${esc(error)}</p>` : ""}`;
   if (markup === previousMarkup) {
@@ -1639,8 +1640,8 @@ function renderTeamTask(task: NonNullable<ReturnType<typeof projectTeamTaskCard>
   const { evidence } = task;
   return `<section class="task-card${task.needsAttention ? " task-attention" : ""}" aria-label="${label("task.title")}">
     <h2>${esc(task.goal || t("task.title"))}</h2>
-    <div><strong class="node-state${task.needsAttention ? " st-warn" : ""}">${label("task." + task.stage)}</strong> · ${label("task.next")}: ${label("task." + (task.next_actor ?? "none"))}
-    <p class="task-note">${label(task.reasonKey)}</p></div>
+    <div><strong class="node-state${task.needsAttention ? " st-warn" : ""}">${label("task." + task.stage)}</strong> · ${label("task.next")}: ${esc(task.nextText)}
+    ${task.reasonKey ? `<p class="task-note">${label(task.reasonKey)}</p>` : ""}</div>
     ${renderAcceptance(task.acceptance)}
     ${evidence ? `<div><strong>${label("task.evidence")}</strong> · ${esc(evidence.worker_name ?? "")} ${esc(evidence.seqLabel ?? "")} ${evidence.sha ? `<code title="${esc(evidence.sha)}">${esc(evidence.shortSha)}</code>` : ""}</div>` : ""}
   </section>`;
