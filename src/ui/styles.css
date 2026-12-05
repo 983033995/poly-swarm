@@ -1557,6 +1557,9 @@ textarea:focus-visible,
 .event-label-error {
   color: var(--err);
 }
+.event-label-not-found {
+  color: var(--warn);
+}
 .event-label-usage {
   color: var(--ok);
 }

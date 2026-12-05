@@ -190,6 +190,27 @@ describe("Trace Model (coalesceEvents, buildConversationBlocks, extractTurnPromp
     assert.equal(unwrappedFile, '{\n  "name": "poly-swarm"\n}');
   });
 
+  it("keeps file lookup misses in tool details and still shows a real permission error", () => {
+    const blocks = buildConversationBlocks(makeTurn({ backend: "agy" }), [
+      makeEvent(1, "tool_call", "read_file", '{"Path":"/workspace/tests/not_here.py"}'),
+      makeEvent(2, "error", "read_file", "file does not exist"),
+      makeEvent(3, "tool_call", "read_file", '{"Path":"/workspace/README.md"}'),
+      makeEvent(4, "tool_result", "read_file", "22 lines, 2035 bytes"),
+      makeEvent(5, "error", "read_file", "permission check failed for read_file: user denied permission"),
+    ]);
+    const missing = blocks[0];
+    const read = blocks[1];
+    assert.ok(missing?.type === "tool" && missing.completed && missing.missingFile);
+    assert.equal(summarizeToolStep(missing.name, missing.input).targetSummary, "tests/not_here.py");
+    assert.equal(missing.output, "file does not exist");
+    assert.ok(read?.type === "tool" && read.completed && !read.missingFile);
+    assert.equal(blocks[2]?.type, "error");
+    assert.equal(buildConversationBlocks(makeTurn({ backend: "agy" }), [
+      makeEvent(1, "tool_call", "grep_search", "{}"),
+      makeEvent(2, "error", "read_file", "file does not exist"),
+    ]).filter(b => b.type === "tool" && !b.completed).length, 1, "a paged-in miss must not consume another tool's pending call");
+  });
+
   it("does not duplicate turn.output_text when streaming text chunks differ only by whitespace", () => {
     const turn = makeTurn({
       output_text: "我先只读 package.json。@coordinator [review_pass] 完成。",

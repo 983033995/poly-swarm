@@ -79,7 +79,7 @@ import type {
   WorkbenchTab,
 } from "../shared/types.js";
 import { getLanguage, t } from "./i18n.js";
-import { summarizeToolStep } from "./trace_model.js";
+import { isMissingReadFileResult, summarizeToolStep } from "./trace_model.js";
 
 export function projectTeamTaskCard(snap: Pick<DashboardSnapshot, "team_task" | "plan" | "workers" | "deliverables" | "staff_roster"> & {
   swarm: (NonNullable<DashboardSnapshot["swarm"]> & { goal?: string | null }) | null;
@@ -359,6 +359,7 @@ export function formatWorkerActivity(w: WorkerSummary): string {
         88,
       );
     }
+    if (isMissingReadFileResult(ev)) return "工具未找到文件";
     if (ev.kind === "tool_result") {
       return compactText(`完成 ${ev.title || "tool"}`, 88);
     }

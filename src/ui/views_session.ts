@@ -1,4 +1,4 @@
-import { buildConversationBlocks, coalesceEvents, extractTurnPrompt, formatToolPayload, summarizeToolStep, type CoalescedEvent, type ConversationBlock } from "./trace_model.js";
+import { buildConversationBlocks, coalesceEvents, extractTurnPrompt, formatToolPayload, isMissingReadFileResult, summarizeToolStep, type CoalescedEvent, type ConversationBlock } from "./trace_model.js";
 
 import type {
   ActiveRiskItem,
@@ -1069,7 +1069,7 @@ function countDiagnosticIssues(
     currentTurnEvents.length > 0 ? currentTurnEvents : detail?.latest_turn_events ?? [];
   let count = 0;
   for (const ev of pool) {
-    if (ev.kind === "error" || (ev.kind === "raw" && ev.title === "stderr")) {
+    if ((ev.kind === "error" && !isMissingReadFileResult(ev)) || (ev.kind === "raw" && ev.title === "stderr")) {
       count += 1;
     }
   }
@@ -1083,16 +1083,17 @@ function filterCoalescedEvents(state: EmployeeDetailState, events: CoalescedEven
   if (state.traceFilter === "all") return events;
   if (state.traceFilter === "thought") return events.filter((e) => e.kind === "thought");
   if (state.traceFilter === "tool") {
-    return events.filter((e) => e.kind === "tool_call" || e.kind === "tool_result");
+    return events.filter((e) => e.kind === "tool_call" || e.kind === "tool_result" || isMissingReadFileResult(e));
   }
   if (state.traceFilter === "text") return events.filter((e) => e.kind === "text");
   if (state.traceFilter === "error") {
-    return events.filter((e) => e.kind === "error" || (e.kind === "raw" && e.title === "stderr"));
+    return events.filter((e) => (e.kind === "error" && !isMissingReadFileResult(e)) || (e.kind === "raw" && e.title === "stderr"));
   }
   return events.filter((e) => e.kind === "system" || e.kind === "usage" || e.kind === "raw");
 }
 
-function eventHeading(ev: { kind: string; title: string | null }): { cls: string; label: string } {
+function eventHeading(ev: CoalescedEvent): { cls: string; label: string } {
+  if (isMissingReadFileResult(ev)) return { cls: "event-label-not-found", label: tr("文件未找到", "File not found") };
   if (ev.kind === "thought") return { cls: "event-label-thought", label: "思考" };
   if (ev.kind === "tool_call") {
     return { cls: "event-label-tool_call", label: `工具调用 · ${ev.title || "tool"}` };
@@ -1114,7 +1115,7 @@ function eventHeading(ev: { kind: string; title: string | null }): { cls: string
 }
 
 function renderToolStep(block: Extract<ConversationBlock, { type: "tool" }>, expanded: boolean): string {
-  const icon = block.completed
+  const icon = block.missingFile ? `<span class="event-label-not-found">↪</span>` : block.completed
     ? `<span style="color:var(--ok);">✓</span>`
     : `<span style="color:var(--info);">⋯</span>`;
   const summary = summarizeToolStep(block.name, block.input);
@@ -1129,6 +1130,7 @@ function renderToolStep(block: Extract<ConversationBlock, { type: "tool" }>, exp
         ${icon}
         <strong>${esc(summary.actionLabel)}</strong>
         ${summary.targetSummary ? `<span class="muted mono">${esc(summary.targetSummary)}</span>` : ""}
+        ${block.missingFile ? `<span class="event-label-not-found">${tr("未找到文件", "File not found")}</span>` : ""}
       </span>
       <span class="muted" style="flex-shrink:0;">${esc(dur)} ${expanded ? "⌃" : "⌄"}</span>
     </button>
@@ -1153,9 +1155,11 @@ function renderChatBlocks(
     const key = `activity:${activity[0]!.key}`;
     const expanded = state.expandedKeys.has(key);
     const toolCount = activity.filter((block) => block.type === "tool").length;
+    const missingFiles = activity.filter((block) => block.type === "tool" && block.missingFile).length;
     const title = [
       activity.some((block) => block.type === "thought") ? tr("思考过程", "Thinking") : "",
       toolCount ? `${tr("工具调用", "Tool calls")} ${toolCount}` : "",
+      missingFiles ? tr(`${missingFiles} 次未找到文件`, `${missingFiles} file lookup misses`) : "",
     ].filter(Boolean).join(" · ");
     parts.push(`<div class="tool-group">
 <button ${buttonAttrs("toggle-expand", "tool-toggle")} data-key="${esc(key)}" aria-expanded="${expanded}">
@@ -1378,7 +1382,7 @@ ${turns
             const expanded = state.expandedKeys.has(ev.key);
             const shownBody = isLong && !expanded ? `${ev.content.slice(0, 320)}...` : ev.content;
 
-            return `<div class="event-row event-${esc(ev.kind)} ${h.cls === "event-label-error" ? "event-negative" : ev.kind === "tool_result" ? "event-positive" : ""}">
+            return `<div class="event-row event-${esc(isMissingReadFileResult(ev) ? "tool_result" : ev.kind)} ${h.cls === "event-label-error" ? "event-negative" : h.cls === "event-label-tool_result" ? "event-positive" : ""}">
 <div class="event-head">
 <span class="${esc(h.cls)}">${esc(seqLabel)} · ${esc(h.label)} ${countChip}</span>
 <span class="trace-meta-right">
