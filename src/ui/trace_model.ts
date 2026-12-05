@@ -28,6 +28,7 @@ export type ConversationBlock =
       input: string;
       output: string | null;
       completed: boolean;
+      missingFile?: boolean;
       startedAt: number;
       endedAt: number;
     }
@@ -143,6 +144,8 @@ export function summarizeToolStep(name: string, input: string): ToolStepSummary 
         "target_file",
         "file_path",
         "AbsolutePath",
+        "Path",
+        "DirectoryPath",
         "pattern",
         "query",
         "command",
@@ -158,6 +161,8 @@ export function summarizeToolStep(name: string, input: string): ToolStepSummary 
           key === "target_file" ||
           key === "file_path" ||
           key === "AbsolutePath" ||
+          key === "Path" ||
+          key === "DirectoryPath" ||
           key === "path"
         ) {
           targetSummary = truncateText(shortenPath(val), 68);
@@ -299,10 +304,16 @@ function normToolKey(name: string | null | undefined): string {
   return (name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+export function isMissingReadFileResult(event: Pick<WorkerEvent, "kind" | "title" | "content">): boolean {
+  return (event.kind === "error" || event.kind === "tool_result") &&
+    event.title?.toLowerCase() === "read_file" && /^file does not exist\.?$/i.test(event.content.trim());
+}
+
 function findMatchingPendingTool(
   blocks: ConversationBlock[],
   pendingIndices: number[],
   resultTitle: string | null,
+  allowFallback = true,
 ): number | null {
   if (pendingIndices.length === 0) return null;
   const target = normToolKey(resultTitle);
@@ -319,6 +330,7 @@ function findMatchingPendingTool(
       }
     }
   }
+  if (!allowFallback) return null;
   const fallbackIdx = pendingIndices.shift();
   return fallbackIdx !== undefined ? fallbackIdx : null;
 }
@@ -376,13 +388,15 @@ export function buildConversationBlocks(
       continue;
     }
 
-    if (ev.kind === "tool_result") {
-      const matchedIdx = findMatchingPendingTool(blocks, pendingToolIndices, ev.title);
+    const missingFile = isMissingReadFileResult(ev);
+    if (ev.kind === "tool_result" || missingFile) {
+      const matchedIdx = findMatchingPendingTool(blocks, pendingToolIndices, ev.title, !missingFile);
       if (matchedIdx !== null) {
         const block = blocks[matchedIdx];
         if (block && block.type === "tool") {
           block.output = ev.content;
           block.completed = true;
+          if (missingFile) block.missingFile = true;
           block.endedAt = ev.endedAt;
           continue;
         }
@@ -394,6 +408,7 @@ export function buildConversationBlocks(
         input: "",
         output: ev.content,
         completed: true,
+        ...(missingFile ? { missingFile: true } : {}),
         startedAt: ev.startedAt,
         endedAt: ev.endedAt,
       });

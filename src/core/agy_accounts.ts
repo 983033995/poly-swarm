@@ -14,6 +14,10 @@ export interface AgyLaunchProfile {
   sandbox: string;
 }
 
+export function isDisabledAgyAccount(message: string): boolean {
+  return /this service has been disabled in this account/i.test(message);
+}
+
 export function agyProxyEnv(configured?: Record<string, string>): Record<string, string> {
   const proxyEnv: Record<string, string> = {};
   for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]) {

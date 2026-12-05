@@ -525,7 +525,10 @@ export interface SwarmPlan {
 }
 
 export interface WorkflowStepDef {
+  expected_company_id?: string;
+  expected_vendor_family?: string;
   id: string;
+  staff_id?: string;
   backend?: BackendId;
   capability?: CapabilityTag;
   model?: string;
