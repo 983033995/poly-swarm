@@ -9,9 +9,12 @@ import { PolySwarmDB } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
 import { loadPolySwarmConfig } from "../src/core/config.js";
 import { startDashboardHttpServer } from "../src/server/http.js";
-import { createBuiltinWorkflowDraft } from "../src/shared/deliverable_workflows.js";
+import { createBuiltinWorkflowDraft, toProjectWorkflowTemplate } from "../src/shared/deliverable_workflows.js";
+import { deliverableTaskDraftKey, readTeamWorkflowPreset, saveTeamWorkflowPreset, teamWorkflowDefaultKey, teamWorkflowPresetKey } from "../src/core/deliverable_defaults.js";
 import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "../src/server/deliverable_actions.js";
 import { TeamActionError } from "../src/server/team_actions.js";
+import type { WorkflowRouteSummary } from "../src/shared/workflow_route.js";
+import { workflowRouteWaveKey } from "../src/shared/workflow_route.js";
 
 function makeTeamTask(db: PolySwarmDB, root: string, name: string) {
   const team = db.createTeam({ name, repo_root: root });
@@ -77,6 +80,123 @@ it("shares only reusable settings within a project; rejects stale, foreign-origi
 });
 
 describe("team workflow defaults", () => {
+  it("stores independent presets per workflow ID, gates optional previews, and keeps reviewed_change settings separate", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "poly-team-workflow-presets-"));
+    const db = new PolySwarmDB(root);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(root, "backends.json")) });
+    try {
+      const team = db.createTeam({ name: "Multi preset team", repo_root: root });
+      const business = teamWorkflowDefaultAction(engine, { op: "get", team_id: team.id });
+      const article = teamWorkflowDefaultAction(engine, {
+        op: "get", team_id: team.id, workflow_id: "article_writing",
+      });
+      const research = teamWorkflowDefaultAction(engine, {
+        op: "get", team_id: team.id, workflow_id: "analysis_research",
+      });
+      assert.equal(business.workflow_id, "business_decision");
+      assert.equal(business.enabled, true);
+      assert.equal(business.draft?.template_id, "business_decision");
+      assert.equal(article.workflow_id, "article_writing");
+      assert.equal(article.enabled, true);
+      assert.equal(article.revision, 0);
+      assert.equal(article.draft?.template_id, "article_writing");
+      assert.equal(article.draft?.materials.length, 0);
+      assert.equal(research.workflow_id, "analysis_research");
+      assert.equal(research.enabled, true);
+      assert.equal(research.draft?.template_id, "analysis_research");
+
+      const articleDraft = createBuiltinWorkflowDraft("article_writing");
+      articleDraft.acceptance = ["核对发布来源"];
+      const savedArticle = teamWorkflowDefaultAction(engine, {
+        op: "save", team_id: team.id, workflow_id: "article_writing",
+        expected_revision: 0, enabled: false, draft: articleDraft,
+      });
+      assert.equal(savedArticle.enabled, false);
+      assert.equal(savedArticle.revision, 1);
+      assert.deepEqual(savedArticle.draft?.acceptance, ["核对发布来源"]);
+      assert.equal(teamWorkflowDefaultAction(engine, { op: "get", team_id: team.id }).revision, 0);
+      assert.equal(teamWorkflowDefaultAction(engine, { op: "get", team_id: team.id }).draft?.template_id, "business_decision");
+
+      const disabledBusiness = teamWorkflowDefaultAction(engine, {
+        op: "save", team_id: team.id, expected_revision: 0, enabled: false,
+      });
+      assert.equal(disabledBusiness.enabled, false);
+      assert.equal(disabledBusiness.revision, 1);
+      assert.deepEqual(disabledBusiness.draft?.acceptance, []);
+      assert.equal(teamWorkflowDefaultAction(engine, {
+        op: "get", team_id: team.id, workflow_id: "article_writing",
+      }).revision, 1);
+
+      const reviewed = teamWorkflowDefaultAction(engine, {
+        op: "get", team_id: team.id, workflow_id: "reviewed_change",
+      });
+      assert.equal(reviewed.draft, null);
+      const disabledReview = teamWorkflowDefaultAction(engine, {
+        op: "save", team_id: team.id, workflow_id: "reviewed_change", expected_revision: 0, enabled: false,
+      });
+      assert.equal(disabledReview.enabled, false);
+      assert.equal(disabledReview.draft, null);
+      assert.equal(teamWorkflowDefaultAction(engine, {
+        op: "get", team_id: team.id, workflow_id: "reviewed_change",
+      }).enabled, false);
+      assert.equal(teamWorkflowDefaultAction(engine, {
+        op: "get", team_id: team.id, workflow_id: "business_decision",
+      }).enabled, false);
+    } finally {
+      engine.shutdown();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("lazily migrates the legacy single-template value to only the matching workflow preset", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "poly-team-workflow-preset-legacy-"));
+    const db = new PolySwarmDB(root);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(root, "backends.json")) });
+    try {
+      const team = db.createTeam({ name: "Legacy article team", repo_root: root });
+      const legacyDraft = createBuiltinWorkflowDraft("article_writing", "PRIVATE-LEGACY-TITLE");
+      legacyDraft.objective = "PRIVATE-LEGACY-OBJECTIVE";
+      legacyDraft.audience = "PRIVATE-LEGACY-AUDIENCE";
+      legacyDraft.materials = [{ label: "secret.docx", content: "PRIVATE-LEGACY-MATERIAL" }];
+      legacyDraft.acceptance = ["Legacy review gate"];
+      const { toProjectWorkflowTemplate } = require("../src/shared/deliverable_workflows.js");
+      db.setAppKv(teamWorkflowDefaultKey(team.id), {
+        template: toProjectWorkflowTemplate(legacyDraft, "legacy"),
+        revision: 7,
+      });
+
+      const migrated = readTeamWorkflowPreset(db, team.id, "article_writing");
+      assert.equal(migrated.revision, 7);
+      assert.equal(migrated.enabled, true);
+      assert.equal(migrated.draft?.template_id, "article_writing");
+      assert.equal(migrated.draft?.title, "");
+      assert.equal(migrated.draft?.objective, "");
+      assert.equal(migrated.draft?.audience, "");
+      assert.deepEqual(migrated.draft?.materials, []);
+      assert.deepEqual(migrated.draft?.acceptance, ["Legacy review gate"]);
+      assert.equal(db.getAppKv(teamWorkflowPresetKey(team.id, "article_writing")), null, "a read-only preview must not persist a migration");
+
+      const unrelated = readTeamWorkflowPreset(db, team.id, "business_decision");
+      assert.equal(unrelated.revision, 0);
+      assert.equal(unrelated.draft?.template_id, "business_decision");
+
+      const savedMigration = saveTeamWorkflowPreset(db, team.id, "article_writing", {
+        expected_revision: 7,
+        enabled: false,
+        draft: migrated.draft!,
+      });
+      assert.equal(savedMigration.revision, 8);
+      assert.equal(savedMigration.enabled, false);
+      assert.ok(db.getAppKv(teamWorkflowPresetKey(team.id, "article_writing")));
+      assert.doesNotMatch(JSON.stringify(db.getAppKv(teamWorkflowPresetKey(team.id, "article_writing"))), /PRIVATE-/);
+    } finally {
+      engine.shutdown();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("isolates team defaults and snapshots task defaults at creation time", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "poly-team-workflow-default-"));
     const db = new PolySwarmDB(root);
@@ -87,9 +207,9 @@ describe("team workflow defaults", () => {
 
       const firstDefault = teamWorkflowDefaultAction(engine, { op: "get", team_id: firstTeam.id });
       assert.equal(firstDefault.revision, 0);
-      assert.equal(firstDefault.draft.title, "");
-      assert.equal(firstDefault.draft.objective, "");
-      assert.deepEqual(firstDefault.draft.materials, []);
+      assert.equal(firstDefault.draft?.title, "");
+      assert.equal(firstDefault.draft?.objective, "");
+      assert.deepEqual(firstDefault.draft?.materials, []);
       assert.deepEqual(firstDefault.seats, []);
 
       const reusable = createBuiltinWorkflowDraft("business_decision", "PRIVATE-TASK-TITLE");
@@ -105,13 +225,19 @@ describe("team workflow defaults", () => {
         draft: reusable,
       });
       assert.equal(savedDefault.revision, 1);
-      assert.equal(savedDefault.draft.title, "");
-      assert.equal(savedDefault.draft.objective, "");
-      assert.equal(savedDefault.draft.audience, "");
-      assert.deepEqual(savedDefault.draft.materials, []);
-      assert.deepEqual(savedDefault.draft.acceptance, ["Team version one check"]);
-      assert.equal(savedDefault.draft.steps.find((step) => step.id === "market_estimate")!.enabled, true);
-      assert.doesNotMatch(JSON.stringify(db.getAppKv(`team_workflow_default:${firstTeam.id}`)), /PRIVATE-|private\.csv/);
+      assert.equal(savedDefault.draft?.title, "");
+      assert.equal(savedDefault.draft?.objective, "");
+      assert.equal(savedDefault.draft?.audience, "");
+      assert.deepEqual(savedDefault.draft?.materials, []);
+      assert.deepEqual(savedDefault.draft?.acceptance, ["Team version one check"]);
+      assert.equal(savedDefault.draft?.steps.find((step) => step.id === "market_estimate")!.enabled, true);
+      assert.doesNotMatch(JSON.stringify(db.getAppKv(teamWorkflowPresetKey(firstTeam.id, "business_decision"))), /PRIVATE-|private\.csv/);
+
+      // Simulate an installation whose team really had the old singleton template.
+      db.setAppKv(teamWorkflowDefaultKey(firstTeam.id), {
+        template: toProjectWorkflowTemplate(savedDefault.draft!, "legacy business default"),
+        revision: savedDefault.revision,
+      });
 
       const taskBeforeDefaultEdit = db.createSwarm({
         title: "Task frozen on team default v1",
@@ -181,18 +307,22 @@ describe("team workflow defaults", () => {
 
       const secondDefault = teamWorkflowDefaultAction(engine, { op: "get", team_id: secondTeam.id });
       assert.equal(secondDefault.revision, 0);
-      assert.deepEqual(secondDefault.draft.acceptance, []);
-      assert.equal(secondDefault.draft.steps.find((step) => step.id === "market_estimate")!.enabled, false);
+      assert.deepEqual(secondDefault.draft?.acceptance, []);
+      assert.equal(secondDefault.draft?.steps.find((step) => step.id === "market_estimate")!.enabled, false);
       const secondSwarm = db.createSwarm({ title: "Second team task", repo_root: root, team_id: secondTeam.id });
+      assert.equal(db.getAppKv(deliverableTaskDraftKey(secondSwarm.id)), null, "new teams do not persist a default template before routing");
       db.updateTeam(secondTeam.id, { active_swarm_id: secondSwarm.id });
+      const unrouteManualRead = await deliverableAction(engine, { op: "get", swarm_id: secondSwarm.id });
+      assert.equal(unrouteManualRead.draft.template_id, "business_decision", "compatibility reads may show a fallback shape");
+      assert.equal(db.getAppKv(deliverableTaskDraftKey(secondSwarm.id)), null, "a new team with multiple presets stays unseeded until routing");
       const secondTeamUpdated = teamWorkflowDefaultAction(engine, {
         op: "save",
         team_id: secondTeam.id,
         expected_revision: 0,
         draft: { ...createBuiltinWorkflowDraft("business_decision"), acceptance: ["Second team only"] },
       });
-      assert.deepEqual(secondTeamUpdated.draft.acceptance, ["Second team only"]);
-      assert.deepEqual(teamWorkflowDefaultAction(engine, { op: "get", team_id: firstTeam.id }).draft.acceptance, ["Team version two check"]);
+      assert.deepEqual(secondTeamUpdated.draft?.acceptance, ["Second team only"]);
+      assert.deepEqual(teamWorkflowDefaultAction(engine, { op: "get", team_id: firstTeam.id }).draft?.acceptance, ["Team version two check"]);
       assert.equal(db.listWorkflows(null).length, 0);
     } finally {
       engine.shutdown();
@@ -224,6 +354,57 @@ describe("team workflow defaults", () => {
         step_id: "decision_brief",
         staff_id: "a name with spaces",
       }).success, false);
+    } finally {
+      engine.shutdown();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads routed task drafts without seeding state and blocks deliverable writes on reviewed_change", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "poly-team-workflow-route-read-"));
+    const db = new PolySwarmDB(root);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(root, "backends.json")) });
+    try {
+      const team = db.createTeam({ name: "Routed team", repo_root: root });
+      const researchTask = db.createSwarm({
+        title: "Read-only route", repo_root: root, team_id: team.id, skip_deliverable_seed: true,
+      });
+      db.updateTeam(team.id, { active_swarm_id: researchTask.id });
+      const researchRoute: WorkflowRouteSummary = {
+        workflow_id: "analysis_research",
+        reason: "The requested result is an evidence-backed diagnosis.",
+        deliverable: "Evidence-backed diagnosis and limitations.",
+        status: "started",
+      };
+      db.setAppKv(workflowRouteWaveKey(researchTask.id), researchRoute);
+      const research = await deliverableAction(engine, { op: "get", swarm_id: researchTask.id });
+      assert.deepEqual(research.route, researchRoute);
+      assert.equal(research.draft.template_id, "analysis_research");
+      assert.equal(db.getAppKv("deliverable_draft:" + researchTask.id), null, "a read after routing must not seed task state");
+
+      const codeTask = db.createSwarm({
+        title: "Code change route", repo_root: root, team_id: team.id, skip_deliverable_seed: true,
+      });
+      db.updateTeam(team.id, { active_swarm_id: codeTask.id });
+      const codeRoute: WorkflowRouteSummary = {
+        workflow_id: "reviewed_change",
+        reason: "The user explicitly requested a repository modification.",
+        deliverable: "A reviewed commit.",
+        status: "started",
+      };
+      db.setAppKv(workflowRouteWaveKey(codeTask.id), codeRoute);
+      const compatibilityRead = await deliverableAction(engine, { op: "get", swarm_id: codeTask.id });
+      assert.deepEqual(compatibilityRead.route, codeRoute);
+      assert.equal(db.getAppKv("deliverable_draft:" + codeTask.id), null);
+      await assert.rejects(
+        () => deliverableAction(engine, {
+          op: "save_draft", swarm_id: codeTask.id, expected_revision: 0,
+          draft: createBuiltinWorkflowDraft("business_decision"),
+        }),
+        (error: unknown) => error instanceof TeamActionError && error.status === 409,
+      );
+      assert.equal(db.getAppKv("deliverable_draft:" + codeTask.id), null);
     } finally {
       engine.shutdown();
       db.close();

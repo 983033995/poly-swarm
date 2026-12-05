@@ -8,10 +8,13 @@ import {
   toProjectWorkflowTemplate,
   validateDeliverableWorkflowConfig,
 } from "../src/shared/deliverable_workflows.js";
+import { planDeliverableSeats } from "../src/core/business_workflow.js";
+import type { BusinessWorkflowSeat } from "../src/core/business_workflow.js";
 
 describe("deliverable workflow configuration", () => {
   it("offers stable built-in IDs, read-only preview templates, and an executable business template", () => {
     assert.deepEqual(BUILTIN_DELIVERABLE_WORKFLOWS.map((workflow) => workflow.id), [
+      "analysis_research",
       "business_decision",
       "article_writing",
       "short_video_plan",
@@ -19,6 +22,33 @@ describe("deliverable workflow configuration", () => {
     assert.equal(BUILTIN_DELIVERABLE_WORKFLOWS.find((workflow) => workflow.id === "business_decision")?.mode, "executable");
     assert.equal(BUILTIN_DELIVERABLE_WORKFLOWS.find((workflow) => workflow.id === "article_writing")?.mode, "preview_only");
     assert.equal(BUILTIN_DELIVERABLE_WORKFLOWS.find((workflow) => workflow.id === "short_video_plan")?.mode, "preview_only");
+  });
+
+  it("plans a one-seat read-only analysis and only adds independent review when enabled", () => {
+    const draft = createBuiltinWorkflowDraft("analysis_research", "Investigate API latency");
+    draft.objective = "Identify evidence-backed causes and next steps.";
+    draft.materials = [{ label: "latency-log", content: "Peak-hour requests have higher latency." }];
+    draft.acceptance = ["Cite sources", "State limitations"];
+    const research: BusinessWorkflowSeat = {
+      id: "researcher", name: "Researcher", company_id: "research-co", company_name: "Research",
+      backend: "grok", model: "grok-4.7", effort: null, vendor_family: "xai", capability: "research",
+    };
+    const oneSeat = planDeliverableSeats(draft, [research]);
+    assert.deepEqual(oneSeat.errors, []);
+    assert.equal(new Set(Object.values(oneSeat.assignments).map((seat) => seat.id)).size, 1);
+    assert.equal(oneSeat.assignments.independent_research_review, undefined);
+
+    draft.steps.find((step) => step.id === "independent_research_review")!.enabled = true;
+    const blocked = planDeliverableSeats(draft, [research]);
+    assert.ok(blocked.errors.some((error) => /independent-vendor/.test(error)));
+
+    const verifier: BusinessWorkflowSeat = {
+      id: "reviewer", name: "Reviewer", company_id: "review-co", company_name: "Reviewer",
+      backend: "codex", model: "gpt-6.1-terra", effort: null, vendor_family: "openai", capability: "verifier",
+    };
+    const reviewed = planDeliverableSeats(draft, [research, verifier]);
+    assert.deepEqual(reviewed.errors, []);
+    assert.equal(reviewed.assignments.independent_research_review?.id, "reviewer");
   });
 
   it("preserves incomplete task drafts while filling the canonical step list", () => {

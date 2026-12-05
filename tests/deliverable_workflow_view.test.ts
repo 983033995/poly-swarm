@@ -4,7 +4,7 @@ import { createBuiltinWorkflowDraft } from "../src/shared/deliverable_workflows.
 import { deliverableWorkflowValidationMessages, renderDeliverableWorkflowPanel, renderTeamWorkflowDefaultsPanel } from "../src/ui/views_deliverable_workflow.js";
 import type { DeliverableWorkflowData } from "../src/ui/views_deliverable_workflow.js";
 
-function makeData(templateId: "business_decision" | "article_writing" | "short_video_plan" = "business_decision"): DeliverableWorkflowData {
+function makeData(templateId: "analysis_research" | "business_decision" | "article_writing" | "short_video_plan" = "business_decision"): DeliverableWorkflowData {
   return {
     draft: createBuiltinWorkflowDraft(templateId),
     revision: 4,
@@ -25,10 +25,10 @@ test("team architecture owns defaults; the task view owns inputs and execution",
   data.draft.materials = [{label:"private source",content:"private notes"}];
   const config = renderTeamWorkflowDefaultsPanel({
     teams: [{team: {id:"team-a",name:"Editorial"}}] as Parameters<typeof renderTeamWorkflowDefaultsPanel>[0]["teams"],
-    teamId:"team-a",data:{team_id:"team-a",...data},loading:false,busy:false,dirty:true,error:null,
+    teamId:"team-a",workflowId:"business_decision",data:{team_id:"team-a",workflow_id:"business_decision",enabled:true,...data},loading:false,busy:false,dirty:true,error:null,
     selectedStepId:"independent_challenge",
   });
-  assert.match(config, /data-team-dwf-template/);
+  assert.match(config, /data-team-workflow-preset/);
   assert.match(config, /data-team-dwf-staff="independent_challenge"/);
   assert.match(config, /data-action="team-dwf-save"/);
   assert.match(config, /辅助账号/);
@@ -36,7 +36,7 @@ test("team architecture owns defaults; the task view owns inputs and execution",
   const task = renderDeliverableWorkflowPanel(options(data));
   assert.match(task, /data-action="dwf-go-team-architecture"/);
   assert.match(task, /data-action="dwf-start"/);
-  assert.doesNotMatch(task, /data-team-dwf-template|data-action="team-dwf-save"|private notes/);
+  assert.doesNotMatch(task, /data-team-workflow-preset|data-action="team-dwf-save"|private notes/);
   assert.match(renderDeliverableWorkflowPanel(options(data,{contextOpen:true})), /private notes/);
 });
 
@@ -44,10 +44,36 @@ test("switching teams never displays pending defaults from the previous team", (
   const data = makeData();
   const html = renderTeamWorkflowDefaultsPanel({
     teams: [{team:{id:"team-b", name:"Second"}}] as Parameters<typeof renderTeamWorkflowDefaultsPanel>[0]["teams"],
-    teamId:"team-b",data:{team_id:"team-a",...data},loading:true,busy:false,dirty:false,error:null,selectedStepId:null,
+    teamId:"team-b",workflowId:"business_decision",data:{team_id:"team-a",workflow_id:"business_decision",enabled:true,...data},loading:true,busy:false,dirty:false,error:null,selectedStepId:null,
   });
   assert.match(html, /Second/);
   assert.doesNotMatch(html, /data-team-dwf-staff|data-action="team-dwf-save"/);
+});
+
+test("same team keeps independent research and technical preset settings", () => {
+  const research = makeData("analysis_research");
+  const researchHtml = renderTeamWorkflowDefaultsPanel({
+    teams:[{team:{id:"team-a",name:"One team"}}] as Parameters<typeof renderTeamWorkflowDefaultsPanel>[0]["teams"],
+    teamId:"team-a",workflowId:"analysis_research",
+    data:{team_id:"team-a",workflow_id:"analysis_research",enabled:true,...research},
+    loading:false,busy:false,dirty:false,error:null,selectedStepId:"research_report",
+  });
+  assert.match(researchHtml,/data-team-workflow-preset/);
+  assert.match(researchHtml,/data-team-dwf-preset-enabled[^>]*checked/);
+  assert.match(researchHtml,/明确问题与证据范围/);
+  assert.match(researchHtml,/形成结论与依据/);
+
+  const codeHtml = renderTeamWorkflowDefaultsPanel({
+    teams:[{team:{id:"team-a",name:"One team"}}] as Parameters<typeof renderTeamWorkflowDefaultsPanel>[0]["teams"],
+    teamId:"team-a",workflowId:"reviewed_change",
+    data:{team_id:"team-a",workflow_id:"reviewed_change",enabled:false,draft:null,revision:3,seats:[]},
+    loading:false,busy:false,dirty:true,error:null,selectedStepId:null,
+  });
+  assert.match(codeHtml,/data-team-dwf-preset-enabled/);
+  assert.doesNotMatch(codeHtml,/data-team-dwf-preset-enabled[^>]*checked/);
+  assert.match(codeHtml,/技术协作/);
+  assert.doesNotMatch(codeHtml,/data-team-dwf-template|data-team-dwf-staff|data-team-dwf-overall-acceptance/);
+  assert.match(codeHtml,/data-action="team-dwf-save"/);
 });
 
 test("preview-only templates cannot expose a start action", () => {
@@ -63,6 +89,18 @@ test("history/read-only mode hides editing and run actions", () => {
   assert.doesNotMatch(html, /data-action="dwf-save"/);
   assert.doesNotMatch(html, /data-action="dwf-start"/);
   assert.match(html, /历史任务只读/);
+});
+
+test("route receipt makes technical routing explicit without showing the business editor", () => {
+  const data=makeData();
+  const html=renderDeliverableWorkflowPanel(options(data,{
+    route:{workflow_id:"reviewed_change",reason:"目标是修改仓库程序并通过审校。",deliverable:"隔离分支中的已验证代码修改",status:"started"},
+  }));
+  assert.match(html,/研发变更/);
+  assert.match(html,/目标是修改仓库程序/);
+  assert.match(html,/隔离分支中的已验证代码修改/);
+  assert.match(html,/data-action="set-flow-section" data-section="graph"/);
+  assert.doesNotMatch(html,/<div class="dwf-editor">/);
 });
 
 test("task content and unavailable locked seats are escaped and explicit", () => {

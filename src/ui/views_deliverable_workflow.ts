@@ -6,6 +6,7 @@ import {
 import { getLanguage } from "./i18n.js";
 import { esc } from "./markdown.js";
 import type { TeamSummary } from "../shared/types.js";
+import type { WorkflowRouteId, WorkflowRouteSummary } from "../shared/workflow_route.js";
 
 const tr = (zh: string, en: string): string => getLanguage() === "en" ? en : zh;
 
@@ -43,24 +44,31 @@ export interface DeliverableWorkflowData {
   draft: DeliverableWorkflowConfig; revision: number;
   templates: DeliverableWorkflowProjectTemplate[];
   run: DeliverableWorkflowRun | null; seats: DeliverableWorkflowSeat[];
+  route?: WorkflowRouteSummary;
 }
 export interface DeliverableWorkflowViewOptions {
   data: DeliverableWorkflowData | null; open: boolean; loading: boolean; busy: boolean;
   dirty: boolean; readOnly: boolean; error: string | null; pendingAssignees: Record<string, string>;
   pendingReturnReason: string; showRerun: boolean;
   selectedStepId: string | null; contextOpen: boolean;
+  route?: WorkflowRouteSummary;
 }
+
+export type TeamWorkflowPresetId = WorkflowRouteId;
 
 export interface TeamWorkflowDefaultsData {
   team_id: string;
-  draft: DeliverableWorkflowConfig;
+  workflow_id: TeamWorkflowPresetId;
+  draft: DeliverableWorkflowConfig | null;
   revision: number;
+  enabled: boolean;
   seats: DeliverableWorkflowSeat[];
 }
 
 export interface TeamWorkflowDefaultsViewOptions {
   teams: TeamSummary[];
   teamId: string | null;
+  workflowId: TeamWorkflowPresetId;
   data: TeamWorkflowDefaultsData | null;
   loading: boolean;
   busy: boolean;
@@ -70,6 +78,7 @@ export interface TeamWorkflowDefaultsViewOptions {
 }
 
 const labels: Record<string, [string, string]> = {
+  analysis_research: ["分析调研", "Research"],
   business_decision: ["业务决策", "Business decision"],
   article_writing: ["文章写作（预览）", "Article writing (preview)"],
   short_video_plan: ["短视频策划（预览）", "Short-video plan (preview)"],
@@ -78,6 +87,9 @@ const labels: Record<string, [string, string]> = {
   queued: ["待处理", "Queued"], returned: ["已退回", "Returned"], skipped: ["已跳过", "Skipped"],
   decision_brief: ["界定决策问题", "Frame the decision"],
   evidence_scan: ["整理业务证据", "Collect business evidence"],
+  research_scope: ["明确问题与证据范围", "Frame the question and evidence scope"],
+  research_report: ["形成结论与依据", "Report findings and evidence"],
+  independent_research_review: ["独立核查（可选）", "Independent verification (optional)"],
   options_analysis: ["分析选项与成本", "Analyze options and costs"],
   market_estimate: ["估算市场规模", "Estimate market size"],
   independent_challenge: ["独立质疑关键假设", "Challenge key assumptions independently"],
@@ -97,11 +109,49 @@ const labels: Record<string, [string, string]> = {
   planning: ["大纲与论据", "Outline and arguments"],
   writing: ["成稿与编辑", "Draft and edit"],
   final: ["定稿", "Final"],
+  research: ["只读调研", "Read-only research"],
+  review: ["独立核查", "Independent verification"],
 };
 const labelFor = (value: string) => {
   const found = labels[value];
   return found ? tr(found[0], found[1]) : value.replaceAll("_", " ");
 };
+const stepLabelFor = (workflowId: string, stepId: string) =>
+  workflowId === "analysis_research" && stepId === "evidence_scan"
+    ? tr("收集可核实的证据", "Collect verifiable evidence")
+    : labelFor(stepId);
+export const TEAM_WORKFLOW_PRESETS: Array<{ id: TeamWorkflowPresetId; label: [string, string]; description: [string, string] }> = [
+  { id: "reviewed_change", label: ["研发变更", "Code change"], description: ["隔离实现、测试、独立审校和提交 SHA 门禁。", "Isolated implementation, tests, independent review, and commit SHA gates."] },
+  { id: "analysis_research", label: ["分析调研", "Research"], description: ["只读收集、分析、核对证据并整理结论。", "Read-only evidence gathering, analysis, verification, and findings."] },
+  { id: "business_decision", label: ["业务决策", "Business decision"], description: ["分析调研变体：补充选项、关键假设、风险及待拍板事项。", "Research variant: options, key assumptions, risks, and decisions for the owner."] },
+  { id: "article_writing", label: ["文章写作", "Article writing"], description: ["文章流程预览；不写用户原稿、不自动发布。", "Article workflow preview; no source overwrite or automatic publication."] },
+  { id: "short_video_plan", label: ["短视频策划", "Short-video planning"], description: ["分镜策划预览；不生成视频或宣称视听审片完成。", "Storyboard preview; no video generation or false review claim."] },
+];
+const workflowPresetLabel = (id: TeamWorkflowPresetId): string => {
+  const item = TEAM_WORKFLOW_PRESETS.find((entry) => entry.id === id);
+  return item ? tr(...item.label) : labelFor(id);
+};
+
+export function renderWorkflowRouteSummary(route: WorkflowRouteSummary): string {
+  const preset = TEAM_WORKFLOW_PRESETS.find((item) => item.id === route.workflow_id);
+  const label = preset ? tr(...preset.label) : labelFor(route.workflow_id);
+  const technical = route.workflow_id === "reviewed_change";
+  const status = route.status === "failed" ? tr("未启动", "Not started")
+    : route.status === "starting" ? tr("正在准备", "Preparing")
+      : tr("已进入流程", "Workflow selected");
+  return "<section class=\"dwf-route-summary\" aria-labelledby=\"dwf-route-title\"><div><span class=\"dwf-route-kicker\">" +
+    tr("本次需求路由", "REQUEST ROUTE") + "</span><h3 id=\"dwf-route-title\">" + esc(label) + "</h3><span class=\"badge\">" +
+    esc(status) + "</span></div><div><p><strong>" + tr("判断依据", "Why this workflow") + "</strong> " +
+    esc(route.reason) + "</p><p><strong>" + tr("预期交付", "Expected deliverable") + "</strong> " +
+    esc(route.deliverable) + "</p>" +
+    (route.error ? "<p class=\"status-risk\" role=\"alert\">" + esc(route.error) + "</p>" : "") +
+    (technical ? "<p class=\"muted\">" + tr("本次使用既有技术协作席位图、隔离工作树和独立 SHA 审校；不在交付工作流中重复编辑研发团队。", "Uses the existing technical seats, isolated worktree, and independent SHA review; configure technical seats in Team Architecture.") +
+      "</p><button type=\"button\" data-action=\"set-flow-section\" data-section=\"graph\" class=\"btn dwf-secondary-action\">" +
+      tr("查看技术协作席位图", "View technical collaboration") + "</button>" : "") +
+    (route.next_workflow_id ? "<p class=\"muted\">" + tr("后续流程：", "Next workflow: ") +
+      esc(workflowPresetLabel(route.next_workflow_id)) + "</p>" : "") +
+    "</div></section>";
+}
 export function filterDeliverableSeatsForCapability<T extends DeliverableWorkflowSeat>(
   seats: readonly T[],
   capability: string,
@@ -138,6 +188,9 @@ function seatsForStep(
 }
 
 const stepGuides: Record<string, { inputZh: string; inputEn: string; outputZh: string; outputEn: string }> = {
+  research_scope: { inputZh: "用户的问题、预期交付、给定材料和可访问范围。", inputEn: "The user's question, expected deliverable, supplied material, and accessible evidence boundary.", outputZh: "重述的研究问题、只读证据范围、关键未知项。", outputEn: "A restated question, read-only evidence boundary, and key unknowns." },
+  research_report: { inputZh: "问题范围、已核实的证据及来源、矛盾信息和未知项。", inputEn: "Question scope, verified evidence and sources, conflicting information, and unknowns.", outputZh: "结论及其证据、来源、局限、信心程度和建议下一步。", outputEn: "Conclusions and their evidence, sources, limitations, confidence, and recommended next steps." },
+  independent_research_review: { inputZh: "同一版调研报告及其来源。", inputEn: "The exact research report revision and its cited sources.", outputZh: "支持或质疑核心结论的证据、遗漏主张和应保留的局限。", outputEn: "Evidence supporting or challenging key conclusions, unsupported claims, and limitations to retain." },
   decision_brief: { inputZh: "业务问题、决策人、约束和所给材料。", inputEn: "Business question, decision owner, constraints, and supplied material.", outputZh: "明确的待决问题、选项、约束及未知项。", outputEn: "A framed decision, available options, constraints, and unknowns." },
   evidence_scan: { inputZh: "问题界定及用户提供的业务材料。", inputEn: "Decision frame and supplied business material.", outputZh: "可追溯的事实、明确标注的假设和缺失证据。", outputEn: "Traceable facts, labeled assumptions, and missing evidence." },
   options_analysis: { inputZh: "已界定的选项、预算边界和可用证据。", inputEn: "Framed options, budget boundaries, and available evidence.", outputZh: "选项比较、成本输入与逐项说明的假设。", outputEn: "Option comparison, cost inputs, and explicit assumptions." },
@@ -153,6 +206,17 @@ const stepGuides: Record<string, { inputZh: string; inputEn: string; outputZh: s
   storyboard: { inputZh: "确认的主题钩子、时长和素材限制。", inputEn: "Approved hook, runtime, and material constraints.", outputZh: "逐镜时长、口播、画面、字幕、声音和素材需求。", outputEn: "Per-shot timing, narration, visuals, captions, sound, and material needs." },
   readiness_review: { inputZh: "完整分镜脚本及素材清单。", inputEn: "Full storyboard and material list.", outputZh: "时长、语速、素材可得性和待解决制作缺口。", outputEn: "Runtime, speaking pace, material availability, and unresolved production gaps." },
 };
+function stepGuideFor(workflowId: string, stepId: string) {
+  if (workflowId === "analysis_research" && stepId === "evidence_scan") {
+    return {
+      inputZh: "研究问题、给定材料和获准访问的工作区证据。",
+      inputEn: "Research question, supplied material, and authorized workspace evidence.",
+      outputZh: "带来源标记的事实、矛盾证据、假设和缺口。",
+      outputEn: "Source-labeled facts, conflicting evidence, assumptions, and gaps.",
+    };
+  }
+  return stepGuides[stepId];
+}
 
 const boundaryFor = (templateId: string) => {
   if (templateId === "article_writing") return tr(
@@ -191,7 +255,7 @@ function renderTaskExecutionView(data: DeliverableWorkflowData, options: Deliver
         seat?.name ?? (cfg?.staff_id ? tr("席位不可用", "Seat unavailable") : tr("按岗位匹配", "Matched by role"));
       return "<button type=\"button\" class=\"dwf-step-card\" data-action=\"dwf-select-step\" data-step-id=\"" +
         esc(spec.id) + "\" aria-current=\"" + (spec.id === selectedId ? "step" : "false") + "\"><strong>" +
-        esc(labelFor(spec.id)) + "</strong><small>" + esc(status) + "</small></button>";
+        esc(stepLabelFor(draft.template_id, spec.id)) + "</strong><small>" + esc(status) + "</small></button>";
     }).join("");
     return "<section class=\"dwf-phase\"><h3 class=\"dwf-phase-title\">" + esc(labelFor(phase.id)) +
       "<small>" + (phase.mode === "parallel" ? tr("并行", "Parallel") : tr("顺序", "Sequence")) +
@@ -208,14 +272,14 @@ function renderTaskExecutionView(data: DeliverableWorkflowData, options: Deliver
   );
   let detail = "";
   if (spec && config) {
-    const guide = stepGuides[spec.id];
+    const guide = stepGuideFor(draft.template_id, spec.id);
     const input = spec.input ? [spec.input, spec.input] : guide ? [guide.inputZh, guide.inputEn] : null;
     const output = spec.output ? [spec.output, spec.output] : guide ? [guide.outputZh, guide.outputEn] : null;
     const eligibleSeats = seatsForStep(data.seats, spec.id, spec.capability, draft.steps, meta.steps);
     const currentStaffId = runStep?.staff_id ?? config.staff_id;
     const seat = assignedSeat(eligibleSeats, currentStaffId);
     const outputs = runStep?.output_history?.length ? runStep.output_history : runStep?.output ? [runStep.output] : [];
-    detail = "<section class=\"dwf-config-view\"><header><h3>" + esc(labelFor(spec.id)) + "</h3><span>" +
+    detail = "<section class=\"dwf-config-view\"><header><h3>" + esc(stepLabelFor(draft.template_id, spec.id)) + "</h3><span>" +
       (runStep ? esc(labelFor(runStep.status)) : config.enabled ? tr("待开始", "Ready") : tr("已跳过", "Skipped")) +
       "</span></header>" +
       (input ? "<p class=\"dwf-step-input\"><strong>" + tr("输入：", "Input: ") + "</strong>" + esc(tr(input[0]!, input[1]!)) + "</p>" : "") +
@@ -314,23 +378,26 @@ function renderTaskExecutionView(data: DeliverableWorkflowData, options: Deliver
 
 export function renderDeliverableWorkflowPanel(options: DeliverableWorkflowViewOptions): string {
   const data = options.data;
+  const technicalRoute = options.route?.workflow_id === "reviewed_change";
   return `<section class="panel-card dwf-panel" aria-labelledby="dwf-title">
     <div class="section-head"><div><h2 id="dwf-title">${tr("本次交付流程", "This deliverable")}</h2><p class="muted">${tr("查看本次任务的步骤、负责人和交付结果。", "Review this task's steps, owners, and deliverables.")}</p></div>
-      ${!options.open ? `<button type="button" data-action="dwf-open" class="btn btn-primary">${data?.run ? tr("查看本次任务", "View this task") : tr("配置本次任务", "Configure this task")}</button>` : `<button type="button" data-action="dwf-close" class="btn">${tr("收起", "Close")}</button>`}
+      ${!options.open ? `<button type="button" data-action="dwf-open" class="btn btn-primary">${data?.run ? tr("查看本次任务", "View this task") : tr("查看本次路由", "View request route")}</button>` : `<button type="button" data-action="dwf-close" class="btn">${tr("收起", "Close")}</button>`}
       ${!options.open ? `<button type="button" data-action="dwf-go-team-architecture" class="btn dwf-secondary-action">${tr("团队默认流程", "Team defaults")}</button>` : ""}
     </div>
+    ${options.route ? renderWorkflowRouteSummary(options.route) : ""}
     ${options.loading ? `<p>${tr("正在读取流程配置…", "Loading workflow configuration…")}</p>` : ""}
     ${options.error ? `<p class="status-risk" role="alert">${esc(options.error)}</p>` : ""}
     ${options.error && !options.readOnly ? `<button type="button" data-action="dwf-reload" class="btn">${options.dirty ? tr("丢弃本地编辑并重新加载", "Discard local edits and reload") : tr("重新加载", "Reload")}</button>` : ""}
-    ${data?.run ? renderRunSummary(data, options.dirty) : ""}
-    ${options.open && data ? renderTaskExecutionView(data, options) : ""}
-    ${options.open && !data && !options.loading ? `<p class="muted">${tr("未能载入流程配置，请重试。", "Workflow configuration is unavailable. Try again.")}</p>` : ""}
+    ${data?.run && !technicalRoute ? renderRunSummary(data, options.dirty) : ""}
+    ${options.open && data && !technicalRoute && options.route?.status !== "failed" ? renderTaskExecutionView(data, options) : ""}
+    ${options.open && !data && !options.loading && !options.route ? `<p class="muted">${tr("未能载入流程配置，请重试。", "Workflow configuration is unavailable. Try again.")}</p>` : ""}
+    ${technicalRoute ? `<p class="muted">${tr("研发变更继续使用技术协作的席位、隔离工作树、测试与 SHA 独立审校门禁。", "Code changes use the existing technical seats, isolated worktree, tests, and independent SHA review.")}</p><button type="button" data-action="set-flow-section" data-section="graph" class="btn dwf-secondary-action">${tr("打开技术协作工作图", "Open technical collaboration")}</button>` : ""}
   </section>`;
 }
 
 export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsViewOptions): string {
   const team = options.teams.find((item) => item.team.id === options.teamId)?.team ?? null;
-  const data = options.data?.team_id === options.teamId ? options.data : null;
+  const data = options.data?.team_id === options.teamId && options.data.workflow_id === options.workflowId ? options.data : null;
   const draft = data?.draft ?? null;
   const meta = draft ? BUILTIN_DELIVERABLE_WORKFLOWS.find((item) => item.id === draft.template_id) : null;
   const teamSelect = "<label>" + tr("团队", "Team") + "<select data-team-workflow-team " +
@@ -350,14 +417,34 @@ export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsVie
       "</h2>" + teamSelect + "</header><p>" + tr("选择一个团队来编辑其默认流程。", "Choose a team to edit its workflow defaults.") + "</p></section>";
   }
   if (options.loading && !data) {
-    return "<section class=\"dwf-team-defaults\"><header><h2>" + esc(team.name) + "</h2>" + teamSelect +
+    return "<section class=\"dwf-team-defaults\"><header><h2>" + esc(team.name) + "</h2>" + teamSelect + presetSelect(options.workflowId, options.busy) +
       "</header><p>" + tr("正在读取团队默认流程…", "Loading team workflow defaults…") + "</p></section>";
   }
-  if (!data || !draft || !meta) {
-    return "<section class=\"dwf-team-defaults\"><header><h2>" + esc(team.name) + "</h2>" + teamSelect +
+  if (!data) {
+    return "<section class=\"dwf-team-defaults\"><header><h2>" + esc(team.name) + "</h2>" + teamSelect + presetSelect(options.workflowId, options.busy) +
       "</header>" + (options.error ? "<p class=\"status-risk\" role=\"alert\">" + esc(options.error) +
         "</p><button type=\"button\" data-action=\"team-dwf-reload\" class=\"btn dwf-secondary-action\">" +
         tr("重新尝试读取团队默认", "Retry loading team defaults") + "</button>" : "") + "</section>";
+  }
+  const currentPreset = TEAM_WORKFLOW_PRESETS.find((item) => item.id === options.workflowId)!;
+  const presetControls = "<div class=\"dwf-template-strip\"><strong>" + esc(team.name) + "</strong>" +
+    presetSelect(options.workflowId, options.busy) +
+    "<label class=\"dwf-preset-enabled\"><input type=\"checkbox\" data-team-dwf-preset-enabled " +
+    (data.enabled ? "checked" : "") + (options.busy ? " disabled" : "") + ">" +
+    tr("允许按此流程自动接单", "Allow automatic routing to this workflow") + "</label></div>";
+  const save = "<div class=\"dwf-toolbar\"><button type=\"button\" data-action=\"team-dwf-save\" class=\"btn btn-primary dwf-primary-action\" " +
+    (options.busy || !options.dirty ? "disabled" : "") + ">" +
+    tr("保存本流程设置", "Save workflow preset") + (options.dirty ? " · *" : "") +
+    " · r" + esc(data.revision) + "</button></div>";
+  if (!draft || !meta) {
+    return "<section class=\"dwf-team-defaults\"><header class=\"dwf-team-defaults-head\"><div><h2>" +
+      tr("团队默认工作流", "Team workflow presets") + "</h2><p class=\"muted\">" +
+      tr("同一团队可启用多套流程；系统按本次需求选择，不把一套默认误用于所有任务。", "Enable multiple workflows for one team; routing selects one per request.") +
+      "</p></div>" + teamSelect + "</header>" + (options.error ? "<p class=\"status-risk\" role=\"alert\">" + esc(options.error) + "</p>" : "") +
+      presetControls + "<section class=\"dwf-technical-preset\"><h3>" + esc(tr(...currentPreset.label)) + "</h3><p>" +
+      esc(tr(currentPreset.description[0], currentPreset.description[1])) + "</p><p class=\"muted\">" +
+      tr("人员和正式审校规则沿用上方「技术协作」配置，不在此处另存一份。", "Seats and formal review rules stay in Technical Collaboration; this preset does not duplicate them.") +
+      "</p></section>" + save + "</section>";
   }
   const selectedId = meta.steps.some((step) => step.id === options.selectedStepId)
     ? options.selectedStepId : draft.steps.find((step) => step.enabled)?.id ?? meta.steps[0]?.id ?? null;
@@ -368,7 +455,7 @@ export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsVie
       const seat = config?.staff_id ? eligibleSeats.find((item) => item.id === config.staff_id) : null;
       return "<button type=\"button\" class=\"dwf-step-card\" data-action=\"team-dwf-select-step\" data-step-id=\"" +
         esc(spec.id) + "\" aria-current=\"" + (selectedId === spec.id ? "step" : "false") + "\"><strong>" +
-        esc(labelFor(spec.id)) + "</strong><small>" +
+        esc(stepLabelFor(draft.template_id, spec.id)) + "</strong><small>" +
         esc(config?.enabled ? seat?.name ?? (config.staff_id ? tr("席位不可用", "Seat unavailable") : tr("按岗位匹配", "Match by role")) :
           tr("已跳过", "Skipped")) + "</small></button>";
     }).join("");
@@ -380,7 +467,7 @@ export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsVie
   const config = draft.steps.find((step) => step.id === selectedId);
   let detail = "";
   if (spec && config) {
-    const guide = stepGuides[spec.id];
+    const guide = stepGuideFor(draft.template_id, spec.id);
     const input = spec.input ? [spec.input, spec.input] : guide ? [guide.inputZh, guide.inputEn] : null;
     const output = spec.output ? [spec.output, spec.output] : guide ? [guide.outputZh, guide.outputEn] : null;
     const eligibleSeats = seatsForStep(data.seats, spec.id, spec.capability, draft.steps, meta.steps);
@@ -388,7 +475,7 @@ export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsVie
     const seats = eligibleSeats.map((seat) => "<option value=\"" + esc(seat.id) + "\" " +
       (config.staff_id === seat.id ? "selected" : "") + ">" + esc(seat.name) + " · " +
       esc(seat.company_name) + " (" + esc(seat.backend) + ")</option>").join("");
-    detail = "<section class=\"dwf-config-view\"><header><h3>" + esc(labelFor(spec.id)) +
+    detail = "<section class=\"dwf-config-view\"><header><h3>" + esc(stepLabelFor(draft.template_id, spec.id)) +
       "</h3><span>" + (spec.required ? tr("必选", "Required") : tr("可选", "Optional")) +
       "</span></header>" +
       (input ? "<p><strong>" + tr("输入：", "Input: ") + "</strong>" + esc(tr(input[0]!, input[1]!)) + "</p>" : "") +
@@ -426,20 +513,20 @@ export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsVie
       tr("重新载入团队当前默认（丢弃未保存编辑）", "Reload current team defaults (discard unsaved edits)") + "</button>"
     : "";
   return "<section class=\"dwf-team-defaults\"><header class=\"dwf-team-defaults-head\"><div><h2>" +
-    tr("团队默认交付流程", "Team workflow defaults") + "</h2><p class=\"muted\">" +
-    tr("配置保存在所选团队；不会带入具体任务材料或目标。", "Settings are saved to this team; task objectives and materials are never stored here.") +
+    tr("团队工作流预置", "Team workflow presets") + "</h2><p class=\"muted\">" +
+    tr("同一团队可启用多套流程；按本次需求路由。每套配置独立保存，不携带本次材料。", "A team can enable multiple workflows; routing chooses per request. Presets save independently and never contain task materials.") +
     "</p></div>" + teamSelect + "</header>" +
     (options.error ? "<p class=\"status-risk\" role=\"alert\">" + esc(options.error) + "</p>" + reload : "") +
-    "<div class=\"dwf-template-strip\"><strong>" + esc(team.name) + "</strong><label>" +
-    tr("默认工作流", "Default workflow") + "<select data-team-dwf-template " +
-    (options.busy ? "disabled" : "") + ">" + BUILTIN_DELIVERABLE_WORKFLOWS.map((item) =>
-      "<option value=\"" + esc(item.id) + "\" " + (draft.template_id === item.id ? "selected" : "") + ">" +
-      esc(labelFor(item.id)) + "</option>",
-    ).join("") + "</select></label></div><div class=\"dwf-step-rail\">" + rail + "</div>" + detail + overallAcceptance +
-    "<div class=\"dwf-toolbar\"><button type=\"button\" data-action=\"team-dwf-save\" class=\"btn btn-primary dwf-primary-action\" " +
-    (options.busy || !options.dirty ? "disabled" : "") + ">" +
-    tr("保存团队默认流程", "Save team workflow defaults") + (options.dirty ? " · *" : "") +
-    " · r" + esc(data.revision) + "</button></div></section>";
+    presetControls + "<p class=\"dwf-preset-description\">" + esc(tr(currentPreset.description[0], currentPreset.description[1])) +
+    "</p><div class=\"dwf-step-rail\">" + rail + "</div>" + detail + overallAcceptance + save + "</section>";
+}
+
+function presetSelect(selected: TeamWorkflowPresetId, disabled: boolean): string {
+  return "<label>" + tr("预置流程", "Workflow preset") + "<select data-team-workflow-preset " +
+    (disabled ? "disabled" : "") + ">" + TEAM_WORKFLOW_PRESETS.map((item) =>
+      "<option value=\"" + esc(item.id) + "\" " + (item.id === selected ? "selected" : "") + ">" +
+      esc(tr(...item.label)) + "</option>",
+    ).join("") + "</select></label>";
 }
 
 function renderRunSummary(data: DeliverableWorkflowData, dirty = false): string {

@@ -2025,6 +2025,7 @@ export class PolySwarmDB {
     conversation_id?: string | null;
     wave_index?: number;
     auto_created_by_workflow?: boolean | number;
+    skip_deliverable_seed?: boolean;
   }): SwarmRecord {
     return this.runAtomic(() => {
       const now = Date.now();
@@ -2041,7 +2042,7 @@ export class PolySwarmDB {
 
       this.createChannel(id, "main", "Shared coordinator and cross-area channel");
       const swarm = this.getSwarm(id)!;
-      if (swarm.team_id && !input.auto_created_by_workflow) seedDeliverableTaskDraft(this, swarm);
+      if (swarm.team_id && !input.auto_created_by_workflow && !input.skip_deliverable_seed) seedDeliverableTaskDraft(this, swarm);
       return swarm;
     });
   }

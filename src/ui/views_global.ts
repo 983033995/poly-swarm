@@ -1262,7 +1262,7 @@ export function renderGlobalStaff(
   const deliverables = flowOptions.workflowSection === "deliverables";
   const sectionNav = `<nav class="dwf-structure-tabs" aria-label="${words("团队架构分类", "Team architecture sections")}">
     <button type="button" class="filter-pill ${deliverables ? "" : "active"}" data-team-structure-tab="technical" aria-pressed="${!deliverables}">${words("技术协作", "Technical collaboration")}</button>
-    <button type="button" class="filter-pill ${deliverables ? "active" : ""}" data-team-structure-tab="deliverables" aria-pressed="${deliverables}">${words("交付工作流", "Deliverable workflows")}</button></nav>`;
+    <button type="button" class="filter-pill ${deliverables ? "active" : ""}" data-team-structure-tab="deliverables" aria-pressed="${deliverables}">${words("通用工作流", "General workflows")}</button></nav>`;
   if (deliverables) {
     return `<div class="tab-scroll-pane staff-gallery-pane team-flow-page dwf-architecture-page">
       <header class="panel-card team-flow-header"><h2 class="section-title">${label("staffGallery")}</h2>${sectionNav}</header>

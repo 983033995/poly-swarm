@@ -3,9 +3,11 @@ import path from "node:path";
 import { z } from "zod";
 import type { PolySwarmEngine } from "../core/engine.js";
 import { getBusinessRun, listBusinessSeats, startBusinessRun, reassignBusinessStep, returnBusinessStep } from "../core/business_workflow.js";
-import { deliverableTaskDraftKey, readTeamWorkflowDefault, seedDeliverableTaskDraft, teamWorkflowDefaultKey, type SavedDeliverableTaskDraft } from "../core/deliverable_defaults.js";
+import { deliverableTaskDraftKey, readTeamWorkflowPreset, saveTeamWorkflowPreset, seedDeliverableTaskDraft, TEAM_WORKFLOW_PRESET_IDS, type SavedDeliverableTaskDraft, type TeamWorkflowPresetId } from "../core/deliverable_defaults.js";
 import { createBuiltinWorkflowDraft, DELIVERABLE_STAFF_ID_PATTERN, instantiateProjectTemplate, parseDeliverableDraft, toProjectWorkflowTemplate, validateDeliverableWorkflowConfig } from "../shared/deliverable_workflows.js";
 import { TeamActionError } from "./team_actions.js";
+import type { WorkflowRouteSummary } from "../shared/workflow_route.js";
+import { workflowRouteWaveKey } from "../shared/workflow_route.js";
 
 export const DELIVERABLE_REQUEST = z.object({
   op: z.enum(["get", "save_draft", "save_template", "apply_template", "start", "reassign", "return"]),
@@ -30,7 +32,9 @@ type Request = z.infer<typeof DELIVERABLE_REQUEST>;
 export const TEAM_WORKFLOW_DEFAULT_REQUEST = z.strictObject({
   op: z.enum(["get", "save"]),
   team_id: z.string().trim().min(1),
+  workflow_id: z.enum(TEAM_WORKFLOW_PRESET_IDS).optional(),
   expected_revision: z.number().int().nonnegative().optional(),
+  enabled: z.boolean().optional(),
   draft: z.unknown().optional(),
 });
 type TeamWorkflowDefaultRequest = z.infer<typeof TEAM_WORKFLOW_DEFAULT_REQUEST>;
@@ -38,27 +42,33 @@ type TeamWorkflowDefaultRequest = z.infer<typeof TEAM_WORKFLOW_DEFAULT_REQUEST>;
 export function teamWorkflowDefaultAction(engine: PolySwarmEngine, req: TeamWorkflowDefaultRequest) {
   const team = engine.db.getTeam(req.team_id);
   if (!team) throw new TeamActionError(404, `Team '${req.team_id}' not found.`);
-
-  let value = readTeamWorkflowDefault(engine.db, team.id);
+  const workflowId: TeamWorkflowPresetId = req.workflow_id ?? "business_decision";
+  let value = readTeamWorkflowPreset(engine.db, team.id, workflowId);
   if (req.op === "save") {
     if (req.expected_revision === undefined) {
       throw new TeamActionError(400, "expected_revision is required when saving team workflow defaults.");
     }
-    if (req.draft === undefined) throw new TeamActionError(400, "draft is required when saving team workflow defaults.");
+    if (workflowId === "reviewed_change" && req.draft !== undefined) {
+      throw new TeamActionError(400, "The reviewed_change preset has no deliverable-workflow draft; save only its enabled flag.");
+    }
     try {
-      const template = toProjectWorkflowTemplate(parseDeliverableDraft(req.draft), "团队默认工作流");
       value = engine.db.transaction(() => {
-        const current = readTeamWorkflowDefault(engine.db, team.id);
+        const current = readTeamWorkflowPreset(engine.db, team.id, workflowId);
         if (current.revision !== req.expected_revision) {
-          throw new TeamActionError(409, "Team workflow default changed; reload before saving.");
+          throw new TeamActionError(409, "Team workflow preset changed; reload before saving.");
         }
-        const next = { template, revision: current.revision + 1 };
-        engine.db.setAppKv(teamWorkflowDefaultKey(team.id), next);
-        return next;
+        return saveTeamWorkflowPreset(engine.db, team.id, workflowId, {
+          expected_revision: req.expected_revision!,
+          ...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
+          ...(req.draft !== undefined ? { draft: req.draft } : {}),
+        });
       });
     } catch (error) {
       if (error instanceof TeamActionError) throw error;
       if (error instanceof TypeError) throw new TeamActionError(400, error.message);
+      if (error instanceof Error && error.message.includes("preset changed")) {
+        throw new TeamActionError(409, error.message);
+      }
       throw error;
     }
   }
@@ -67,8 +77,10 @@ export function teamWorkflowDefaultAction(engine: PolySwarmEngine, req: TeamWork
   const seats = active?.team_id === team.id ? listBusinessSeats(engine, active.id) : [];
   return {
     team_id: team.id,
-    draft: instantiateProjectTemplate(value.template),
+    workflow_id: workflowId,
+    draft: value.draft,
     revision: value.revision,
+    enabled: value.enabled,
     seats,
   };
 }
@@ -77,14 +89,30 @@ export async function deliverableAction(engine: PolySwarmEngine, req: Request) {
   const db = engine.db;
   const swarm = db.getSwarm(req.swarm_id);
   if (!swarm) throw new TeamActionError(404, "Task not found");
+  const route = db.getAppKv<WorkflowRouteSummary>(workflowRouteWaveKey(swarm.id));
   const projectKey = "deliverable_templates:" + path.resolve(swarm.repo_root);
   const draftKey = "deliverable_draft:" + swarm.id;
-  const readDraft = (): SavedDraft =>
-    db.getAppKv<SavedDraft>(draftKey) ??
-    seedDeliverableTaskDraft(db, swarm) ?? {
+  const readDraft = (): SavedDraft => {
+    const saved = db.getAppKv<SavedDraft>(draftKey);
+    if (saved) return saved;
+    if (!route) {
+      const seeded = seedDeliverableTaskDraft(db, swarm);
+      if (seeded) return seeded;
+    } else if (route.workflow_id !== "reviewed_change" && swarm.team_id) {
+      const preset = readTeamWorkflowPreset(db, swarm.team_id, route.workflow_id);
+      if (preset.draft) {
+        return {
+          draft: { ...preset.draft, title: swarm.title.slice(0, 500), objective: "", audience: "", materials: [] },
+          revision: 0,
+          inherited_team_default_revision: preset.revision,
+        };
+      }
+    }
+    return {
       draft: createBuiltinWorkflowDraft("business_decision", swarm.title.slice(0, 500)),
       revision: 0,
     };
+  };
   const templates = (): SavedTemplate[] => db.getAppKv<SavedTemplate[]>(projectKey) ?? [];
   const ensureWritable = () => {
     try { engine.assertSwarmWritable(swarm.id); }
@@ -94,7 +122,16 @@ export async function deliverableAction(engine: PolySwarmEngine, req: Request) {
   };
   const current = () => {
     ensureWritable();
+    if (route?.workflow_id === "reviewed_change") {
+      throw new TeamActionError(409, "This task is routed to reviewed_change; use its code-change workflow instead of deliverable operations.");
+    }
+    if (route && route.status !== "started") {
+      throw new TeamActionError(409, "The workflow route is not ready; inspect its route receipt before editing.");
+    }
     const value = readDraft();
+    if (route && value.draft.template_id !== route.workflow_id) {
+      throw new TeamActionError(409, "The task draft does not match its routed workflow. Reload the task route before editing.");
+    }
     if (req.expected_revision !== value.revision) throw new TeamActionError(409, "Draft changed; reload before editing");
     return value;
   };
@@ -146,6 +183,7 @@ export async function deliverableAction(engine: PolySwarmEngine, req: Request) {
   }
   return {
     ...readDraft(), templates: templates(),
+    ...(route ? { route } : {}),
     ...(startedRunId ? { started_run_id: startedRunId } : {}),
     run: getBusinessRun(engine, swarm.id),
     seats: listBusinessSeats(engine, swarm.id),

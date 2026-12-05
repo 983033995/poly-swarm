@@ -24,7 +24,7 @@
 
 ---
 
-In Global HR → Team Architecture, select a team and set its default deliverable workflow, step owners and acceptance checks. New tasks inherit those defaults. The workbench opens on the seat map. Use Flow → Task workflow for materials, temporary assignments and results. Saved tasks keep their own configuration. Business decision workflows can run; article and short-video templates are previews. See the [workflow design](docs/deliverable-workflows.md).
+When you delegate a new request to Poly Swarm, chat uses `poly_workflow_route` to preview and start the workflow that matches the deliverable and authorized scope. Enable and configure multiple presets per team in Global HR → Team Architecture → Deliverable workflows. The workbench opens with its seat map; Flow → Task workflow shows the chosen route and result. Software changes keep the existing isolated worktree and independent review gates. Research and business decisions run read-only; article and video templates remain previews. See the [workflow routing design](docs/general-workflow-routing-proposal.md).
 
 ## Core Capabilities
 

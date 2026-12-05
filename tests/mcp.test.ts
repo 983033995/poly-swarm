@@ -264,6 +264,13 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     const structure = await readDefault.json() as { revision: number; draft: { objective: string } };
     assert.equal(structure.revision, 1);
     assert.equal(structure.draft.objective, "");
+    const suggested = await call("poly_workflow_route", {
+      op: "preview", conversation_id: "chat-a", title: "Ambiguous request", request: "看看这个接口",
+      intent: { kind: "unclear", scope: "unclear", confidence: "low", risk: "normal",
+        reason: "The requested changes are unclear.", deliverable: "A diagnosis or a code change" },
+    });
+    assert.equal(suggested.isError, undefined, JSON.stringify(suggested));
+    assert.match(suggested.content[0]?.text ?? "", /needs_clarification/);
     assert.equal((await call("poly_swarm_dispatch", { conversation_id: "chat-b", swarm_id: aId })).isError, true);
     assert.equal((await call("poly_deliverable_workflow", { op: "get", conversation_id: "chat-b", swarm_id: aId })).isError, true);
     const draftResult = await call("poly_deliverable_workflow", {
@@ -403,6 +410,7 @@ if (process.argv[2] === "app-server") {
         "poly_worker_inspect",
         "poly_workflow",
         "poly_deliverable_workflow",
+        "poly_workflow_route",
         "poly_team_workflow_default",
       ]) {
         assert.ok(byName.has(expectedModelTool), `Missing model tool: ${expectedModelTool}`);

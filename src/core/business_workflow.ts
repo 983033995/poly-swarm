@@ -3,10 +3,11 @@ import type { PolySwarmEngine, ReadonlyWorkflowStaff } from "./engine.js";
 import { WorkflowRunner } from "./workflow.js";
 import { inferVendorFamily } from "../shared/vendor_family.js";
 import {
-  BUILTIN_DELIVERABLE_WORKFLOWS,
+  getBuiltinDeliverableWorkflow,
   parseDeliverableDraft,
   validateDeliverableWorkflowConfig,
   type BuiltinDeliverableStep,
+  type DeliverableWorkflowId,
   type DeliverableWorkflowConfig,
 } from "../shared/deliverable_workflows.js";
 
@@ -52,7 +53,7 @@ export interface BusinessWorkflowStepRun {
 export interface BusinessWorkflowRun {
   id: string;
   swarm_id: string;
-  template_id: "business_decision";
+  template_id: DeliverableWorkflowId;
   status: BusinessRunStatus;
   revision: number;
   generation: number;
@@ -145,38 +146,53 @@ function activeSwarm(engine: PolySwarmEngine, swarmId: string) {
   return swarm;
 }
 
-function metadataStep(id: string): BuiltinDeliverableStep {
-  const step = BUILTIN_DELIVERABLE_WORKFLOWS[0]!.steps.find((item) => item.id === id);
-  if (!step) throw new Error(`Unknown business-decision step '${id}'.`);
+function workflowMeta(templateId: DeliverableWorkflowId) {
+  return getBuiltinDeliverableWorkflow(templateId);
+}
+
+function metadataStep(templateId: DeliverableWorkflowId, id: string): BuiltinDeliverableStep {
+  const step = workflowMeta(templateId).steps.find((item) => item.id === id);
+  if (!step) throw new Error(`Unknown '${templateId}' workflow step '${id}'.`);
   return step;
 }
 
-function chooseSeats(
-  engine: PolySwarmEngine,
-  swarmId: string,
-  draft: DeliverableWorkflowConfig,
-): Map<string, BusinessWorkflowSeat> {
-  const eligible = engine.listReadonlyWorkflowStaff(swarmId);
-  if (eligible.length === 0) throw new BusinessWorkflowConflict("No enabled, account-bound strict-readonly employees are available.");
+export interface DeliverableSeatPlan {
+  draft: DeliverableWorkflowConfig | null;
+  assignments: Record<string, BusinessWorkflowSeat>;
+  errors: string[];
+}
+
+/** Side-effect-free workflow and strict-readonly seat preflight. */
+export function planDeliverableSeats(input: unknown, eligible: readonly BusinessWorkflowSeat[]): DeliverableSeatPlan {
+  let draft: DeliverableWorkflowConfig;
+  try {
+    draft = parseDeliverableDraft(input);
+  } catch (error) {
+    return { draft: null, assignments: {}, errors: [error instanceof Error ? error.message : String(error)] };
+  }
+  const errors = validateDeliverableWorkflowConfig(draft);
+  const metadata = workflowMeta(draft.template_id);
   const configured = draft.steps.filter((step) => step.enabled);
+  const usable = eligible.filter((seat) => seat.id && seat.company_id && seat.vendor_family);
   // Assign constrained seats first so an explicit challenger is not rejected by an
   // earlier greedy choice when another valid cross-vendor assignment exists.
   const order = [...configured].sort((a, b) => {
-    const aMeta = metadataStep(a.id), bMeta = metadataStep(b.id);
+    const aMeta = metadataStep(draft.template_id, a.id), bMeta = metadataStep(draft.template_id, b.id);
     const aConstraints = (aMeta.independent_vendor_from?.length ?? 0) + (a.staff_id ? 100 : 0);
     const bConstraints = (bMeta.independent_vendor_from?.length ?? 0) + (b.staff_id ? 100 : 0);
     return bConstraints - aConstraints || a.id.localeCompare(b.id);
   });
   const candidatesFor = (step: typeof configured[number]) => {
-    const meta = metadataStep(step.id);
-    return eligible
+    const meta = metadataStep(draft.template_id, step.id);
+    return usable
       .filter((seat) => !step.staff_id || seat.id === step.staff_id)
       .filter((seat) => {
-        const candidate = seat as typeof seat & { vendor_family: string; capability: string };
-        if (candidate.capability !== meta.capability && candidate.capability !== "fanout") return false;
+        const candidate = seat;
+        const acceptedCapabilities = meta.eligible_capabilities ?? [meta.capability, "fanout" as const];
+        if (!acceptedCapabilities.includes(candidate.capability as typeof acceptedCapabilities[number])) return false;
         const conflicts = [
           ...(meta.independent_vendor_from ?? []),
-          ...configured.filter((other) => metadataStep(other.id).independent_vendor_from?.includes(step.id)).map((other) => other.id),
+          ...configured.filter((other) => metadataStep(draft.template_id, other.id).independent_vendor_from?.includes(step.id)).map((other) => other.id),
         ];
         return !conflicts.some((otherId) => {
           const otherStep = configured.find((item) => item.id === otherId);
@@ -190,15 +206,15 @@ function chooseSeats(
         return score(b) - score(a) || a.id.localeCompare(b.id);
       });
   };
-  const assignments = new Map<string, (typeof eligible)[number]>();
+  const assignments = new Map<string, BusinessWorkflowSeat>();
   const assign = (index: number): boolean => {
     if (index >= order.length) return true;
     const step = order[index]!;
-    const meta = metadataStep(step.id);
+    const meta = metadataStep(draft.template_id, step.id);
     for (const seat of candidatesFor(step)) {
       const independentConflict = meta.independent_vendor_from?.some((otherId) =>
         assignments.get(otherId)?.vendor_family === seat.vendor_family) ||
-        configured.some((other) => metadataStep(other.id).independent_vendor_from?.includes(step.id) &&
+        configured.some((other) => metadataStep(draft.template_id, other.id).independent_vendor_from?.includes(step.id) &&
           assignments.get(other.id)?.vendor_family === seat.vendor_family);
       if (independentConflict) continue;
       assignments.set(step.id, seat);
@@ -209,21 +225,23 @@ function chooseSeats(
   };
   if (!assign(0)) {
     const pinned = configured.find((step) => step.staff_id);
-    throw new BusinessWorkflowConflict(pinned
+    errors.push(pinned
       ? `Selected employee '${pinned.staff_id}' is unavailable, unqualified, or not independent for step '${pinned.id}'.`
-      : "No valid set of account-bound strict-readonly employees satisfies the independent-vendor requirements.");
+      : usable.length === 0
+        ? "No enabled, account-bound strict-readonly employees are available."
+        : "No valid set of account-bound strict-readonly employees satisfies the configured capability and independent-vendor requirements.");
   }
-  return new Map([...assignments].map(([id, seat]) => [id, {
-    id: seat.id,
-    name: seat.name,
-    company_name: seat.company_name,
-    company_id: seat.company_id,
-    backend: seat.backend,
-    model: seat.model,
-    effort: seat.effort,
-    vendor_family: seat.vendor_family,
-    capability: seat.capability,
-  }]));
+  return {
+    draft,
+    assignments: Object.fromEntries(assignments),
+    errors,
+  };
+}
+
+function chooseSeats(engine: PolySwarmEngine, swarmId: string, draft: DeliverableWorkflowConfig): Map<string, BusinessWorkflowSeat> {
+  const plan = planDeliverableSeats(draft, engine.listReadonlyWorkflowStaff(swarmId));
+  if (plan.errors.length) throw new BusinessWorkflowConflict(plan.errors.join(" "));
+  return new Map(Object.entries(plan.assignments));
 }
 
 function chooseReplacementSeat(
@@ -235,11 +253,11 @@ function chooseReplacementSeat(
 ): BusinessWorkflowSeat {
   const target = run.steps.find((step) => step.id === targetStepId);
   if (!target) throw new BusinessWorkflowConflict("Workflow step was not found.");
-  const configured = metadataStep(targetStepId);
+  const configured = metadataStep(run.template_id, targetStepId);
   const seats = engine.listReadonlyWorkflowStaff(swarmId);
   const independentIds = new Set([
     ...(configured.independent_vendor_from ?? []),
-    ...run.steps.filter((step) => metadataStep(step.id).independent_vendor_from?.includes(targetStepId)).map((step) => step.id),
+    ...run.steps.filter((step) => metadataStep(run.template_id, step.id).independent_vendor_from?.includes(targetStepId)).map((step) => step.id),
   ]);
   const requiredVendors = [...independentIds].map((id) => ({
     id,
@@ -275,7 +293,7 @@ function chooseReplacementSeat(
 }
 
 function initialSteps(draft: DeliverableWorkflowConfig, choices: Map<string, BusinessWorkflowSeat>): BusinessWorkflowStepRun[] {
-  const metadata = BUILTIN_DELIVERABLE_WORKFLOWS[0]!;
+  const metadata = workflowMeta(draft.template_id);
   return metadata.steps.map((step) => {
     const choice = choices.get(step.id);
     return {
@@ -308,7 +326,8 @@ function formatOutput(value: unknown): string {
 }
 
 function promptForStep(draft: DeliverableWorkflowConfig, run: BusinessWorkflowRun, id: string): string {
-  const meta = metadataStep(id);
+  const meta = metadataStep(draft.template_id, id);
+  const workflow = workflowMeta(draft.template_id);
   const prior = run.steps
     .filter((step) => step.id !== id && step.status === "completed" && !step.stale && step.output)
     .map((step) => `### ${step.label} [${step.id}]\n${step.output!.content}`)
@@ -317,31 +336,36 @@ function promptForStep(draft: DeliverableWorkflowConfig, run: BusinessWorkflowRu
   const acceptance = [...draft.acceptance, ...draft.steps.find((item) => item.id === id)!.acceptance]
     .map((item) => `- ${item}`).join("\n");
   return [
-    `Business decision workflow step: ${meta.label} (${meta.id}).`,
-    `Task: ${draft.title}\nDecision objective: ${draft.objective}\nAudience: ${draft.audience || "the business decision owner"}`,
+    `Deliverable workflow: ${workflow.label}. Step: ${meta.label} (${meta.id}).`,
+    `Task: ${draft.title}\nQuestion or objective: ${draft.objective}\nAudience: ${draft.audience || "not specified"}`,
     meta.input ? `Specific input requirement: ${meta.input}` : "",
     prior ? `Verified prior step outputs:\n${prior}` : "",
-    material ? `User-supplied materials (the authoritative evidence boundary):\n${material}` : "No source material was supplied. Do not invent facts or figures.",
+    material ? `User-supplied materials (the authoritative evidence boundary):\n${material}` : "No user-supplied material was provided. Use only evidence available through the assigned read-only workspace access. If no source can be verified, say so; do not invent facts, citations, or figures.",
     `Required checks:\n${meta.mandatory_checks.map((item) => `- ${item}`).join("\n")}`,
     acceptance ? `Task acceptance checks:\n${acceptance}` : "",
     meta.output ? `Expected output:\n${meta.output}` : "",
     run.steps.find((step) => step.id === id)?.return_reason
       ? `Return request to address in this revision: ${run.steps.find((step) => step.id === id)!.return_reason}`
       : "",
-    "Use only supplied evidence. Label each factual claim with its source material label. Clearly separate sourced facts, assumptions, missing evidence, recommendation, and the decision that remains with the business owner. If required information is absent, say [blocked] and name the evidence needed. Never present a recommendation as an approved business decision.",
+    "Use only evidence you can actually access through this read-only assignment. Cite supplied material labels or workspace source paths for factual claims; distinguish evidence, assumptions, uncertainty, and missing information. Never imply you inspected a source you could not access. If the question cannot be answered from available evidence, say [blocked] and name the evidence needed. Do not treat a recommendation as an authorized decision or action.",
   ].filter(Boolean).join("\n\n");
 }
 
-function schemaForStep(id: string): Record<string, unknown> | undefined {
-  if (id !== "decision_memo") return undefined;
-  const fields = [
-    "facts_and_sources",
-    "assumptions_and_gaps",
-    "options_comparison",
-    "counterarguments",
-    "recommendation_and_experiment",
-    "decision_owner",
-  ];
+function schemaForStep(templateId: DeliverableWorkflowId, id: string): Record<string, unknown> | undefined {
+  let fields: string[] | undefined;
+  if (templateId === "business_decision" && id === "decision_memo") {
+    fields = [
+      "facts_and_sources",
+      "assumptions_and_gaps",
+      "options_comparison",
+      "counterarguments",
+      "recommendation_and_experiment",
+      "decision_owner",
+    ];
+  } else if (templateId === "analysis_research" && id === "research_report") {
+    fields = ["conclusions", "evidence_and_sources", "limitations", "recommended_next_steps"];
+  }
+  if (!fields) return undefined;
   return {
     type: "object",
     required: fields,
@@ -393,13 +417,19 @@ async function executeOne(
     if (staff.company_id !== currentStep.company_id || staff.vendor_family !== currentStep.vendor_family) {
       throw new Error("The selected employee's account or vendor identity changed after this run was configured.");
     }
-    if (currentStep.id === "independent_challenge") {
-      const priorAnalysis = run.steps.filter((item) => ["evidence_scan", "options_analysis"].includes(item.id) && item.status === "completed" && !item.stale);
-      if (priorAnalysis.some((item) => !item.vendor_family)) {
+    const stepMeta = metadataStep(run.template_id, currentStep.id);
+    const independentInputs = run.steps.filter((item) => {
+      if (item.id === currentStep.id || item.status !== "completed" || item.stale) return false;
+      const otherMeta = metadataStep(run.template_id, item.id);
+      return (stepMeta.independent_vendor_from ?? []).includes(item.id) ||
+        (otherMeta.independent_vendor_from ?? []).includes(currentStep.id);
+    });
+    if (independentInputs.length) {
+      if (independentInputs.some((item) => !item.vendor_family)) {
         throw new Error("Could not establish the actual model vendor for prior analysis; independent review is blocked.");
       }
-      if (priorAnalysis.some((item) => item.vendor_family === staff.vendor_family)) {
-        throw new Error("The challenge seat now shares a model vendor with an analyzed step; independent review is blocked.");
+      if (independentInputs.some((item) => item.vendor_family === staff.vendor_family)) {
+        throw new Error("The independent-review seat shares a model vendor with its evidence source; review is blocked.");
       }
     }
     const runner = new WorkflowRunner(engine);
@@ -414,9 +444,9 @@ async function executeOne(
           staff_id: staff.id,
           expected_company_id: currentStep.company_id!,
           expected_vendor_family: currentStep.vendor_family!,
-          capability: metadataStep(currentStep.id).capability,
+          capability: stepMeta.capability,
           prompt: promptForStep(draft, started, currentStep.id),
-          ...(schemaForStep(currentStep.id) ? { json_schema: schemaForStep(currentStep.id) } : {}),
+          ...(schemaForStep(run.template_id, currentStep.id) ? { json_schema: schemaForStep(run.template_id, currentStep.id) } : {}),
         }],
       }],
     });
@@ -429,7 +459,7 @@ async function executeOne(
         (typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0)) {
       throw new Error(`Step '${currentStep.id}' returned an empty result.`);
     }
-    if (currentStep.id === "decision_memo") {
+    if (run.template_id === "business_decision" && currentStep.id === "decision_memo") {
       if (!value || typeof value !== "object" || Array.isArray(value)) {
         throw new Error("Decision memo must be a structured object.");
       }
@@ -444,12 +474,30 @@ async function executeOne(
         throw new Error("Decision memo does not cite any of the supplied material labels.");
       }
     }
+    if (run.template_id === "analysis_research" && currentStep.id === "research_report") {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error("The research report must be a structured object.");
+      }
+      const fields = value as Record<string, unknown>;
+      for (const field of ["conclusions", "evidence_and_sources", "limitations", "recommended_next_steps"]) {
+        if (typeof fields[field] !== "string" || !(fields[field] as string).trim()) {
+          throw new Error(`Research report section '${field}' is empty.`);
+        }
+      }
+      const evidence = fields.evidence_and_sources as string;
+      if (draft.materials.some((material) => material.label.trim()) &&
+          !draft.materials.some((material) => material.label.trim() && evidence.includes(material.label))) {
+        throw new Error("Research report does not cite any of the supplied material labels.");
+      }
+    }
     const content = formatOutput(value);
-    const optionalBlocked = currentStep.id === "market_estimate" && /^\s*\[blocked\]/i.test(content);
+    const optionalBlocked = !stepMeta.required && /^\s*\[blocked\]/i.test(content);
+    const structuredFields = value && typeof value === "object" && !Array.isArray(value)
+      ? Object.values(value as Record<string, unknown>)
+      : [];
     const requiredBlocked = !optionalBlocked && (
       /^\s*\[blocked\]/i.test(content) ||
-      (currentStep.id === "decision_memo" && Object.values(value as Record<string, unknown>).some((field) =>
-        typeof field === "string" && /^\s*\[blocked\]/i.test(field)))
+      structuredFields.some((field) => typeof field === "string" && /^\s*\[blocked\]/i.test(field))
     );
     const output: BusinessWorkflowOutput = {
       revision: currentStep.attempt,
@@ -518,7 +566,7 @@ async function runLoop(engine: PolySwarmEngine, swarmId: string, runId: string):
         return;
       }
       const draft = frozen.draft;
-      const workflow = BUILTIN_DELIVERABLE_WORKFLOWS.find((item) => item.id === draft.template_id)!;
+      const workflow = workflowMeta(draft.template_id);
       for (const phase of workflow.phases) {
         run = readRun(engine, swarmId, runId)!;
         if (run.status !== "running") return;
@@ -534,8 +582,8 @@ async function runLoop(engine: PolySwarmEngine, swarmId: string, runId: string):
             }));
             return;
           }
-          const blocked = run.steps.find((step) => workflow.steps.some((meta) => meta.phase === phase.id && meta.id === step.id) &&
-            step.status === "blocked" && step.id !== "market_estimate");
+          const blocked = run.steps.find((step) => workflow.steps.some((meta) => meta.phase === phase.id && meta.id === step.id && meta.required) &&
+            step.status === "blocked");
           if (blocked) {
             updateRun(engine, swarmId, runId, (current) => ({
               ...current, status: "blocked", revision: current.revision + 1, ended_at: Date.now(),
@@ -557,8 +605,8 @@ async function runLoop(engine: PolySwarmEngine, swarmId: string, runId: string):
         }
         run = readRun(engine, swarmId, runId)!;
         if (run.status === "failed" || run.status === "blocked") return;
-        const blocked = run.steps.find((step) => workflow.steps.some((meta) => meta.phase === phase.id && meta.id === step.id) &&
-          step.status === "blocked" && step.id !== "market_estimate");
+        const blocked = run.steps.find((step) => workflow.steps.some((meta) => meta.phase === phase.id && meta.id === step.id && meta.required) &&
+          step.status === "blocked");
         if (blocked) {
           updateRun(engine, swarmId, runId, (current) => ({
             ...current, status: "blocked", revision: current.revision + 1, ended_at: Date.now(),
@@ -607,8 +655,17 @@ export function listBusinessSeats(engine: PolySwarmEngine, swarmId: string): Bus
   }));
 }
 
-export function getBusinessRun(engine: PolySwarmEngine, swarmId: string): BusinessWorkflowRun | null {
-  return readLatest(engine, swarmId);
+export function getBusinessRun(engine: PolySwarmEngine, swarmId: string, runId?: string): BusinessWorkflowRun | null {
+  if (!runId) return readLatest(engine, swarmId);
+  const run = readRun(engine, swarmId, runId);
+  return run ? markOrphanBlocked(engine, run) : null;
+}
+
+/** Inspect whether the latest run still has a live owner without orphan recovery or writes. */
+export function hasLiveDeliverableRun(engine: PolySwarmEngine, swarmId: string): boolean {
+  const runId = engine.db.getAppKv<string>(latestKey(swarmId));
+  const run = runId ? readRun(engine, swarmId, runId) : null;
+  return Boolean(run?.status === "running" && liveOwner(engine, run));
 }
 
 export function startBusinessRun(
@@ -651,7 +708,7 @@ export function startBusinessRun(
     const newRun: BusinessWorkflowRun = {
       id: `dwr-${randomUUID().slice(0, 10)}`,
       swarm_id: swarmId,
-      template_id: "business_decision",
+      template_id: draft.template_id,
       status: "running",
       revision: 1,
       generation: 1,
@@ -744,12 +801,11 @@ export function returnBusinessStep(
     if (target.status !== "completed" && target.status !== "failed" && target.status !== "blocked") {
       throw new BusinessWorkflowConflict("Only a completed or failed step can be returned.");
     }
-    const targetPhaseIndex = BUILTIN_DELIVERABLE_WORKFLOWS[0]!.phases
-      .findIndex((phase) => phase.id === metadataStep(stepId).phase);
+    const workflow = workflowMeta(run.template_id);
+    const targetPhaseIndex = workflow.phases.findIndex((phase) => phase.id === metadataStep(run.template_id, stepId).phase);
     const nextGeneration = run.generation + 1;
     const steps = run.steps.map((step) => {
-      const stepPhaseIndex = BUILTIN_DELIVERABLE_WORKFLOWS[0]!.phases
-        .findIndex((phase) => phase.id === metadataStep(step.id).phase);
+      const stepPhaseIndex = workflow.phases.findIndex((phase) => phase.id === metadataStep(run.template_id, step.id).phase);
       const affected = step.id === stepId || stepPhaseIndex > targetPhaseIndex;
       if (!affected || step.status === "skipped") return step;
       return {

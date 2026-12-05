@@ -10,6 +10,7 @@ import { PolySwarmDB } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
 import { runGit } from "../src/core/worktree.js";
 import { createBuiltinWorkflowDraft } from "../src/shared/deliverable_workflows.js";
+import { listBusinessSeats, planDeliverableSeats } from "../src/core/business_workflow.js";
 import {
   getBusinessRun,
   reassignBusinessStep,
@@ -58,7 +59,7 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
     };
     if (id === "codex" || id === "grok" || id === "trae") {
       copy.runTurn = async (input: AdapterRunInput) => {
-        const stepId = input.prompt.match(/\((decision_brief|evidence_scan|options_analysis|market_estimate|independent_challenge|decision_memo)\)/)?.[1] ?? "unknown";
+        const stepId = input.prompt.match(/\((research_scope|evidence_scan|research_report|independent_research_review|decision_brief|options_analysis|market_estimate|independent_challenge|decision_memo)\)/)?.[1] ?? "unknown";
         this.calls.push({
           backend: id,
           model: input.model,
@@ -86,6 +87,11 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
           counterarguments: "The interview sample may be unrepresentative.",
           recommendation_and_experiment: "Run a bounded pilot with a stop condition.",
           decision_owner: "Business owner; no approval is implied.",
+        } : stepId === "research_report" ? {
+          conclusions: "The supplied interviews show interest, but do not establish conversion.",
+          evidence_and_sources: "S1: supplied customer interview notes.",
+          limitations: "The sample is small and conversion data was not provided.",
+          recommended_next_steps: "Collect a broader sample before estimating demand.",
         } : undefined;
         if (stepId === "decision_memo" && this.emptyMemoOnce && structured) {
           this.emptyMemoOnce = false;
@@ -106,6 +112,65 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
 }
 
 describe("business deliverable workflow", () => {
+  it("preflights and runs general research with one strictly read-only bound seat", async () => {
+    const repo = await tempRepo();
+    const data = fs.mkdtempSync(path.join(os.tmpdir(), "poly-analysis-research-"));
+    const config = loadPolySwarmConfig("/nonexistent-poly-analysis-research-config");
+    const registry = new WorkflowFixtureRegistry();
+    registry.failOptionsOnce = false;
+    const db = new PolySwarmDB(data);
+    const engine = new PolySwarmEngine({ db, config, registry });
+    try {
+      db.upsertCompany({ id: "research-co", backend: "grok", name: "Research company", vendor_family: "xai", default_model: "grok-4.7" });
+      engine.upsertStaffMember({ id: "single-researcher", name: "Researcher", backend: "grok", model: "grok-4.7", role: "researcher", capability: "research", company_id: "research-co" });
+      const swarm = await engine.createSwarm({ title: "Read-only API investigation", repo_root: repo });
+      const draft = createBuiltinWorkflowDraft("analysis_research", "Why are API requests slow?");
+      draft.objective = "Determine what can be supported by the supplied evidence and list next steps.";
+      draft.materials = [{ label: "S1", content: "Interview notes: some requests take longer during peak hours." }];
+      draft.acceptance = ["Separate evidence from assumptions.", "List limitations and a concrete next step."];
+      const available = listBusinessSeats(engine, swarm.id);
+      const plan = planDeliverableSeats(draft, available);
+      assert.deepEqual(plan.errors, []);
+      assert.deepEqual(Object.keys(plan.assignments).sort(), ["research_scope", "evidence_scan", "research_report"].sort());
+      assert.equal(new Set(Object.values(plan.assignments).map((seat) => seat.id)).size, 1);
+      assert.equal(Object.values(plan.assignments)[0]?.id, "single-researcher");
+
+      db.setAppKv(`deliverable_draft:${swarm.id}`, { draft, revision: 0 });
+      const started = startBusinessRun(engine, swarm.id, draft, "research-one-seat", 0);
+      await waitUntil(() => getBusinessRun(engine, swarm.id)?.status !== "running", 8_000, "one-seat research completion");
+      const result = getBusinessRun(engine, swarm.id)!;
+      assert.equal(result.id, started.id);
+      assert.equal(result.template_id, "analysis_research");
+      assert.equal(result.status, "completed", JSON.stringify(result));
+      assert.deepEqual(result.steps.filter((step) => step.status !== "skipped").map((step) => step.id),
+        ["research_scope", "evidence_scan", "research_report"]);
+      assert.ok(result.steps.filter((step) => step.status !== "skipped")
+        .every((step) => step.status === "completed" && step.staff_id === "single-researcher"));
+      assert.equal(result.steps.find((step) => step.id === "independent_research_review")?.status, "skipped");
+      const report = result.steps.find((step) => step.id === "research_report")!.output!.content;
+      for (const section of ["conclusions", "evidence_and_sources", "limitations", "recommended_next_steps"]) assert.ok(report.includes(section));
+      assert.ok(report.includes("S1"));
+      assert.ok(registry.calls.every((call) => call.companyId === "research-co"), "every turn stays bound to its configured readonly company");
+
+      const returned = returnBusinessStep(engine, swarm.id, result.id, "research_report", "Check whether the recommendation follows from the cited material.", result.revision);
+      await waitUntil(() => {
+        const latest = getBusinessRun(engine, swarm.id);
+        return latest?.id === result.id && latest.status !== "running";
+      }, 8_000, "research report recheck");
+      const revised = getBusinessRun(engine, swarm.id)!;
+      assert.equal(returned.template_id, "analysis_research");
+      assert.equal(revised.status, "completed", JSON.stringify(revised));
+      assert.equal(revised.steps.find((step) => step.id === "research_report")?.output_history.length, 2);
+      assert.equal(revised.steps.find((step) => step.id === "research_scope")?.output_history.length, 1,
+        "returning the final report preserves unrelated completed evidence");
+    } finally {
+      engine.shutdown();
+      db.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(data, { recursive: true, force: true });
+    }
+  });
+
   it("pins real staff accounts, keeps the failed phase settled, and returns only dependent phases", async () => {
     const repo = await tempRepo();
     const data = fs.mkdtempSync(path.join(os.tmpdir(), "poly-business-data-"));

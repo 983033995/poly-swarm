@@ -55,7 +55,7 @@ import {
   validateDeliverableWorkflowConfig,
   type DeliverableWorkflowConfig,
 } from "../shared/deliverable_workflows.js";
-import { renderDeliverableWorkflowPanel, type DeliverableWorkflowData } from "./views_deliverable_workflow.js";
+import { renderDeliverableWorkflowPanel, type DeliverableWorkflowData, type TeamWorkflowPresetId } from "./views_deliverable_workflow.js";
 import {
   renderTeamWorkflowDefaultsPanel,
   type TeamWorkflowDefaultsData,
@@ -242,6 +242,7 @@ interface UiState {
   deliverableWorkflowReturnReason: string;
   teamWorkflowView: "technical" | "deliverables";
   teamWorkflowDefaultsTeamId: string | null;
+  teamWorkflowDefaultsWorkflowId: TeamWorkflowPresetId;
   teamWorkflowDefaults: TeamWorkflowDefaultsData | null;
   teamWorkflowDefaultsLoading: boolean;
   teamWorkflowDefaultsBusy: boolean;
@@ -375,6 +376,7 @@ const state: UiState = {
   deliverableWorkflowReturnReason: "",
   teamWorkflowView: "technical",
   teamWorkflowDefaultsTeamId: null,
+  teamWorkflowDefaultsWorkflowId: "analysis_research",
   teamWorkflowDefaults: null,
   teamWorkflowDefaultsLoading: false,
   teamWorkflowDefaultsBusy: false,
@@ -750,29 +752,37 @@ function preferredTeamWorkflowId(snap: DashboardSnapshot): string | null {
 
 let teamWorkflowDefaultsGeneration = 0;
 
-async function loadTeamWorkflowDefaults(teamId: string | null = state.snapshot ? preferredTeamWorkflowId(state.snapshot) : null): Promise<void> {
+async function loadTeamWorkflowDefaults(
+  teamId: string | null = state.snapshot ? preferredTeamWorkflowId(state.snapshot) : null,
+  workflowId: TeamWorkflowPresetId = state.teamWorkflowDefaultsWorkflowId,
+): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || !teamId || state.teamWorkflowDefaultsLoading) return;
+    if (!snap || !teamId) return;
   state.teamWorkflowDefaultsTeamId = teamId;
+  state.teamWorkflowDefaultsWorkflowId = workflowId;
   state.teamWorkflowDefaultsLoading = true;
   state.teamWorkflowDefaultsError = null;
   const generation = ++teamWorkflowDefaultsGeneration;
   render();
+  const request = { op: "get", team_id: teamId, workflow_id: workflowId };
   try {
     const result = await callBackendTool<TeamWorkflowDefaultsData>(
       "poly_team_workflow_default",
-      { op: "get", team_id: teamId },
-      { method: "POST", url: "/api/team-workflow-default", body: { op: "get", team_id: teamId, action_token: snap.ui_action_token } },
+      request,
+      { method: "POST", url: "/api/team-workflow-default", body: { ...request, action_token: snap.ui_action_token } },
     );
     if (state.teamWorkflowDefaultsTeamId !== teamId || generation !== teamWorkflowDefaultsGeneration ||
+        state.teamWorkflowDefaultsWorkflowId !== workflowId ||
         state.snapshot?.teams?.every((item) => item.team.id !== teamId)) return;
     if (!state.teamWorkflowDefaultsDirty) state.teamWorkflowDefaults = result;
   } catch (err) {
-    if (state.teamWorkflowDefaultsTeamId === teamId && generation === teamWorkflowDefaultsGeneration) {
+    if (state.teamWorkflowDefaultsTeamId === teamId && state.teamWorkflowDefaultsWorkflowId === workflowId &&
+        generation === teamWorkflowDefaultsGeneration) {
       state.teamWorkflowDefaultsError = err instanceof Error ? err.message : String(err);
     }
   } finally {
-    if (state.teamWorkflowDefaultsTeamId === teamId && generation === teamWorkflowDefaultsGeneration) {
+    if (state.teamWorkflowDefaultsTeamId === teamId && state.teamWorkflowDefaultsWorkflowId === workflowId &&
+        generation === teamWorkflowDefaultsGeneration) {
       state.teamWorkflowDefaultsLoading = false;
       render();
     }
@@ -785,29 +795,34 @@ async function saveTeamWorkflowDefaults(): Promise<void> {
   if (!snap || !data || !state.teamWorkflowDefaultsDirty || state.teamWorkflowDefaultsBusy ||
       state.historyBrowsingMode || currentSurface() !== "global") return;
   const teamId = data.team_id;
+  const workflowId = data.workflow_id;
   const generation = ++teamWorkflowDefaultsGeneration;
   state.teamWorkflowDefaultsBusy = true;
   state.teamWorkflowDefaultsError = null;
   render();
   try {
+    const request = {
+      op: "save", team_id: teamId, workflow_id: workflowId, expected_revision: data.revision,
+      enabled: data.enabled, ...(data.draft ? { draft: data.draft } : {}),
+    };
     const result = await callBackendTool<TeamWorkflowDefaultsData>(
       "poly_team_workflow_default",
-      { op: "save", team_id: teamId, expected_revision: data.revision, draft: data.draft },
-      { method: "POST", url: "/api/team-workflow-default", body: {
-        op: "save", team_id: teamId, expected_revision: data.revision, draft: data.draft,
-        action_token: snap.ui_action_token,
-      } },
+      request,
+      { method: "POST", url: "/api/team-workflow-default", body: { ...request, action_token: snap.ui_action_token } },
     );
-    if (state.teamWorkflowDefaultsTeamId !== teamId || generation !== teamWorkflowDefaultsGeneration) return;
+    if (state.teamWorkflowDefaultsTeamId !== teamId || state.teamWorkflowDefaultsWorkflowId !== workflowId ||
+        generation !== teamWorkflowDefaultsGeneration) return;
     state.teamWorkflowDefaults = result;
     state.teamWorkflowDefaultsDirty = false;
     state.teamWorkflowDefaultsError = null;
   } catch (err) {
-    if (state.teamWorkflowDefaultsTeamId === teamId && generation === teamWorkflowDefaultsGeneration) {
+    if (state.teamWorkflowDefaultsTeamId === teamId && state.teamWorkflowDefaultsWorkflowId === workflowId &&
+        generation === teamWorkflowDefaultsGeneration) {
       state.teamWorkflowDefaultsError = err instanceof Error ? err.message : String(err);
     }
   } finally {
-    if (state.teamWorkflowDefaultsTeamId === teamId && generation === teamWorkflowDefaultsGeneration) {
+    if (state.teamWorkflowDefaultsTeamId === teamId && state.teamWorkflowDefaultsWorkflowId === workflowId &&
+        generation === teamWorkflowDefaultsGeneration) {
       state.teamWorkflowDefaultsBusy = false;
       render();
     }
@@ -816,11 +831,19 @@ async function saveTeamWorkflowDefaults(): Promise<void> {
 
 function updateTeamWorkflowDefaults(mutator: (draft: DeliverableWorkflowConfig) => void): void {
   const data = state.teamWorkflowDefaults;
-  if (!data || state.teamWorkflowDefaultsBusy) return;
+  if (!data?.draft || state.teamWorkflowDefaultsBusy) return;
   const draft = structuredClone(data.draft);
   mutator(draft);
   state.teamWorkflowDefaults = { ...data, draft };
   state.teamWorkflowDefaultsDirty = true;
+}
+
+function setTeamWorkflowPresetEnabled(enabled: boolean): void {
+  const data = state.teamWorkflowDefaults;
+  if (!data || state.teamWorkflowDefaultsBusy) return;
+  state.teamWorkflowDefaults = { ...data, enabled };
+  state.teamWorkflowDefaultsDirty = true;
+  render();
 }
 
 function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
@@ -845,10 +868,11 @@ function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
     const teamId = state.snapshot ? preferredTeamWorkflowId(state.snapshot) : null;
     if (teamId) {
       state.teamWorkflowDefaultsTeamId = teamId;
-      if (state.teamWorkflowDefaults?.team_id !== teamId) {
+      if (state.teamWorkflowDefaults?.team_id !== teamId ||
+          state.teamWorkflowDefaults.workflow_id !== state.teamWorkflowDefaultsWorkflowId) {
         state.teamWorkflowDefaults = null;
         state.teamWorkflowDefaultsDirty = false;
-        void loadTeamWorkflowDefaults(teamId);
+        void loadTeamWorkflowDefaults(teamId, state.teamWorkflowDefaultsWorkflowId);
       }
     }
   }
@@ -890,6 +914,9 @@ function computeRenderDigest(): string {
       state.globalTab, state.globalHrSection, state.selectedVendor,
       state.staffQuery, state.staffFilter, state.staffEditorDraft, state.staffSaving, snap.staff_roster, snap.staff_performance,
       state.advancedRulesOpen, state.teamFlowDraft, state.teamFlowSaving, snap.team_flow, snap.host_context,
+      state.teamWorkflowView, state.teamWorkflowDefaultsTeamId, state.teamWorkflowDefaultsWorkflowId,
+      state.teamWorkflowDefaults, state.teamWorkflowDefaultsLoading, state.teamWorkflowDefaultsBusy,
+      state.teamWorkflowDefaultsDirty, state.teamWorkflowDefaultsError, state.teamWorkflowDefaultsSelectedStep,
       snap.agy_companies, snap.agy_company_usage, state.selectedAgyCompany, state.agyCompanyDraft,
       state.agyCompanySaving, state.agyImportOpen, state.agyImportLoading, state.agyImportFailed,
       state.agyCompanyModels,
@@ -2801,6 +2828,7 @@ function renderTaskWorkflow(): string {
     showRerun: Boolean(state.deliverableWorkflow?.run && state.deliverableWorkflow.run.status !== "running"),
     selectedStepId: state.deliverableWorkflowSelectedStep,
     contextOpen: state.deliverableWorkflowContextOpen,
+    route: state.deliverableWorkflow?.route,
   });
 }
 
@@ -3574,6 +3602,7 @@ function render(boardJumpSeq?: number): void {
           deliverablePanel: state.teamWorkflowView === "deliverables" ? renderTeamWorkflowDefaultsPanel({
             teams: snap.teams ?? [],
             teamId: preferredTeamWorkflowId(snap),
+            workflowId: state.teamWorkflowDefaultsWorkflowId,
             data: state.teamWorkflowDefaults,
             loading: state.teamWorkflowDefaultsLoading,
             busy: state.teamWorkflowDefaultsBusy,
@@ -4283,11 +4312,12 @@ function bindDomEvents(): void {
       if (view === "deliverables") {
         const teamId = preferredTeamWorkflowId(state.snapshot!);
         state.teamWorkflowDefaultsTeamId = teamId;
-        if (teamId && state.teamWorkflowDefaults?.team_id !== teamId) {
+        if (teamId && (state.teamWorkflowDefaults?.team_id !== teamId ||
+            state.teamWorkflowDefaults.workflow_id !== state.teamWorkflowDefaultsWorkflowId)) {
           state.teamWorkflowDefaults = null;
           state.teamWorkflowDefaultsDirty = false;
           state.teamWorkflowDefaultsLoading = false;
-          void loadTeamWorkflowDefaults(teamId);
+          void loadTeamWorkflowDefaults(teamId, state.teamWorkflowDefaultsWorkflowId);
         }
       }
       render();
@@ -4312,7 +4342,36 @@ function bindDomEvents(): void {
       state.teamWorkflowDefaultsError = null;
       state.teamWorkflowDefaultsSelectedStep = null;
       render();
-      if (teamId) void loadTeamWorkflowDefaults(teamId);
+      if (teamId) void loadTeamWorkflowDefaults(teamId, state.teamWorkflowDefaultsWorkflowId);
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-team-dwf-preset-enabled]").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (state.teamWorkflowDefaultsBusy || state.historyBrowsingMode || currentSurface() !== "global") return;
+      setTeamWorkflowPresetEnabled(input.checked);
+    });
+  });
+  document.querySelectorAll<HTMLSelectElement>("[data-team-workflow-preset]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const workflowId = select.value as TeamWorkflowPresetId;
+      if (!workflowId || workflowId === state.teamWorkflowDefaultsWorkflowId) return;
+      if (state.teamWorkflowDefaultsDirty && !window.confirm(tr(
+        "切换流程将丢弃当前未保存的设置。继续吗？",
+        "Switching workflows will discard unsaved preset edits. Continue?",
+      ))) {
+        render();
+        return;
+      }
+      const teamId = state.teamWorkflowDefaultsTeamId;
+      teamWorkflowDefaultsGeneration += 1;
+      state.teamWorkflowDefaultsWorkflowId = workflowId;
+      state.teamWorkflowDefaults = null;
+      state.teamWorkflowDefaultsDirty = false;
+      state.teamWorkflowDefaultsLoading = false;
+      state.teamWorkflowDefaultsError = null;
+      state.teamWorkflowDefaultsSelectedStep = null;
+      render();
+      if (teamId) void loadTeamWorkflowDefaults(teamId, workflowId);
     });
   });
   document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-team-dwf-enabled], [data-team-dwf-staff], [data-team-dwf-acceptance], [data-team-dwf-overall-acceptance]").forEach((input) => {
@@ -4353,6 +4412,7 @@ function bindDomEvents(): void {
     select.addEventListener("change", () => {
       if (!select.value) return;
       const current = state.teamWorkflowDefaults?.draft;
+      if (!current) return;
       const next = createBuiltinWorkflowDraft(select.value as DeliverableWorkflowConfig["template_id"]);
       if (current) next.acceptance = [...current.acceptance];
       state.teamWorkflowDefaultsSelectedStep = null;
@@ -4823,24 +4883,28 @@ function bindDomEvents(): void {
         ))) return;
         const teamId = state.teamWorkflowDefaultsTeamId;
         if (!teamId) return;
+        const workflowId = state.teamWorkflowDefaultsWorkflowId;
         teamWorkflowDefaultsGeneration += 1;
         state.teamWorkflowDefaults = null;
         state.teamWorkflowDefaultsDirty = false;
         state.teamWorkflowDefaultsLoading = false;
         state.teamWorkflowDefaultsError = null;
-        void loadTeamWorkflowDefaults(teamId);
+        void loadTeamWorkflowDefaults(teamId, workflowId);
         return;
       }
       if (action === "dwf-go-team-architecture") {
         state.teamWorkflowView = "deliverables";
         const teamId = state.snapshot?.team?.id ?? preferredTeamWorkflowId(state.snapshot!);
+        const routeWorkflow = state.deliverableWorkflow?.route?.workflow_id;
+        if (routeWorkflow) state.teamWorkflowDefaultsWorkflowId = routeWorkflow;
         state.teamWorkflowDefaultsTeamId = teamId;
         goGlobal("staff");
-        if (teamId && state.teamWorkflowDefaults?.team_id !== teamId) {
+        if (teamId && (state.teamWorkflowDefaults?.team_id !== teamId ||
+            state.teamWorkflowDefaults.workflow_id !== state.teamWorkflowDefaultsWorkflowId)) {
           state.teamWorkflowDefaults = null;
           state.teamWorkflowDefaultsDirty = false;
           state.teamWorkflowDefaultsLoading = false;
-          void loadTeamWorkflowDefaults(teamId);
+          void loadTeamWorkflowDefaults(teamId, state.teamWorkflowDefaultsWorkflowId);
         }
         render();
         return;

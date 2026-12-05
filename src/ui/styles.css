@@ -8824,6 +8824,53 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
   font-size: 12px;
 }
 
+.dwf-preset-enabled {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  max-width: none;
+  color: var(--tx-2);
+  font-size: 12px;
+}
+.dwf-preset-enabled input { accent-color: var(--accent); }
+.dwf-preset-description {
+  grid-area: notice;
+  margin: 0;
+  color: var(--tx-2);
+  font-size: 12px;
+}
+.dwf-technical-preset {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--bd-2);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-1) 62%, transparent);
+}
+.dwf-technical-preset > * { margin: 0; }
+.dwf-technical-preset h3 { color: var(--tx-1); font-size: 15px; }
+.dwf-technical-preset p { color: var(--tx-2); font-size: 12px; }
+
+.dwf-route-summary {
+  display: grid;
+  grid-template-columns: minmax(150px, .35fr) minmax(0, 1fr);
+  gap: 10px 16px;
+  padding: 14px;
+  border: 1px solid var(--bd-2);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--bg-1) 68%, transparent);
+}
+.dwf-route-summary h3 { margin: 4px 0 8px; color: var(--tx-1); font-size: 16px; }
+.dwf-route-summary p { margin: 5px 0; color: var(--tx-2); font-size: 12px; line-height: 1.55; }
+.dwf-route-kicker { color: var(--tx-3); font-size: 10px; font-weight: 700; letter-spacing: .08em; }
+@media (max-width: 560px) {
+  .dwf-route-summary { grid-template-columns: minmax(0, 1fr); }
+  .dwf-preset-enabled { flex: 1 1 100%; }
+}
+
 @media (max-width: 900px) {
   .dwf-team-defaults {
     grid-template-columns: minmax(0, 1fr);

@@ -1,9 +1,10 @@
 export type DeliverableWorkflowId =
+  | "analysis_research"
   | "business_decision"
   | "article_writing"
   | "short_video_plan";
 
-export type DeliverableStepCapability = "research" | "architect" | "author" | "verifier";
+export type DeliverableStepCapability = "research" | "architect" | "author" | "verifier" | "fanout";
 export type DeliverableWorkflowMode = "executable" | "preview_only";
 
 export interface BuiltinDeliverableStep {
@@ -11,6 +12,7 @@ export interface BuiltinDeliverableStep {
   label: string;
   phase: string;
   capability: DeliverableStepCapability;
+  eligible_capabilities?: DeliverableStepCapability[];
   required: boolean;
   default_enabled?: boolean;
   input?: string;
@@ -72,6 +74,77 @@ const requiredChecks = {
 } as const;
 
 export const BUILTIN_DELIVERABLE_WORKFLOWS: readonly BuiltinDeliverableWorkflow[] = [
+  {
+    id: "analysis_research",
+    label: "分析调研",
+    description: "针对一个问题收集和整理可核实的证据，给出结论、来源、局限与建议的下一步；轻量任务可由一名只读席完成。",
+    mode: "executable",
+    phases: [
+      { id: "scope", label: "明确问题", mode: "pipeline" },
+      { id: "research", label: "只读调研", mode: "pipeline" },
+      { id: "synthesis", label: "结论与依据", mode: "pipeline" },
+      { id: "review", label: "独立核查", mode: "pipeline" },
+    ],
+    steps: [
+      {
+        id: "research_scope",
+        label: "明确问题与证据范围",
+        phase: "scope",
+        capability: "research",
+        eligible_capabilities: ["research", "architect", "fanout"],
+        required: true,
+        mandatory_checks: [
+          "Restate the question and expected deliverable. Define a read-only evidence boundary and list important unknowns.",
+          requiredChecks.noInventedEvidence,
+        ],
+      },
+      {
+        id: "evidence_scan",
+        label: "收集可核实的证据",
+        phase: "research",
+        capability: "research",
+        eligible_capabilities: ["research", "architect", "fanout"],
+        required: true,
+        mandatory_checks: [
+          "Use only accessible user-supplied material and permitted workspace evidence. Preserve source labels or paths and separate facts from assumptions.",
+          requiredChecks.noInventedEvidence,
+        ],
+      },
+      {
+        id: "research_report",
+        label: "形成结论与依据",
+        phase: "synthesis",
+        capability: "research",
+        eligible_capabilities: ["research", "architect", "fanout"],
+        required: true,
+        input: "Question framing, accessible evidence, and the user-supplied materials.",
+        output: "A structured report with conclusions, evidence and sources, limitations, and recommended next steps.",
+        mandatory_checks: [
+          "Answer the stated question. Distinguish evidence-backed conclusions, uncertainty, and recommended next steps.",
+          requiredChecks.preserveSources,
+          requiredChecks.noInventedEvidence,
+        ],
+      },
+      {
+        id: "independent_research_review",
+        label: "独立核查（可选）",
+        phase: "review",
+        capability: "verifier",
+        required: false,
+        default_enabled: false,
+        independent_vendor_from: ["research_report"],
+        mandatory_checks: [
+          "Check the report's strongest conclusion against its cited sources, identify unsupported claims, and preserve genuine limitations.",
+          requiredChecks.noInventedEvidence,
+          requiredChecks.bindReviewToRevision,
+        ],
+      },
+    ],
+    mandatory_checks: [
+      requiredChecks.noInventedEvidence,
+      requiredChecks.preserveSources,
+    ],
+  },
   {
     id: "business_decision",
     label: "业务决策",
@@ -197,6 +270,9 @@ export const BUILTIN_DELIVERABLE_WORKFLOWS: readonly BuiltinDeliverableWorkflow[
 ] as const;
 
 const workflowById = new Map(BUILTIN_DELIVERABLE_WORKFLOWS.map((workflow) => [workflow.id, workflow]));
+export function getBuiltinDeliverableWorkflow(templateId: DeliverableWorkflowId): BuiltinDeliverableWorkflow {
+  return workflowById.get(templateId)!;
+}
 export const DELIVERABLE_STAFF_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 const MAX_TEXT = 20_000;
 const MAX_MATERIALS = 30;
@@ -361,9 +437,9 @@ export function validateDeliverableWorkflowConfig(value: unknown): string[] {
     if (baseStep.required && !configured.enabled) {
       errors.push(`Required step '${baseStep.id}' cannot be disabled.`);
     }
-    for (const check of baseStep.independent_vendor_from ?? []) {
+    if (configured.enabled) for (const check of baseStep.independent_vendor_from ?? []) {
       const other = draft.steps.find((step) => step.id === check);
-      if (configured.staff_id && other?.staff_id && configured.staff_id === other.staff_id) {
+      if (other?.enabled && configured.staff_id && other.staff_id && configured.staff_id === other.staff_id) {
         errors.push(`Step '${baseStep.id}' must use a different member from '${check}'.`);
       }
     }
