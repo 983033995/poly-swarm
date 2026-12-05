@@ -1329,6 +1329,7 @@ describe("review scheduling & delivery protocol gating", () => {
     assert.equal(revCalls[1]!.sessionId, "perm-sess-1");
     assert.match(revCalls[1]!.prompt, /Previous action .* was blocked|previous action bash was blocked/i);
     assert.match(revCalls[1]!.prompt, /VERIFIER REVIEW PROTOCOL/);
+    assert.match(revCalls[1]!.prompt, /Poly Swarm publishes your final reply to the board.*Do not call poly_board_post/);
     assert.match(revCalls[1]!.prompt, /FIRST-ROUND REVIEW/);
     assert.match(revCalls[1]!.prompt, new RegExp(`Review the submitted Git object: ${c1}\\.`));
 
@@ -1339,6 +1340,7 @@ describe("review scheduling & delivery protocol gating", () => {
 
     assert.equal(revCalls[3]!.sessionId, "perm-sess-1");
     assert.match(revCalls[3]!.prompt, /VERIFIER REVIEW PROTOCOL/);
+    assert.match(revCalls[3]!.prompt, /Poly Swarm publishes your final reply to the board.*Do not call poly_board_post/);
     assert.match(revCalls[3]!.prompt, /RE-REVIEW/);
     assert.match(revCalls[3]!.prompt, new RegExp(`Review the submitted Git object: ${c2}\\.`));
   });

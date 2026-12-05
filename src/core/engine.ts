@@ -4354,7 +4354,7 @@ export class PolySwarmEngine extends EventEmitter {
       }
       if (worker.role === "verifier") {
         headerParts.push(
-          "STRICT READONLY VERIFIER RULE: You must NEVER edit, create, or delete files. Inspect code and verify the available evidence with your permitted tools. Post findings to @author or @coordinator with [review_pass] or [review_fail]. For review_pass, explicitly include commit: <full reviewed commit SHA>.",
+          "STRICT READONLY VERIFIER RULE: You must NEVER edit, create, or delete files. Inspect code and verify the available evidence with your permitted tools. Return the findings in your final reply.",
         );
       } else if (worker.role === "researcher") {
         headerParts.push(
@@ -4401,7 +4401,7 @@ export class PolySwarmEngine extends EventEmitter {
           headerParts.push(`#${m.seq} [${m.channel}] ${m.sender} (${m.tag}): ${clampMsg(m.text)}`);
         }
       }
-      headerParts.push(
+      if (worker.role !== "verifier") headerParts.push(
         "Posting convention: Start completion posts with [done] (or [review_pass]/[review_fail]/[blocked]). Mention the next peer with @name if handing off, otherwise mention @coordinator. Do NOT @mention peers unless you intentionally want to wake them for follow-up work (use plain names or backticks when merely referencing other workers).",
       );
     } else {
