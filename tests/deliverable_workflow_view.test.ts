@@ -62,6 +62,10 @@ test("same team keeps independent research and technical preset settings", () =>
   assert.match(researchHtml,/data-team-dwf-preset-enabled[^>]*checked/);
   assert.match(researchHtml,/明确问题与证据范围/);
   assert.match(researchHtml,/形成结论与依据/);
+  assert.match(researchHtml,/收集可核实的证据/);
+  assert.match(researchHtml,/只读调研/);
+  assert.match(researchHtml,/source/i);
+  assert.doesNotMatch(researchHtml,/data-team-dwf-template/);
 
   const codeHtml = renderTeamWorkflowDefaultsPanel({
     teams:[{team:{id:"team-a",name:"One team"}}] as Parameters<typeof renderTeamWorkflowDefaultsPanel>[0]["teams"],
