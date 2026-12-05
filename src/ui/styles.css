@@ -384,16 +384,7 @@ textarea:focus-visible,
   min-width: 0;
 }
 
-.dwf-layout {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 10px;
-  min-height: 0;
-  overflow: auto;
-  padding: 8px;
-}
-.dwf-panel { flex: 0 0 auto; }
+.flow-pane > .dwf-panel { width: min(100%, 1120px); align-self: center; }
 .dwf-editor, .dwf-run { display: flex; flex-direction: column; gap: 10px; }
 .dwf-fields, .dwf-config-step { display: flex; flex-direction: column; gap: 8px; }
 .dwf-fields label, .dwf-material label, .dwf-config-step label, .dwf-run-step label,
@@ -6375,7 +6366,7 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
   max-width: 420px;
   width: 100%;
 }
-.flow-tabs > button { min-width: 0; white-space: nowrap; }
+.flow-tabs > button { min-width: 0; white-space: normal; }
 .flow-goal {
   color: var(--tx-2);
   padding: 8px 12px;
@@ -8118,14 +8109,6 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
 }
 
 /* Deliverable workflow: decision-first layout, with a compact path and one active step. */
-.dwf-layout {
-  width: min(100%, 1120px);
-  max-width: 1120px;
-  margin-inline: auto;
-  padding: clamp(10px, 2vw, 20px);
-  gap: 12px;
-  box-sizing: border-box;
-}
 
 .dwf-panel {
   width: 100%;
@@ -8593,7 +8576,7 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
   line-height: 1.5;
 }
 
-.dwf-layout :is(input, textarea, select, button) { max-width: 100%; }
+.dwf-panel :is(input, textarea, select, button) { max-width: 100%; }
 
 @media (max-width: 900px) {
   .dwf-step-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -8602,7 +8585,6 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
 }
 
 @media (max-width: 560px) {
-  .dwf-layout { padding: 8px; gap: 8px; }
   .dwf-panel { padding: 12px; border-radius: 13px; }
   .dwf-step-rail {
     grid-template-columns: minmax(0, 1fr);

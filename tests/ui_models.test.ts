@@ -2382,6 +2382,16 @@ describe("Poly Swarm UI view models", () => {
     assert.equal(safeMergeTag.includes("disabled"), false, "safe-merge must stay enabled for C2");
   });
 
+  it("puts the seat map first on the workbench and respects the office visibility preference", () => {
+    const base = makeSnapshot();
+    const options = { filter: "all" as const, officeExpanded: true, showOffice: true, animated: false, selectedName: null, readOnly: false };
+    for (const status of ["active", "done"] as const) {
+      const snap = { ...base, swarm: { ...base.swarm!, status } };
+      assert.match(renderCompanyOverview(snap, options), /^<div[^>]*>\s*<section class="panel-card office-panel">/);
+      assert.doesNotMatch(renderCompanyOverview(snap, { ...options, showOffice: false }), /class="panel-card office-panel"/);
+    }
+  });
+
   it("hides the new-wave CTA when the current wave is only read-only history", () => {
     const base = makeSnapshot();
     const done: DashboardSnapshot = { ...base, swarm: { ...base.swarm!, status: "done" }, active_risks: [] };

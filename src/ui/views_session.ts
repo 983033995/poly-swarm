@@ -632,8 +632,8 @@ ${options.officeExpanded ? `<div class="office-scene">${renderMiniOfficeSvg(live
     ];
     const rows = filterWorkersForReviewTab(snap.workers, tab, snap);
     return `<div class="tab-scroll-pane company-overview review-mode">
-${renderDeliveryOverview(snap)}
 ${office}
+${renderDeliveryOverview(snap)}
 <section class="review-banner">
 <div><strong>${words("本轮已结束 · 只读复盘", "Wave finished · read-only review")}</strong>
 <p class="muted">${words("历史席位与审校结论只读保留；开启新一轮可继续在同一团队推进。", "Seat history and review outcomes are preserved read-only. Start a new wave to continue this team.")}</p></div>
@@ -664,8 +664,8 @@ ${tabs.map((entry) => `<button type="button" class="filter-pill review-tab ${tab
 ${renderFinishBlocked(options.finishBlocked, options.finishDiscardMode, snap)}
 </details>`;
   return `<div class="tab-scroll-pane company-overview">
-${renderDeliveryOverview(snap)}
 ${office}
+${renderDeliveryOverview(snap)}
 ${filterBar}
 ${riskBanner}
 <section class="employee-grid">${filterWorkersByStatus(activeSeats, options.filter, snap).map((worker) => renderEmployeeCard(worker, snap, options.animated, worker.name === options.selectedName, dups)).join("") || `<p class="muted">${label("noRecords")}</p>`}</section>

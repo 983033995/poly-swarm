@@ -266,7 +266,7 @@ interface UiState {
   archiveRenamingConvId: string | null;
   boardSearchOpen: boolean;
   boardFiltersOpen: boolean;
-  flowSection: "graph" | "timeline" | "deliverables";
+  flowSection: "graph" | "timeline" | "deliverables" | "workflow";
   timeline: TimelineOptions;
   historyBrowsingMode: boolean;
   historyDrawerOpen: boolean;
@@ -2427,7 +2427,8 @@ async function loadDeliverableWorkflow(): Promise<void> {
 
 async function refreshDeliverableWorkflowRun(): Promise<void> {
   const swarmId = state.snapshot?.swarm?.id;
-  if (!swarmId || !state.deliverableWorkflowOpen || state.deliverableWorkflowBusy ||
+  if (currentSurface() !== "workbench" || state.activeTab !== "graph" || state.flowSection !== "workflow" ||
+      !swarmId || !state.deliverableWorkflowOpen || state.deliverableWorkflowBusy ||
       state.deliverableWorkflowDirty || deliverableWorkflowRefreshInFlight ||
       Date.now() - deliverableWorkflowLastRefreshAt < 5000) return;
   deliverableWorkflowLastRefreshAt = Date.now();
@@ -2514,30 +2515,14 @@ function renderDetail(snap: DashboardSnapshot): string {
   if (!snap.swarm) return renderSessionEmptyCard(snap);
   const prefs = getPreferences();
   const employee = state.workerDetailOpen || wide.matches ? snap.workers.find((w) => w.name === state.selectedWorkerName) : null;
-  return `<div class="dwf-layout">
-    ${renderDeliverableWorkflowPanel({
-      data: state.deliverableWorkflow,
-      open: state.deliverableWorkflowOpen,
-      loading: state.deliverableWorkflowLoading,
-      busy: state.deliverableWorkflowBusy,
-      dirty: state.deliverableWorkflowDirty,
-      readOnly: isReadOnly() || state.historyBrowsingMode,
-      error: state.deliverableWorkflowError,
-      pendingAssignees: state.deliverableWorkflowAssignees,
-      pendingReturnReason: state.deliverableWorkflowReturnReason,
-      showRerun: Boolean(state.deliverableWorkflow?.run && state.deliverableWorkflow.run.status !== "running"),
-      selectedStepId: state.deliverableWorkflowSelectedStep,
-      contextOpen: state.deliverableWorkflowContextOpen,
-    })}
-    <div class="workbench-grid ${employee ? "has-detail" : ""}">${renderCompanyOverview(snap, {
+  return `<div class="workbench-grid ${employee ? "has-detail" : ""}">${renderCompanyOverview(snap, {
       filter: state.workbenchFilter, officeExpanded: state.officeBannerExpanded,
       showOffice: prefs.showOfficeBanner, animated: prefs.animatedAvatars,
       selectedName: employee?.name ?? null, studioPeekWorker: state.studioPeekWorker, readOnly: isReadOnly(),
       reviewTab: state.reviewTab, finishBlocked: state.finishBlockedItems,
       finishDiscardMode: state.finishDiscardMode, canManageTeam: canManageCurrentTeam(snap),
     })}
-    ${employee ? renderEmployeeDetail({ ...state, readOnly: isReadOnly(), busyApprovalIds: state.approvalBusy }, employee, snap) : ""}</div>
-  </div>`;
+    ${employee ? renderEmployeeDetail({ ...state, readOnly: isReadOnly(), busyApprovalIds: state.approvalBusy }, employee, snap) : ""}</div>`;
 }
 
 function renderCandidateDrawer(): string {
@@ -2802,13 +2787,30 @@ function renderBoard(snap: DashboardSnapshot): string {
   </div>`;
 }
 
+function renderTaskWorkflow(): string {
+  return renderDeliverableWorkflowPanel({
+    data: state.deliverableWorkflow,
+    open: state.deliverableWorkflowOpen,
+    loading: state.deliverableWorkflowLoading,
+    busy: state.deliverableWorkflowBusy,
+    dirty: state.deliverableWorkflowDirty,
+    readOnly: isReadOnly() || state.historyBrowsingMode,
+    error: state.deliverableWorkflowError,
+    pendingAssignees: state.deliverableWorkflowAssignees,
+    pendingReturnReason: state.deliverableWorkflowReturnReason,
+    showRerun: Boolean(state.deliverableWorkflow?.run && state.deliverableWorkflow.run.status !== "running"),
+    selectedStepId: state.deliverableWorkflowSelectedStep,
+    contextOpen: state.deliverableWorkflowContextOpen,
+  });
+}
+
 function renderFlow(snap: DashboardSnapshot): string {
   if (!snap.swarm) return renderSessionEmptyCard(snap);
-  const sections = [["graph", tr("协同脉络", "Collaboration")], ["timeline", esc(t("timeline"))], ["deliverables", esc(t("deliverables"))]] as const;
+  const sections = [["graph", tr("协同脉络", "Collaboration")], ["timeline", esc(t("timeline"))], ["deliverables", esc(t("deliverables"))], ["workflow", tr("本次交付", "Task workflow")]] as const;
   const goal = snap.plan?.goal.line || snap.team?.goal;
   return `<div class="tab-scroll-pane flow-pane">
     <nav class="segmented flow-tabs" aria-label="${esc(t("flow"))}">${sections.map(([section, label]) => `<button type="button" data-action="set-flow-section" data-section="${section}" aria-pressed="${state.flowSection === section}">${label}</button>`).join("")}</nav>
-    ${state.flowSection === "graph" ? renderGraph(snap) : state.flowSection === "timeline" ? renderFlowTimeline(snap, state.timeline, isReadOnly()) : renderDeliverablesPanel(snap, isReadOnly())}
+    ${state.flowSection === "graph" ? renderGraph(snap) : state.flowSection === "timeline" ? renderFlowTimeline(snap, state.timeline, isReadOnly()) : state.flowSection === "workflow" ? renderTaskWorkflow() : renderDeliverablesPanel(snap, isReadOnly())}
     ${snap.plan || goal ? `<details class="flow-goal"><summary><strong>${tr("任务目标与分解", "Objective and plan")}</strong>${goal ? `<span>${esc(goal)}</span>` : ""}</summary>
       ${snap.plan ? renderOkrPanel(snap) : ""}</details>` : ""}</div>`;
 }
@@ -5495,11 +5497,15 @@ function bindDomEvents(): void {
         return;
       }
       if (action === "set-flow-section") {
-        state.flowSection = btn.dataset.section === "deliverables" || btn.dataset.section === "timeline" ? btn.dataset.section : "graph";
+        state.flowSection = btn.dataset.section === "workflow" || btn.dataset.section === "deliverables" || btn.dataset.section === "timeline" ? btn.dataset.section : "graph";
         if (state.flowSection !== "timeline") stopTimelineReplay();
         if (state.flowSection !== "graph") {
           stopGraphReplay(true);
           hoveredGraphTarget = null;
+        }
+        if (state.flowSection === "workflow") {
+          state.deliverableWorkflowOpen = true;
+          if (!state.deliverableWorkflow) void loadDeliverableWorkflow();
         }
         render();
         return;
