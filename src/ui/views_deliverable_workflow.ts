@@ -407,14 +407,14 @@ export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsVie
       esc(item.team.name) + "</option>",
     ).join("") + "</select></label>";
   if (!options.teams.length) {
-    return "<section class=\"dwf-team-defaults\"><header><h2>" + tr("交付工作流默认配置", "Deliverable workflow defaults") +
+    return "<section class=\"dwf-team-defaults\"><header><h2>" + tr("团队通用工作流", "Team workflows") +
       "</h2></header><div class=\"dwf-team-empty\"><p>" +
       tr("当前还没有可配置的团队。请先在会话中启动或关联一个团队，再回来为该团队设置默认流程。", "There are no teams to configure yet. Start or attach a team in a chat, then return to set its workflow defaults.") +
       "</p></div></section>";
   }
   if (!team) {
-    return "<section class=\"dwf-team-defaults\"><header><h2>" + tr("交付工作流默认配置", "Deliverable workflow defaults") +
-      "</h2>" + teamSelect + "</header><p>" + tr("选择一个团队来编辑其默认流程。", "Choose a team to edit its workflow defaults.") + "</p></section>";
+    return "<section class=\"dwf-team-defaults\"><header><h2>" + tr("团队通用工作流", "Team workflows") +
+      "</h2>" + teamSelect + "</header><p>" + tr("选择团队后分别启用和设置可复用流程。", "Choose a team, then enable and configure reusable workflows.") + "</p></section>";
   }
   if (options.loading && !data) {
     return "<section class=\"dwf-team-defaults\"><header><h2>" + esc(team.name) + "</h2>" + teamSelect + presetSelect(options.workflowId, options.busy) +

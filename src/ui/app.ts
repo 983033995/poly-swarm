@@ -50,11 +50,7 @@ import type {
 import { computeGraphFitZoom, edgeKindCssClass, graphEventKey, projectDispatchReplay, renderDispatchGraphSvg, type GraphDensityMode, type GraphEntryTag, type GraphFilterMode } from "./graph_view.js";
 import { renderFlowTimeline, selectTimelineEvents, TIMELINE_FILTERS, type TimelineFilter, type TimelineOptions } from "./flow_timeline.js";
 import { readBrowserWorkbench } from "./browser_workbench.js";
-import {
-  createBuiltinWorkflowDraft,
-  validateDeliverableWorkflowConfig,
-  type DeliverableWorkflowConfig,
-} from "../shared/deliverable_workflows.js";
+import { validateDeliverableWorkflowConfig, type DeliverableWorkflowConfig } from "../shared/deliverable_workflows.js";
 import { renderDeliverableWorkflowPanel, type DeliverableWorkflowData, type TeamWorkflowPresetId } from "./views_deliverable_workflow.js";
 import {
   renderTeamWorkflowDefaultsPanel,
@@ -4407,18 +4403,6 @@ function bindDomEvents(): void {
     };
     input.addEventListener("input", update);
     input.addEventListener("change", update);
-  });
-  document.querySelectorAll<HTMLSelectElement>("[data-team-dwf-template]").forEach((select) => {
-    select.addEventListener("change", () => {
-      if (!select.value) return;
-      const current = state.teamWorkflowDefaults?.draft;
-      if (!current) return;
-      const next = createBuiltinWorkflowDraft(select.value as DeliverableWorkflowConfig["template_id"]);
-      if (current) next.acceptance = [...current.acceptance];
-      state.teamWorkflowDefaultsSelectedStep = null;
-      updateTeamWorkflowDefaults((draft) => Object.assign(draft, next));
-      render();
-    });
   });
   document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-dwf-field], [data-dwf-material-label], [data-dwf-material-content], [data-dwf-acceptance], [data-dwf-step-acceptance], [data-dwf-step-enabled], [data-dwf-step-staff], [data-dwf-run-assignee], [data-dwf-return-reason]").forEach((input) => {
     const handle = () => {
