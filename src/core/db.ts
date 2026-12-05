@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { seedDeliverableTaskDraft } from "./deliverable_defaults.js";
 import type {
   AgyCompany,
   AssignmentState,
@@ -2025,20 +2026,24 @@ export class PolySwarmDB {
     wave_index?: number;
     auto_created_by_workflow?: boolean | number;
   }): SwarmRecord {
-    const now = Date.now();
-    const id = input.id || `sw-${crypto.randomUUID().slice(0, 8)}`;
-    const policyJson = input.policy ? JSON.stringify(input.policy) : null;
-    this.db
-      .prepare(
-        `INSERT INTO swarms (id, title, repo_root, base_branch, status, policy_json, created_at, updated_at,
-          team_id, conversation_id, wave_index, auto_created_by_workflow)
-         VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(id, input.title, input.repo_root, input.base_branch ?? null, policyJson, now, now,
-        input.team_id ?? null, input.conversation_id ?? null, input.wave_index ?? 1, input.auto_created_by_workflow ? 1 : 0);
+    return this.runAtomic(() => {
+      const now = Date.now();
+      const id = input.id || `sw-${crypto.randomUUID().slice(0, 8)}`;
+      const policyJson = input.policy ? JSON.stringify(input.policy) : null;
+      this.db
+        .prepare(
+          `INSERT INTO swarms (id, title, repo_root, base_branch, status, policy_json, created_at, updated_at,
+            team_id, conversation_id, wave_index, auto_created_by_workflow)
+           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, input.title, input.repo_root, input.base_branch ?? null, policyJson, now, now,
+          input.team_id ?? null, input.conversation_id ?? null, input.wave_index ?? 1, input.auto_created_by_workflow ? 1 : 0);
 
-    this.createChannel(id, "main", "Shared coordinator and cross-area channel");
-    return this.getSwarm(id)!;
+      this.createChannel(id, "main", "Shared coordinator and cross-area channel");
+      const swarm = this.getSwarm(id)!;
+      if (swarm.team_id && !input.auto_created_by_workflow) seedDeliverableTaskDraft(this, swarm);
+      return swarm;
+    });
   }
 
   updateSwarmPolicy(swarmId: string, policy: DispatchPolicyLayerConfig | null): void {
@@ -4042,6 +4047,15 @@ export class PolySwarmDB {
   getWorkflow(id: string): WorkflowRecord | null {
     const row = this.db.prepare(`SELECT * FROM workflows WHERE id = ?`).get(id);
     return normalizeRow<WorkflowRecord>(row);
+  }
+
+  /** A global dashboard has no task scope. Account-bound workflow prompts contain task materials. */
+  listDashboardWorkflows(limit = 20): WorkflowRecord[] {
+    return this.listWorkflows(null, limit).map(row => {
+      const definition = JSON.parse(row.definition_json) as WorkflowDefinition;
+      if (!definition.phases.some(phase => phase.steps.some(step => step.expected_company_id))) return row;
+      return { ...row, definition_json: JSON.stringify({description: row.description, phases: []}), results_json: null, logs_json: "[]", error: null };
+    });
   }
 
   listWorkflows(swarmId?: string | null, limit = 20): WorkflowRecord[] {

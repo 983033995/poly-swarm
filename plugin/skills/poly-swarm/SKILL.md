@@ -60,3 +60,7 @@ For homogeneous parallel reviews, multi-model cross-checks, or strict JSON Schem
 ## v0.6：按需联合定案
 
 用户需要写前会诊时，先用 `poly_swarm(action="preview_council")` 读取当前宿主、模式和按顺位去重的外部席位；预览不启动成员。只有流程和该模式的联合定案均启用时才按配置派发。复用本窗口，不为本窗口再开工位；将选中的外部席位通过既有派发入口按 `staff_id` 作为严格只读调研派发。缺员、账号未绑定或只读资质不足时说明原因，不以写席替代。获得实际意见后用 `freeze_plan` 在该任务下记录摘要和验收项；同一次冻结重试复用 `request_id`，用 `get_plan` 读取最新版本。写前意见不作为写后的正式审校。
+
+## 在聊天或工作台配置非代码交付
+
+团队默认交付流程归「全局 HR → 团队架构」。用 `poly_team_workflow_default` 按 team_id 获取 / 保存模板、步骤分工与验收（保存带 expected_revision），不携带本次目标或材料。单次任务用 `poly_deliverable_workflow`。在已有任务上传 `swarm_id`（Codex 同时传当前 `conversation_id`），先以 `op: get` 读取与工作台共用的草案、revision 和可用席位；若没有当前任务，先建空任务，不提前派发成员。按用户要求调整草案后用 `save_draft` 保存，传入 `expected_revision`；只有明确需要跨任务复用时才用 `save_template`。业务决策可用 `start` 执行，正式启动须有任务授权，复用同一 `request_id` 避免重复派发。文章与视频目前仅可配置和预览；不能将策划预览或技术检查当成最终交付。修改运行步骤前重新读取运行版本，保留原始产物与退回理由。

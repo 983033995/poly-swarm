@@ -100,7 +100,7 @@ import { buildTerminalTakeover } from "./terminal_takeover.js";
 import { getStaticFallbackModels } from "./adapters/models.js";
 import { extractBlockedAction } from "./adapters/permissions.js";
 import { AdapterRegistry, REAL_BACKEND_IDS } from "./adapters/registry.js";
-import { AgyAccounts, type AgyLaunchProfile } from "./agy_accounts.js";
+import { AgyAccounts, isDisabledAgyAccount, type AgyLaunchProfile } from "./agy_accounts.js";
 import {
   BUILTIN_REAL_BACKEND_IDS,
   DEFAULT_ROUTES,
@@ -325,10 +325,23 @@ export const CUSTOM_AGENT_REQUEST = z.object({
 });
 
 /** Company profile passed to adapters. Kept structural so this shard builds before the adapter shard lands. */
-interface CompanyRunProfile {
+export interface CompanyRunProfile {
   companyId: string;
   profileDir?: string | null;
   envVars?: Record<string, string>;
+}
+
+export interface ReadonlyWorkflowStaff {
+  id: string;
+  name: string;
+  backend: BackendId;
+  model: string | null;
+  effort: string | null;
+  company_id: string;
+  company_name: string;
+  vendor_family: string;
+  company_profile: CompanyRunProfile;
+  agy_profile?: AgyLaunchProfile;
 }
 
 export const UI_PREFERENCES_PATCH = z.strictObject({
@@ -382,10 +395,6 @@ function automaticDispatch(worker: WorkerRecord): WorkerPolicySnapshot["automati
   } catch {
     return undefined;
   }
-}
-
-function isDisabledAgyAccount(message: string): boolean {
-  return /this service has been disabled in this account/i.test(message);
 }
 
 function requiresExplicitWorkerRetry(worker: WorkerRecord, db: PolySwarmDB): boolean {
@@ -7663,6 +7672,77 @@ export class PolySwarmEngine extends EventEmitter {
     return out;
   }
 
+  private readonlyWorkflowSeat(staff: StaffRosterMember, policy: ResolvedDispatchPolicy) {
+    if (!staff.enabled || !staff.company_id) throw new Error("Employee is disabled or has no bound company.");
+    const company = this.requireCompanyForDispatch(staff.company_id, staff.backend);
+    const backend = company.backend;
+    const isolatedAgyId = backend === "agy" && AGY_COMPANY_ID_RE.test(company.id) ? company.id.slice(4) : null;
+    if (backend === "agy") {
+      if (!isolatedAgyId || (company.account_id && company.account_id !== isolatedAgyId)) {
+        throw new Error("The selected AGY company does not have a matching isolated account.");
+      }
+      this.agyAccounts.assertAvailable(isolatedAgyId);
+    }
+    const backendPolicy = policy.backends[backend];
+    if (company.profile_dir && !isolatedAgyId && !["codex", "claude-code"].includes(backend) && !company.env_file)
+      throw new Error("This backend cannot select a workflow account using only a profile directory.");
+    const isolated = Boolean(isolatedAgyId || company.env_file || (["codex", "claude-code"].includes(backend) && company.profile_dir));
+    if (backendPolicy?.enabled === false && (!isolated || ["project", "session"].includes(backendPolicy.enabled_source.layer))) {
+      throw new Error(`Backend '${backend}' is disabled by the ${backendPolicy.enabled_source.layer} policy.`);
+    }
+    const capabilities = this.registry.get(backend).capabilities;
+    if (!capabilities.supportsStrictReadonly || !capabilities.supportsHeadless ||
+        this.config.backends[backend]?.protocol === "acp") {
+      throw new Error("This seat does not support strict read-only headless workflows.");
+    }
+    const health = this.db.getBackendHealth(backend);
+    if (health?.installed === 0 && !(isolated && health.version === "disabled in config")) {
+      throw new Error("Backend is not installed.");
+    }
+    if (!isolated && (health?.cooldown_until ?? 0) > Date.now()) throw new Error("Backend is cooling down.");
+    if (staff.identity_id && !policy.identities[staff.identity_id]?.enabled) throw new Error("Employee identity is unavailable.");
+    const assignment = this.defaultStaffAssignment(staff, policy);
+    if (!isReadonlyRole(assignment.role)) throw new Error("This employee is not a read-only seat.");
+    const plan = resolveWorkerDispatch(policy, { ...assignment, backend, capability: staff.capability,
+      workspace_mode: "inherit", auto_fallback: false });
+    const { model, effort } = resolveEffectiveModelAndEffort({
+      policy: this.staffSeatPolicy(policy, company), identity: plan.identity, backend,
+      explicitModel: staff.model || company.default_model, explicitEffort: staff.effort ?? company.default_effort,
+    });
+    const families = this.resolvedVendorFamilies(backend, model, company.id);
+    if (families?.size !== 1) throw new Error("The selected seat's model vendor is unknown or inconsistent with its company.");
+    return {
+      id: staff.id, name: staff.name, backend, model, effort,
+      company_id: company.id, company_name: company.name, capability: staff.capability,
+      vendor_family: [...families][0]!,
+    };
+  }
+
+  /** Eligibility uses only local configuration and cached health; never launch a CLI to display a draft. */
+  listReadonlyWorkflowStaff(swarmId: string) {
+    const swarm = this.db.getSwarm(swarmId);
+    if (!swarm) throw new Error(`Swarm '${swarmId}' not found.`);
+    const policy = this.resolvePolicy({swarmId, repoRoot: swarm.repo_root});
+    return this.getStaffRoster().flatMap(staff => {
+      try { return [this.readonlyWorkflowSeat(staff, policy)]; }
+      catch { return []; } // A stale or ineligible seat must not prevent opening another employee's draft.
+    });
+  }
+
+  resolveReadonlyWorkflowStaff(staffId: string, swarmId: string, prepareProfile = false, expectedCompanyId?: string): ReadonlyWorkflowStaff {
+    const swarm = this.assertSwarmWritable(swarmId);
+    if (swarm.team_id && this.db.getTeam(swarm.team_id)?.active_swarm_id !== swarmId) throw new Error("Historical workflow is read-only.");
+    const staff = this.getStaffRoster().find(entry => entry.id === staffId);
+    if (!staff || (expectedCompanyId && expectedCompanyId !== staff.company_id)) {
+      throw new Error("The selected employee is missing or has changed company.");
+    }
+    const seat = this.readonlyWorkflowSeat(staff, this.resolvePolicy({swarmId, repoRoot: swarm.repo_root}));
+    const company = this.db.getCompany(seat.company_id)!;
+    const isolatedAgy = company.backend === "agy" && AGY_COMPANY_ID_RE.test(company.id);
+    return { ...seat, company_profile: this.buildCompanyRunProfile(company, isolatedAgy),
+      ...(prepareProfile && isolatedAgy ? { agy_profile: this.agyAccounts.prepare(company.id.slice(4)) } : {}) };
+  }
+
   upsertStaffMember(input: {
     id?: string;
     name: string;
@@ -9017,7 +9097,7 @@ export class PolySwarmEngine extends EventEmitter {
         workers: [],
         board_tail: [],
         backends,
-        workflows: this.db.listWorkflows(null, 20),
+        workflows: this.db.listDashboardWorkflows(20),
         usage_totals: {
           key: "total",
           turns: 0,

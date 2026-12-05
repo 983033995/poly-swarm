@@ -24,6 +24,8 @@
 
 ---
 
+In Global HR → Team Architecture, select a team and set its default deliverable workflow, step owners and acceptance checks. New tasks inherit those defaults. Use the task workbench for materials, temporary assignments and results. Saved tasks keep their own configuration. Business decision workflows can run; article and short-video templates are previews. See the [workflow design](docs/deliverable-workflows.md).
+
 ## Core Capabilities
 
 | Area | How Poly Swarm works |

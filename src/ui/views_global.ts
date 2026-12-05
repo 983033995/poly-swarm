@@ -1228,6 +1228,8 @@ export interface TeamFlowViewOptions {
   teamFlow?: TeamFlowProfile | null;
   hostContext?: HostContext | null;
   saving?: boolean;
+  workflowSection?: "technical" | "deliverables";
+  deliverablePanel?: string;
 }
 
 function hostDisplayLabel(host: HostContext["host"]): string {
@@ -1257,6 +1259,17 @@ export function renderGlobalStaff(
   _loading: boolean,
   flowOptions: TeamFlowViewOptions = {},
 ): string {
+  const deliverables = flowOptions.workflowSection === "deliverables";
+  const sectionNav = `<nav class="dwf-structure-tabs" aria-label="${words("团队架构分类", "Team architecture sections")}">
+    <button type="button" class="filter-pill ${deliverables ? "" : "active"}" data-team-structure-tab="technical" aria-pressed="${!deliverables}">${words("技术协作", "Technical collaboration")}</button>
+    <button type="button" class="filter-pill ${deliverables ? "active" : ""}" data-team-structure-tab="deliverables" aria-pressed="${deliverables}">${words("交付工作流", "Deliverable workflows")}</button></nav>`;
+  if (deliverables) {
+    return `<div class="tab-scroll-pane staff-gallery-pane team-flow-page dwf-architecture-page">
+      <header class="panel-card team-flow-header"><h2 class="section-title">${label("staffGallery")}</h2>${sectionNav}</header>
+      ${flowOptions.deliverablePanel ?? ""}
+      <div class="campus-dock-float">${renderCampusLensDock("staff")}</div>
+    </div>`;
+  }
   const health = new Map(snap.backends.map((item) => [item.backend, item]));
   const usageByBackend = new Map((snap.global_usage_by_backend ?? []).map((item) => [item.key, item]));
   const agyCompanies = new Map<string, { name: string; default_model: string | null; default_effort: string | null }>();
@@ -1517,6 +1530,7 @@ export function renderGlobalStaff(
       <div class="team-flow-title-row">
         <div>
           <h2 class="section-title">${label("staffGallery")}</h2>
+          ${sectionNav}
           <small class="muted">${words("拖拽或点击下方 3D 工牌加入各站主备；跨端共享人才库，审校硬门禁永不降级。", "Drag or assign 3D badges into each stage; shared across hosts with non-bypassable review gates.")}</small>
         </div>
         <div class="team-flow-mode-group" role="group" aria-label="${words("调度策略模式", "Routing mode")}">

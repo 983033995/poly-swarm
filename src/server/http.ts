@@ -1,3 +1,5 @@
+import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
+import { BusinessWorkflowConflict } from "../core/business_workflow.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -258,6 +260,26 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           action: "list",
           conversation_id: url.searchParams.get("conversation_id") ?? undefined,
         }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/team-workflow-default") {
+        assertUiOrigin(req, server);
+        const {action_token, ...raw} = await readJsonBody(req);
+        if (raw.op !== "get") assertUiActionToken(engine, typeof action_token === "string" ? action_token : "");
+        const parsed = TEAM_WORKFLOW_DEFAULT_REQUEST.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        sendJson(res, 200, await teamWorkflowDefaultAction(engine, parsed.data));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/deliverable-workflow") {
+        assertUiOrigin(req, server);
+        const raw = await readJsonBody(req);
+        if (raw.op !== "get") assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
+        const parsed = DELIVERABLE_REQUEST.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        sendJson(res, 200, await deliverableAction(engine, parsed.data));
         return;
       }
 
@@ -737,7 +759,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
       const status =
-        err instanceof HttpError || err instanceof TeamActionError || err instanceof SwarmMediaError
+        err instanceof HttpError || err instanceof TeamActionError || err instanceof SwarmMediaError || err instanceof BusinessWorkflowConflict
           ? err.status
           : 500;
       sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });

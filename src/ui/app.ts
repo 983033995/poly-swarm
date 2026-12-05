@@ -51,6 +51,16 @@ import { computeGraphFitZoom, edgeKindCssClass, graphEventKey, projectDispatchRe
 import { renderFlowTimeline, selectTimelineEvents, TIMELINE_FILTERS, type TimelineFilter, type TimelineOptions } from "./flow_timeline.js";
 import { readBrowserWorkbench } from "./browser_workbench.js";
 import {
+  createBuiltinWorkflowDraft,
+  validateDeliverableWorkflowConfig,
+  type DeliverableWorkflowConfig,
+} from "../shared/deliverable_workflows.js";
+import { renderDeliverableWorkflowPanel, type DeliverableWorkflowData } from "./views_deliverable_workflow.js";
+import {
+  renderTeamWorkflowDefaultsPanel,
+  type TeamWorkflowDefaultsData,
+} from "./views_deliverable_workflow.js";
+import {
   BACKEND_COLORS,
   renderBrandLogoSvg,
   renderChatIdentityAvatar,
@@ -220,6 +230,24 @@ const REAL_BACKENDS: RealBackendId[] = [
 
 interface UiState {
   snapshot: DashboardSnapshot | null;
+  deliverableWorkflow: DeliverableWorkflowData | null;
+  deliverableWorkflowOpen: boolean;
+  deliverableWorkflowLoading: boolean;
+  deliverableWorkflowBusy: boolean;
+  deliverableWorkflowDirty: boolean;
+  deliverableWorkflowContextOpen: boolean;
+  deliverableWorkflowSelectedStep: string | null;
+  deliverableWorkflowError: string | null;
+  deliverableWorkflowAssignees: Record<string, string>;
+  deliverableWorkflowReturnReason: string;
+  teamWorkflowView: "technical" | "deliverables";
+  teamWorkflowDefaultsTeamId: string | null;
+  teamWorkflowDefaults: TeamWorkflowDefaultsData | null;
+  teamWorkflowDefaultsLoading: boolean;
+  teamWorkflowDefaultsBusy: boolean;
+  teamWorkflowDefaultsDirty: boolean;
+  teamWorkflowDefaultsError: string | null;
+  teamWorkflowDefaultsSelectedStep: string | null;
   selectedSwarmId: string | null;
   selectedTeamId: string | null;
   conversationId: string | null;
@@ -335,6 +363,24 @@ interface UiState {
 
 const state: UiState = {
   snapshot: null,
+  deliverableWorkflow: null,
+  deliverableWorkflowOpen: false,
+  deliverableWorkflowLoading: false,
+  deliverableWorkflowBusy: false,
+  deliverableWorkflowDirty: false,
+  deliverableWorkflowContextOpen: false,
+  deliverableWorkflowSelectedStep: null,
+  deliverableWorkflowError: null,
+  deliverableWorkflowAssignees: {},
+  deliverableWorkflowReturnReason: "",
+  teamWorkflowView: "technical",
+  teamWorkflowDefaultsTeamId: null,
+  teamWorkflowDefaults: null,
+  teamWorkflowDefaultsLoading: false,
+  teamWorkflowDefaultsBusy: false,
+  teamWorkflowDefaultsDirty: false,
+  teamWorkflowDefaultsError: null,
+  teamWorkflowDefaultsSelectedStep: null,
   selectedSwarmId: null,
   selectedTeamId: null,
   conversationId: null,
@@ -692,6 +738,91 @@ function effectiveTeamFlowProfile(snap: DashboardSnapshot): TeamFlowProfile {
   return state.teamFlowDraft ?? snap.team_flow ?? buildDefaultTeamFlowProfile(snap.staff_roster ?? [], snap.dispatch_policy?.identities);
 }
 
+function preferredTeamWorkflowId(snap: DashboardSnapshot): string | null {
+  const teams = snap.teams ?? [];
+  if (state.teamWorkflowDefaultsTeamId && teams.some((item) => item.team.id === state.teamWorkflowDefaultsTeamId)) {
+    return state.teamWorkflowDefaultsTeamId;
+  }
+  const activeId = snap.team?.id ?? state.selectedTeamId;
+  if (activeId && teams.some((item) => item.team.id === activeId)) return activeId;
+  return teams.find((item) => item.is_bound_to_current)?.team.id ?? teams[0]?.team.id ?? null;
+}
+
+let teamWorkflowDefaultsGeneration = 0;
+
+async function loadTeamWorkflowDefaults(teamId: string | null = state.snapshot ? preferredTeamWorkflowId(state.snapshot) : null): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || !teamId || state.teamWorkflowDefaultsLoading) return;
+  state.teamWorkflowDefaultsTeamId = teamId;
+  state.teamWorkflowDefaultsLoading = true;
+  state.teamWorkflowDefaultsError = null;
+  const generation = ++teamWorkflowDefaultsGeneration;
+  render();
+  try {
+    const result = await callBackendTool<TeamWorkflowDefaultsData>(
+      "poly_team_workflow_default",
+      { op: "get", team_id: teamId },
+      { method: "POST", url: "/api/team-workflow-default", body: { op: "get", team_id: teamId, action_token: snap.ui_action_token } },
+    );
+    if (state.teamWorkflowDefaultsTeamId !== teamId || generation !== teamWorkflowDefaultsGeneration ||
+        state.snapshot?.teams?.every((item) => item.team.id !== teamId)) return;
+    if (!state.teamWorkflowDefaultsDirty) state.teamWorkflowDefaults = result;
+  } catch (err) {
+    if (state.teamWorkflowDefaultsTeamId === teamId && generation === teamWorkflowDefaultsGeneration) {
+      state.teamWorkflowDefaultsError = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    if (state.teamWorkflowDefaultsTeamId === teamId && generation === teamWorkflowDefaultsGeneration) {
+      state.teamWorkflowDefaultsLoading = false;
+      render();
+    }
+  }
+}
+
+async function saveTeamWorkflowDefaults(): Promise<void> {
+  const snap = state.snapshot;
+  const data = state.teamWorkflowDefaults;
+  if (!snap || !data || !state.teamWorkflowDefaultsDirty || state.teamWorkflowDefaultsBusy ||
+      state.historyBrowsingMode || currentSurface() !== "global") return;
+  const teamId = data.team_id;
+  const generation = ++teamWorkflowDefaultsGeneration;
+  state.teamWorkflowDefaultsBusy = true;
+  state.teamWorkflowDefaultsError = null;
+  render();
+  try {
+    const result = await callBackendTool<TeamWorkflowDefaultsData>(
+      "poly_team_workflow_default",
+      { op: "save", team_id: teamId, expected_revision: data.revision, draft: data.draft },
+      { method: "POST", url: "/api/team-workflow-default", body: {
+        op: "save", team_id: teamId, expected_revision: data.revision, draft: data.draft,
+        action_token: snap.ui_action_token,
+      } },
+    );
+    if (state.teamWorkflowDefaultsTeamId !== teamId || generation !== teamWorkflowDefaultsGeneration) return;
+    state.teamWorkflowDefaults = result;
+    state.teamWorkflowDefaultsDirty = false;
+    state.teamWorkflowDefaultsError = null;
+  } catch (err) {
+    if (state.teamWorkflowDefaultsTeamId === teamId && generation === teamWorkflowDefaultsGeneration) {
+      state.teamWorkflowDefaultsError = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    if (state.teamWorkflowDefaultsTeamId === teamId && generation === teamWorkflowDefaultsGeneration) {
+      state.teamWorkflowDefaultsBusy = false;
+      render();
+    }
+  }
+}
+
+function updateTeamWorkflowDefaults(mutator: (draft: DeliverableWorkflowConfig) => void): void {
+  const data = state.teamWorkflowDefaults;
+  if (!data || state.teamWorkflowDefaultsBusy) return;
+  const draft = structuredClone(data.draft);
+  mutator(draft);
+  state.teamWorkflowDefaults = { ...data, draft };
+  state.teamWorkflowDefaultsDirty = true;
+}
+
 function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
   stopTimelineReplay();
   if (state.historyBrowsingMode) {
@@ -709,6 +840,17 @@ function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
   } else {
     state.globalHrSection = section;
     state.advancedRulesOpen = false;
+  }
+  if (state.globalHrSection === "staff" && state.teamWorkflowView === "deliverables") {
+    const teamId = state.snapshot ? preferredTeamWorkflowId(state.snapshot) : null;
+    if (teamId) {
+      state.teamWorkflowDefaultsTeamId = teamId;
+      if (state.teamWorkflowDefaults?.team_id !== teamId) {
+        state.teamWorkflowDefaults = null;
+        state.teamWorkflowDefaultsDirty = false;
+        void loadTeamWorkflowDefaults(teamId);
+      }
+    }
   }
   if (!state.modelsLoaded && !state.modelsLoading) void loadBackendModels(false);
   pollScheduler.scheduleNext();
@@ -1231,6 +1373,7 @@ async function applyDashboardPollResult(
   ctx: { epoch: number; fromPoll: boolean; forceDetail: boolean; skipNoopRender: boolean },
 ): Promise<void> {
   acceptSessionSnapshot(snap);
+  void refreshDeliverableWorkflowRun();
 
   // Strict session isolation: only accept incoming focus updates belonging to THIS bound swarm_id.
   const incomingFocus = snap.ui_focus;
@@ -2151,19 +2294,249 @@ function renderSessionEmptyCard(snap: DashboardSnapshot): string {
   </section></div>`;
 }
 
+let deliverableWorkflowEditGeneration = 0;
+let deliverableWorkflowRequestGeneration = 0;
+let deliverableWorkflowLastRefreshAt = 0;
+let deliverableWorkflowRefreshInFlight = false;
+const deliverableWorkflowStartRequests = new Map<string, string>();
+
+function deliverableStartRequestId(swarmId: string, revision: number, fresh = false): string {
+  const key = "poly-swarm:deliverable-start:" + swarmId + ":" + revision;
+  if (fresh) {
+    try { sessionStorage.removeItem(key); } catch { /* private host may disable storage */ }
+    deliverableWorkflowStartRequests.delete(key);
+  }
+  let id: string | null = null;
+  try { id = sessionStorage.getItem(key); } catch { /* fall back to this window's memory */ }
+  id ??= deliverableWorkflowStartRequests.get(key) ?? crypto.randomUUID();
+  deliverableWorkflowStartRequests.set(key, id);
+  try { sessionStorage.setItem(key, id); } catch { /* retain the request ID in memory */ }
+  return id;
+}
+
+function mutateDeliverableDraft(mutator: (draft: DeliverableWorkflowConfig) => void): void {
+  const data = state.deliverableWorkflow;
+  if (!data || isReadOnly() || state.historyBrowsingMode) return;
+  const draft = structuredClone(data.draft);
+  mutator(draft);
+  state.deliverableWorkflow = { ...data, draft };
+  state.deliverableWorkflowDirty = true;
+  deliverableWorkflowEditGeneration += 1;
+}
+
+function updateDeliverableDraftInput(target: HTMLElement): boolean {
+  const value = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement
+    ? target.value
+    : null;
+  if (value === null) return false;
+  const node = target as HTMLInputElement;
+  if (node.dataset.dwfField) {
+    const key = node.dataset.dwfField;
+    if (key === "title" || key === "objective" || key === "audience") {
+      mutateDeliverableDraft((draft) => { draft[key] = value; });
+      return true;
+    }
+  }
+  if (node.dataset.dwfMaterialLabel !== undefined || node.dataset.dwfMaterialContent !== undefined) {
+    const index = Number(node.dataset.dwfMaterialLabel ?? node.dataset.dwfMaterialContent);
+    if (!Number.isInteger(index)) return false;
+    mutateDeliverableDraft((draft) => {
+      if (!draft.materials[index]) draft.materials[index] = { label: "", content: "" };
+      if (node.dataset.dwfMaterialLabel !== undefined) draft.materials[index]!.label = value;
+      else draft.materials[index]!.content = value;
+    });
+    return true;
+  }
+  if (node.matches("[data-dwf-acceptance]")) {
+    mutateDeliverableDraft((draft) => { draft.acceptance = value.split("\\n").map((line) => line.trim()).filter(Boolean); });
+    return true;
+  }
+  if (node.dataset.dwfStepAcceptance) {
+    mutateDeliverableDraft((draft) => {
+      const step = draft.steps.find((entry) => entry.id === node.dataset.dwfStepAcceptance);
+      if (step) step.acceptance = value.split("\\n").map((line) => line.trim()).filter(Boolean);
+    });
+    return true;
+  }
+  if (node.dataset.dwfStepEnabled) {
+    mutateDeliverableDraft((draft) => {
+      const step = draft.steps.find((entry) => entry.id === node.dataset.dwfStepEnabled);
+      if (step) step.enabled = node.checked;
+    });
+    return true;
+  }
+  if (node.dataset.dwfStepStaff) {
+    mutateDeliverableDraft((draft) => {
+      const step = draft.steps.find((entry) => entry.id === node.dataset.dwfStepStaff);
+      if (step) step.staff_id = value || null;
+    });
+    return true;
+  }
+  if (node.dataset.dwfRunAssignee) {
+    state.deliverableWorkflowAssignees = { ...state.deliverableWorkflowAssignees, [node.dataset.dwfRunAssignee]: value };
+    return true;
+  }
+  if (node.matches("[data-dwf-return-reason]")) {
+    state.deliverableWorkflowReturnReason = value;
+    return false;
+  }
+  return false;
+}
+
+async function callDeliverableWorkflow(
+  op: "get" | "save_draft" | "start" | "reassign" | "return",
+  extra: Record<string, unknown> = {},
+): Promise<DeliverableWorkflowData> {
+  const snap = state.snapshot;
+  const swarmId = snap?.swarm?.id;
+  if (!swarmId) throw new Error(tr("请先打开一个任务。", "Open a task first."));
+  const conversationId = snap.active_conversation_id || state.conversationId || undefined;
+  const payload: Record<string, unknown> = {
+    op, swarm_id: swarmId, ...(conversationId ? { conversation_id: conversationId } : {}), ...extra,
+  };
+  return callBackendTool<DeliverableWorkflowData>(
+    "poly_deliverable_workflow",
+    payload,
+    { method: "POST", url: "/api/deliverable-workflow", body: { ...payload, action_token: snap.ui_action_token } },
+  );
+}
+
+async function loadDeliverableWorkflow(): Promise<void> {
+  const swarmId = state.snapshot?.swarm?.id;
+  if (!swarmId || state.deliverableWorkflowLoading) return;
+  state.deliverableWorkflowLoading = true;
+  const requestGeneration = deliverableWorkflowRequestGeneration;
+  state.deliverableWorkflowError = null;
+  render();
+  try {
+    const data = await callDeliverableWorkflow("get");
+    if (state.snapshot?.swarm?.id !== swarmId || requestGeneration !== deliverableWorkflowRequestGeneration) return;
+    if (!state.deliverableWorkflowDirty) state.deliverableWorkflow = data;
+    else if (state.deliverableWorkflow) {
+      state.deliverableWorkflow = { ...state.deliverableWorkflow, templates: data.templates, run: data.run, seats: data.seats };
+    }
+  } catch (err) {
+    if (state.snapshot?.swarm?.id === swarmId) state.deliverableWorkflowError = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (state.snapshot?.swarm?.id === swarmId) {
+      state.deliverableWorkflowLoading = false;
+      render();
+    }
+  }
+}
+
+async function refreshDeliverableWorkflowRun(): Promise<void> {
+  const swarmId = state.snapshot?.swarm?.id;
+  if (!swarmId || !state.deliverableWorkflowOpen || state.deliverableWorkflowBusy ||
+      state.deliverableWorkflowDirty || deliverableWorkflowRefreshInFlight ||
+      Date.now() - deliverableWorkflowLastRefreshAt < 5000) return;
+  deliverableWorkflowLastRefreshAt = Date.now();
+  deliverableWorkflowRefreshInFlight = true;
+  const requestGeneration = deliverableWorkflowRequestGeneration;
+  const editGeneration = deliverableWorkflowEditGeneration;
+  try {
+    const latest = await callDeliverableWorkflow("get");
+    if (state.snapshot?.swarm?.id !== swarmId || state.deliverableWorkflowDirty || state.deliverableWorkflowBusy ||
+        !state.deliverableWorkflow || requestGeneration !== deliverableWorkflowRequestGeneration ||
+        editGeneration !== deliverableWorkflowEditGeneration) return;
+    const current = state.deliverableWorkflow;
+    const changed = current.revision !== latest.revision ||
+      current.run?.revision !== latest.run?.revision ||
+      JSON.stringify(current.seats) !== JSON.stringify(latest.seats) ||
+      JSON.stringify(current.templates) !== JSON.stringify(latest.templates);
+    if (!changed) return;
+    state.deliverableWorkflow = latest;
+    render();
+  } catch (err) {
+    if (state.snapshot?.swarm?.id === swarmId) {
+      state.deliverableWorkflowError = err instanceof Error ? err.message : String(err);
+      render();
+    }
+  } finally {
+    deliverableWorkflowRefreshInFlight = false;
+  }
+}
+
+async function mutateDeliverableWorkflow(
+  op: "save_draft" | "start" | "reassign" | "return",
+  extra: Record<string, unknown> = {},
+): Promise<void> {
+  const data = state.deliverableWorkflow;
+  if (!data || state.deliverableWorkflowBusy || isReadOnly() || state.historyBrowsingMode) return;
+  if (op === "start" && state.deliverableWorkflowDirty) {
+    state.deliverableWorkflowError = tr("请先保存草案，再启动流程。", "Save the draft before starting.");
+    render();
+    return;
+  }
+  if (op === "return" && !state.deliverableWorkflowReturnReason.trim()) {
+    state.deliverableWorkflowError = tr("请先填写退回原因。", "Add a return reason first.");
+    render();
+    return;
+  }
+  const swarmId = state.snapshot?.swarm?.id;
+  const generation = deliverableWorkflowEditGeneration;
+  const requestGeneration = ++deliverableWorkflowRequestGeneration;
+  state.deliverableWorkflowBusy = true;
+  state.deliverableWorkflowError = null;
+  render();
+  try {
+    const { force_new_request, ...requestExtra } = extra;
+    const payload: Record<string, unknown> = {
+      expected_revision: data.revision,
+      ...(op === "save_draft" ? { draft: data.draft } : {}),
+      ...(op === "start" ? { request_id: deliverableStartRequestId(swarmId ?? "", data.revision, force_new_request === true) } : {}),
+      ...(op === "reassign" || op === "return" ? { run_revision: data.run?.revision } : {}),
+      ...(op === "return" ? { reason: state.deliverableWorkflowReturnReason.trim() } : {}),
+      ...requestExtra,
+    };
+    const result = await callDeliverableWorkflow(op, payload);
+    if (state.snapshot?.swarm?.id !== swarmId || requestGeneration !== deliverableWorkflowRequestGeneration) return;
+    if (generation === deliverableWorkflowEditGeneration) {
+      state.deliverableWorkflow = result;
+      state.deliverableWorkflowDirty = false;
+    } else {
+      state.deliverableWorkflow = { ...result, draft: state.deliverableWorkflow?.draft ?? result.draft };
+      state.deliverableWorkflowDirty = true;
+    }
+    if (op === "return") state.deliverableWorkflowReturnReason = "";
+    state.deliverableWorkflowError = null;
+  } catch (err) {
+    if (state.snapshot?.swarm?.id === swarmId) state.deliverableWorkflowError = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (state.snapshot?.swarm?.id === swarmId) {
+      state.deliverableWorkflowBusy = false;
+      render();
+    }
+  }
+}
+
 function renderDetail(snap: DashboardSnapshot): string {
   if (!snap.swarm) return renderSessionEmptyCard(snap);
   const prefs = getPreferences();
   const employee = state.workerDetailOpen || wide.matches ? snap.workers.find((w) => w.name === state.selectedWorkerName) : null;
-  return `<div class="workbench-grid ${employee ? "has-detail" : ""}">
-    ${renderCompanyOverview(snap, {
+  return `<div class="dwf-layout">
+    ${renderDeliverableWorkflowPanel({
+      data: state.deliverableWorkflow,
+      open: state.deliverableWorkflowOpen,
+      loading: state.deliverableWorkflowLoading,
+      busy: state.deliverableWorkflowBusy,
+      dirty: state.deliverableWorkflowDirty,
+      readOnly: isReadOnly() || state.historyBrowsingMode,
+      error: state.deliverableWorkflowError,
+      pendingAssignees: state.deliverableWorkflowAssignees,
+      pendingReturnReason: state.deliverableWorkflowReturnReason,
+      showRerun: Boolean(state.deliverableWorkflow?.run && state.deliverableWorkflow.run.status !== "running"),
+      selectedStepId: state.deliverableWorkflowSelectedStep,
+      contextOpen: state.deliverableWorkflowContextOpen,
+    })}
+    <div class="workbench-grid ${employee ? "has-detail" : ""}">${renderCompanyOverview(snap, {
       filter: state.workbenchFilter, officeExpanded: state.officeBannerExpanded,
       showOffice: prefs.showOfficeBanner, animated: prefs.animatedAvatars,
       selectedName: employee?.name ?? null, studioPeekWorker: state.studioPeekWorker, readOnly: isReadOnly(),
       reviewTab: state.reviewTab, finishBlocked: state.finishBlockedItems,
       finishDiscardMode: state.finishDiscardMode, canManageTeam: canManageCurrentTeam(snap),
     })}
-    ${employee ? renderEmployeeDetail({ ...state, readOnly: isReadOnly(), busyApprovalIds: state.approvalBusy }, employee, snap) : ""}
+    ${employee ? renderEmployeeDetail({ ...state, readOnly: isReadOnly(), busyApprovalIds: state.approvalBusy }, employee, snap) : ""}</div>
   </div>`;
 }
 
@@ -3091,6 +3464,18 @@ function render(boardJumpSeq?: number): void {
   }
   const scroll = captureScrollPositions();
   const sameSwarm = root.dataset.renderedSwarm === (snap.swarm?.id ?? "");
+  if (!sameSwarm) {
+    state.deliverableWorkflow = null;
+    state.deliverableWorkflowOpen = false;
+    state.deliverableWorkflowLoading = false;
+    state.deliverableWorkflowBusy = false;
+    state.deliverableWorkflowDirty = false;
+    state.deliverableWorkflowError = null;
+    state.deliverableWorkflowAssignees = {};
+    state.deliverableWorkflowReturnReason = "";
+    state.deliverableWorkflowContextOpen = false;
+    state.deliverableWorkflowSelectedStep = null;
+  }
   const sameEmployee = sameSwarm && root.dataset.renderedWorker === state.selectedWorkerName;
   const sameEmployeeView = sameEmployee && root.dataset.renderedDetailMode === state.detailViewMode;
   const sameVendor = root.dataset.renderedVendor === state.selectedVendor;
@@ -3099,6 +3484,9 @@ function render(boardJumpSeq?: number): void {
     ...(sameEmployee ? ["chat-reply-input"] : []),
     "staff-search", "archive-search", "archive-rename-input", "team-wave-title", "team-name-input", "candidate-reason", "candidate-resume",
     ...(root.dataset.candidateBackend === state.candidateBackend ? ["candidate-model", "candidate-effort"] : []),
+    ...Array.from(root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      "input[type=text][id], input:not([type])[id], textarea[id]",
+    )).map((element) => element.id),
   ]).filter((item) => !item.id.startsWith("candidate-") || (sameSwarm && root.dataset.candidateWorker === state.switchTargetWorker));
   root.dataset.renderedSwarm = snap.swarm?.id ?? "";
   root.dataset.renderedWorker = state.selectedWorkerName ?? "";
@@ -3180,6 +3568,17 @@ function render(boardJumpSeq?: number): void {
           teamFlow: effectiveTeamFlowProfile(snap),
           hostContext: snap.host_context ?? null,
           saving: state.teamFlowSaving,
+          workflowSection: state.teamWorkflowView,
+          deliverablePanel: state.teamWorkflowView === "deliverables" ? renderTeamWorkflowDefaultsPanel({
+            teams: snap.teams ?? [],
+            teamId: preferredTeamWorkflowId(snap),
+            data: state.teamWorkflowDefaults,
+            loading: state.teamWorkflowDefaultsLoading,
+            busy: state.teamWorkflowDefaultsBusy,
+            dirty: state.teamWorkflowDefaultsDirty,
+            error: state.teamWorkflowDefaultsError,
+            selectedStepId: state.teamWorkflowDefaultsSelectedStep,
+          }) : "",
         })
     : state.activeTab === "detail" ? renderDetail(snap)
     : state.activeTab === "graph" ? renderFlow(snap)
@@ -3874,6 +4273,107 @@ async function mutateStaffRoster(payload: Record<string, unknown>, toastMsg: str
 }
 
 function bindDomEvents(): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-team-structure-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const view = button.dataset.teamStructureTab;
+      if (view !== "technical" && view !== "deliverables") return;
+      state.teamWorkflowView = view;
+      if (view === "deliverables") {
+        const teamId = preferredTeamWorkflowId(state.snapshot!);
+        state.teamWorkflowDefaultsTeamId = teamId;
+        if (teamId && state.teamWorkflowDefaults?.team_id !== teamId) {
+          state.teamWorkflowDefaults = null;
+          state.teamWorkflowDefaultsDirty = false;
+          state.teamWorkflowDefaultsLoading = false;
+          void loadTeamWorkflowDefaults(teamId);
+        }
+      }
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLSelectElement>("[data-team-workflow-team]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const teamId = select.value || null;
+      if (teamId === state.teamWorkflowDefaultsTeamId) return;
+      if (state.teamWorkflowDefaultsDirty && !window.confirm(tr(
+        "切换团队将丢弃当前未保存的默认流程修改。继续吗？",
+        "Switching teams will discard unsaved workflow changes. Continue?",
+      ))) {
+        render();
+        return;
+      }
+      teamWorkflowDefaultsGeneration += 1;
+      state.teamWorkflowDefaultsTeamId = teamId;
+      state.teamWorkflowDefaults = null;
+      state.teamWorkflowDefaultsLoading = false;
+      state.teamWorkflowDefaultsDirty = false;
+      state.teamWorkflowDefaultsError = null;
+      state.teamWorkflowDefaultsSelectedStep = null;
+      render();
+      if (teamId) void loadTeamWorkflowDefaults(teamId);
+    });
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-team-dwf-enabled], [data-team-dwf-staff], [data-team-dwf-acceptance], [data-team-dwf-overall-acceptance]").forEach((input) => {
+    const update = () => {
+      if (state.teamWorkflowDefaultsBusy || state.historyBrowsingMode || currentSurface() !== "global") return;
+      const value = input.value;
+      if (input.dataset.teamDwfEnabled) {
+        updateTeamWorkflowDefaults((draft) => {
+          const step = draft.steps.find((item) => item.id === input.dataset.teamDwfEnabled);
+          if (step) step.enabled = (input as HTMLInputElement).checked;
+        });
+        render();
+      } else if (input.dataset.teamDwfStaff) {
+        updateTeamWorkflowDefaults((draft) => {
+          const step = draft.steps.find((item) => item.id === input.dataset.teamDwfStaff);
+          if (step) step.staff_id = value || null;
+        });
+        render();
+      } else if (input.dataset.teamDwfAcceptance) {
+        updateTeamWorkflowDefaults((draft) => {
+          const step = draft.steps.find((item) => item.id === input.dataset.teamDwfAcceptance);
+          if (step) step.acceptance = value.split("\n").map((line) => line.trim()).filter(Boolean);
+        });
+        const save = document.querySelector<HTMLButtonElement>('[data-action="team-dwf-save"]');
+        if (save) save.disabled = !state.teamWorkflowDefaultsDirty;
+      } else if (input.matches("[data-team-dwf-overall-acceptance]")) {
+        updateTeamWorkflowDefaults((draft) => {
+          draft.acceptance = value.split("\n").map((line) => line.trim()).filter(Boolean);
+        });
+        const save = document.querySelector<HTMLButtonElement>('[data-action="team-dwf-save"]');
+        if (save) save.disabled = !state.teamWorkflowDefaultsDirty;
+      }
+    };
+    input.addEventListener("input", update);
+    input.addEventListener("change", update);
+  });
+  document.querySelectorAll<HTMLSelectElement>("[data-team-dwf-template]").forEach((select) => {
+    select.addEventListener("change", () => {
+      if (!select.value) return;
+      const current = state.teamWorkflowDefaults?.draft;
+      const next = createBuiltinWorkflowDraft(select.value as DeliverableWorkflowConfig["template_id"]);
+      if (current) next.acceptance = [...current.acceptance];
+      state.teamWorkflowDefaultsSelectedStep = null;
+      updateTeamWorkflowDefaults((draft) => Object.assign(draft, next));
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-dwf-field], [data-dwf-material-label], [data-dwf-material-content], [data-dwf-acceptance], [data-dwf-step-acceptance], [data-dwf-step-enabled], [data-dwf-step-staff], [data-dwf-run-assignee], [data-dwf-return-reason]").forEach((input) => {
+    const handle = () => {
+      const draftChanged = updateDeliverableDraftInput(input);
+      if (input.matches("[data-dwf-return-reason]")) return;
+      const save = document.querySelector<HTMLButtonElement>('[data-action="dwf-save"]');
+      if (save) save.disabled = state.deliverableWorkflowBusy || !state.deliverableWorkflowDirty;
+      const start = document.querySelector<HTMLButtonElement>('[data-action="dwf-start"]');
+      if (start && state.deliverableWorkflow) {
+        start.disabled = state.deliverableWorkflowBusy || state.deliverableWorkflowDirty ||
+          validateDeliverableWorkflowConfig(state.deliverableWorkflow.draft).length > 0;
+      }
+      if (draftChanged && (input instanceof HTMLSelectElement || input instanceof HTMLInputElement && input.type === "checkbox")) render();
+    };
+    input.addEventListener("input", handle);
+    input.addEventListener("change", handle);
+  });
   for (const [formId, inputId, callback] of [
     ["team-new-wave-form", "team-wave-title", (id: string, name: string) => manageTeam("new_wave", id, undefined, name)],
     ["team-rename-form", "team-name-input", renameCurrentTeam],
@@ -4305,6 +4805,112 @@ function bindDomEvents(): void {
       const worker = btn.dataset.worker;
       const swarmId = state.snapshot?.swarm?.id;
 
+      if (action === "team-dwf-select-step" && btn.dataset.stepId) {
+        state.teamWorkflowDefaultsSelectedStep = btn.dataset.stepId;
+        render();
+        return;
+      }
+      if (action === "team-dwf-save") {
+        await saveTeamWorkflowDefaults();
+        return;
+      }
+      if (action === "team-dwf-reload") {
+        if (state.teamWorkflowDefaultsDirty && !window.confirm(tr(
+          "放弃未保存的团队默认流程修改并重新加载？",
+          "Discard unsaved team workflow edits and reload?",
+        ))) return;
+        const teamId = state.teamWorkflowDefaultsTeamId;
+        if (!teamId) return;
+        teamWorkflowDefaultsGeneration += 1;
+        state.teamWorkflowDefaults = null;
+        state.teamWorkflowDefaultsDirty = false;
+        state.teamWorkflowDefaultsLoading = false;
+        state.teamWorkflowDefaultsError = null;
+        void loadTeamWorkflowDefaults(teamId);
+        return;
+      }
+      if (action === "dwf-go-team-architecture") {
+        state.teamWorkflowView = "deliverables";
+        const teamId = state.snapshot?.team?.id ?? preferredTeamWorkflowId(state.snapshot!);
+        state.teamWorkflowDefaultsTeamId = teamId;
+        goGlobal("staff");
+        if (teamId && state.teamWorkflowDefaults?.team_id !== teamId) {
+          state.teamWorkflowDefaults = null;
+          state.teamWorkflowDefaultsDirty = false;
+          state.teamWorkflowDefaultsLoading = false;
+          void loadTeamWorkflowDefaults(teamId);
+        }
+        render();
+        return;
+      }
+      if (action === "dwf-open") {
+        state.deliverableWorkflowOpen = true;
+        render();
+        if (swarmId && !state.deliverableWorkflow) void loadDeliverableWorkflow();
+        return;
+      }
+      if (action === "dwf-close") {
+        state.deliverableWorkflowOpen = false;
+        render();
+        return;
+      }
+      if (action === "dwf-context-toggle") {
+        state.deliverableWorkflowContextOpen = !state.deliverableWorkflowContextOpen;
+        render();
+        return;
+      }
+      if (action === "dwf-select-step" && btn.dataset.stepId) {
+        state.deliverableWorkflowSelectedStep = btn.dataset.stepId;
+        render();
+        return;
+      }
+      if (action === "dwf-reload") {
+        const confirmed = window.confirm(tr("丢弃本地未保存编辑并载入服务端最新草案？", "Discard local unsaved edits and reload the latest server draft?"));
+        if (!confirmed) return;
+        deliverableWorkflowRequestGeneration += 1;
+        state.deliverableWorkflowDirty = false;
+        state.deliverableWorkflowError = null;
+        await loadDeliverableWorkflow();
+        return;
+      }
+      if (action === "dwf-save") {
+        await mutateDeliverableWorkflow("save_draft");
+        return;
+      }
+      if (action === "dwf-start") {
+        await mutateDeliverableWorkflow("start");
+        return;
+      }
+      if (action === "dwf-rerun") {
+        await mutateDeliverableWorkflow("start", { force_new_request: true });
+        return;
+      }
+      if (action === "dwf-add-material") {
+        mutateDeliverableDraft((draft) => { draft.materials.push({ label: "", content: "" }); });
+        render();
+        return;
+      }
+      if (action === "dwf-remove-material") {
+        const index = Number(btn.dataset.index);
+        if (Number.isInteger(index)) mutateDeliverableDraft((draft) => { draft.materials.splice(index, 1); });
+        render();
+        return;
+      }
+      if (action === "dwf-reassign" && btn.dataset.stepId) {
+        await mutateDeliverableWorkflow("reassign", {
+          run_id: state.deliverableWorkflow?.run?.id,
+          step_id: btn.dataset.stepId,
+          staff_id: state.deliverableWorkflowAssignees[btn.dataset.stepId] || null,
+        });
+        return;
+      }
+      if (action === "dwf-return" && btn.dataset.stepId) {
+        await mutateDeliverableWorkflow("return", {
+          run_id: state.deliverableWorkflow?.run?.id,
+          step_id: btn.dataset.stepId,
+        });
+        return;
+      }
       if (action === "refresh-now") {
         await refreshDashboard(false, true);
         return;

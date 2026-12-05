@@ -28,6 +28,7 @@ import { runTeamAction, SESSION_FIELDS, SURFACE, TEAM_ACTION_SCHEMA } from "./te
 import { formatDispatchGraphSummary } from "../core/graph.js";
 import { ASSIGNMENT_BRIEF, TASK_BRIEF_SCHEMA, renderTaskBrief } from "../core/task_brief.js";
 import { STAFF_SCHEDULE_SCHEMA } from "../core/staff_scheduler.js";
+import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
 import { WorkflowRunner } from "../core/workflow.js";
 import type {
   BackendId,
@@ -1658,6 +1659,44 @@ export function createPolySwarmMcpServer(
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }
+    },
+  );
+
+  server.registerTool(
+    "poly_team_workflow_default",
+    {
+      title: "Configure the team's default deliverable workflow",
+      description: "Team Architecture only: get or save the selected team's reusable workflow, step owners and acceptance checks. Pass team_id; save requires the expected_revision. Contains no task materials and starts no work.",
+      inputSchema: TEAM_WORKFLOW_DEFAULT_REQUEST,
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (raw) => {
+      try { return okJson("ok", await teamWorkflowDefaultAction(engine, raw)); }
+      catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
+    },
+  );
+
+  server.registerTool(
+    "poly_deliverable_workflow",
+    {
+      title: "Configure a deliverable workflow",
+      description: "Share a task draft with the workbench. get returns the current revision, seats, templates and run. save_draft updates this task only; save_template saves reusable settings without materials; apply_template instantiates a saved template by ID in this project. Use template_id business_decision, article_writing or short_video_plan on a draft. Only business_decision can start. Mutations need the expected_revision; start needs a stable request_id. Pass the current conversation_id in Codex.",
+      inputSchema: DELIVERABLE_REQUEST,
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (raw, extra) => {
+      try {
+        const hints = extractHostSessionHints(extra);
+        if (hints.conversationId && raw.conversation_id && hints.conversationId !== raw.conversation_id)
+          return errJson("This request belongs to a different conversation.");
+        const conversationId = hints.conversationId ?? raw.conversation_id;
+        if (codex && !conversationId) return errJson("Pass the current conversation_id for this Codex task.");
+        if (codex && engine.db.getSessionBinding(conversationId!)?.active_swarm_id !== raw.swarm_id) {
+          const ownHistory = raw.op === "get" && engine.db.getSwarm(raw.swarm_id)?.conversation_id === conversationId;
+          if (!ownHistory) return errJson("Not the active task of this Codex chat.");
+        }
+        return okJson("ok", await deliverableAction(engine, {...raw, conversation_id: conversationId}));
+      } catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
 
