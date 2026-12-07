@@ -18,6 +18,10 @@ description: Dispatch local Poly Swarm CLI workers from the current Codex chat, 
 **写给一个工位的任务**：先确定它能独立交付的结果；给出必要的现象、输入或依赖、可验证的完成条件，最后写文件和工具边界。不要把整个团队的待办复制给每个人。未知的信息写未知；不要预先规定审校结论或凑反例数量。
 - 新派单优先用 `brief: {objective, evidence?, deliverable, constraints?}`；短任务兼容字符串。例：`{"objective":"查清为什么有效退回被记成进度。","evidence":"#1317 的最后一条消息是退回，黑板却是 update。","deliverable":"定位丢失消息边界的位置，并说明如何区分真实裁决和引用。","constraints":"工作区只读：list_dir、grep_search、read_file。"}`
 - 返修可用 `poly_board_post` 的结构化 `text`，同样四项并加 `recipient`。引用阻断编号，写清规则、反例和关闭条件。同一规则第二次未通过，先检查遗漏的入口与事件顺序，再派修；审校没看完由原审校员继续同一 SHA，不唤醒作者。
+- **同阻断跨 SHA 复发门禁（Codex / Antigravity 通用）**：同一作者在不同提交 SHA 上连续收到带相同 `Finding-ID` 的正式 `review_fail` 后，作者进入 `repeat_repair_gate`（`paused`），调度权交还主会话协调者（无需终端用户审批）。此时普通 `@author`、广播 `@all`/`@#channel`、不完整或过期返修仍写入黑板但**不会唤醒**该作者，同群其他未受阻成员照常唤醒。Codex 主会话可通过三种路径处理（`poly_swarm(action="status")` 或工作台「流程 → 交付物 / 成员详情」可见当前 `source_oid`、`verdict_seq` 与 `finding_ids`）：
+  1. **单次定向返修恢复**：在 Codex 主会话调用 `poly_board_post`（`tag: "brief"`，传结构化 `text` 或 `repair_recovery`），或在工作台打开对应交付物/成员详情提交「定向返修单」（走 `app_board_post` / `POST /api/board`），完整绑定 `recipient`、`target_sha`（完整 40/64 位 SHA）、`verdict_seq`、`finding_id`、`violated_rule`、`blocked_counterexample`、`preserved_positive_case`、`reverification`。合格单**仅唤醒作者一次**；重复、缺项或过期单只记黑板不唤醒。
+  2. **更换席位 / 换端**：调用 `poly_swarm(action="switch")` 切到**不同 backend**，或新增席位后 `poly_swarm(action="supersede")`（亦可在工作台点「换人」）；仅切回同一 backend 不绕过门禁。
+  3. **同 SHA 独立补证**：让原审校员在同一 SHA 继续复审（不唤醒作者）；新的 `review_fail` 会刷新 `verdict_seq` 并维持暂停，`review_pass` 清除门禁。
 - 转述审校时，只有原裁决明确复验通过的项目才能写为已关闭。不要把“此轮发现了两处”改写为“只剩最后两处”，或承诺改动行数与下一轮通过。对同类反例，交代需要保持的行为和可能遗漏的入口，由作者选择修法。
 - 额度、认证或环境失败单列。恢复时先核对原简报、当前工作树、最后提交与已完成检查；不重放结果未知的写操作，不擅自切换点名账号。
 

@@ -7692,4 +7692,100 @@ describe("Poly Swarm UI view models", () => {
       hydratePreferences(prior);
     }
   });
+
+  it("renders repeat-repair gate status and single-wake recovery form in deliverables and worker detail without leaking HTML", () => {
+    const prior = getPreferences();
+    try {
+      hydratePreferences({ ...prior, language: "zh-CN" });
+      const sha = "a".repeat(40);
+      const prevSha = "b".repeat(40);
+      const pausedWorker = makeWorker({
+        id: "w-dev",
+        name: "dev",
+        role: "author",
+        capability: "author",
+        backend: "codex",
+        model: "gpt-6.2-sol",
+        state: "waiting",
+        seat_state: "active",
+        repeat_repair_gate: {
+          status: "paused",
+          source_oid: sha,
+          verdict_seq: 42,
+          finding_ids: ["RULE-<XSS>-01"],
+          previous_oid: prevSha,
+          previous_seq: 21,
+          stall_seq: 43,
+          scheduled_seq: null,
+        },
+      });
+      const pausedSnap = makeSnapshot({
+        workers: [pausedWorker],
+        deliverables: {
+          dev: {
+            worker_name: "dev",
+            revision_no: 2,
+            head_sha: sha,
+            dirty: false,
+            dirty_files: [],
+            reviewed_sha: sha,
+            needs_independent_reviewer: false,
+            sha_matches: true,
+            stale: false,
+            branch: "poly-swarm/sw/dev",
+            target_branch: "main",
+            worktree_exists: true,
+            latest_review: {
+              swarm_id: "sw-1",
+              seq: 42,
+              sender: "rev",
+              channel: "main",
+              tag: "review_fail",
+              text: "Finding-ID: RULE-<XSS>-01",
+              mentions_json: "[]",
+              refs_json: "[]",
+              turn_id: null,
+              suppress_wake: 0,
+              created_at: 1000,
+            },
+            merged_count: 0,
+            lifecycle_state: "changes_requested",
+          },
+        },
+      });
+      const delivHtml = renderDeliverablesPanel(pausedSnap, false);
+      assert.ok(delivHtml.includes('data-repair-form'));
+      assert.ok(delivHtml.includes(`data-target-sha="${sha}"`));
+      assert.ok(delivHtml.includes('data-verdict-seq="42"'));
+      assert.ok(delivHtml.includes('data-action="submit-repair-recovery"'));
+      assert.ok(delivHtml.includes('data-action="open-switch"'));
+      assert.equal(delivHtml.includes("<XSS>"), false);
+      assert.ok(delivHtml.includes("RULE-&lt;XSS&gt;-01"));
+
+      const readOnlyDelivHtml = renderDeliverablesPanel(pausedSnap, true);
+      assert.equal(readOnlyDelivHtml.includes('data-action="submit-repair-recovery"'), false);
+
+      const detailHtml = renderEmployeeDetail(makeDetailState(), pausedWorker, pausedSnap);
+      assert.ok(detailHtml.includes('data-repair-form'));
+      assert.ok(detailHtml.includes('data-action="submit-repair-recovery"'));
+
+      const scheduledWorker: WorkerSummary = {
+        ...pausedWorker,
+        repeat_repair_gate: {
+          ...pausedWorker.repeat_repair_gate!,
+          status: "scheduled",
+          scheduled_seq: 55,
+        },
+      };
+      const scheduledHtml = renderDeliverablesPanel(makeSnapshot({
+        ...pausedSnap,
+        workers: [scheduledWorker],
+      }), false);
+      assert.ok(scheduledHtml.includes("is-scheduled"));
+      assert.ok(scheduledHtml.includes("#55"));
+      assert.equal(scheduledHtml.includes('data-action="submit-repair-recovery"'), false);
+    } finally {
+      hydratePreferences(prior);
+    }
+  });
 });

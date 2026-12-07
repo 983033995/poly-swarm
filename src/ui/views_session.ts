@@ -461,6 +461,56 @@ ${evidence ? `<p>${label("task.evidence")}: ${esc(evidence.worker_name ?? "")} $
     : evidence.sha ? `<code title="${esc(evidence.sha)}">${esc(evidence.shortSha)}</code>` : ""}</p>` : ""}</div>`;
 }
 
+/** Render P0 repeat-blocker pause metadata and bound single-wake repair form. */
+export function renderRepeatRepairGateCard(
+  w: WorkerSummary,
+  readOnly: boolean,
+  scope: "deliv" | "detail",
+): string {
+  const gate = w.repeat_repair_gate;
+  if (!gate) return "";
+  const shortSha = (sha: string) => (sha ? sha.slice(0, 7) : "—");
+  const isScheduled = gate.status === "scheduled";
+  const statusBadge = isScheduled
+    ? `<span class="badge badge-info">${words("定向返修已放行（单次）", "Bound repair dispatched (1x)")}</span>`
+    : `<span class="badge badge-err">${words("重复阻断暂停", "Repeat-blocker paused")}</span>`;
+  const locked = readOnly || w.state === "killed" || (Boolean(w.seat_state) && w.seat_state !== "active");
+  const idPrefix = `repair-${esc(scope)}-${esc(w.name)}`;
+  const ch = esc(w.channels[0] || "main");
+  const findingField = gate.finding_ids.length > 0
+    ? `<select id="${idPrefix}-finding" data-repair-field="finding_id">${gate.finding_ids.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join("")}</select>`
+    : `<input id="${idPrefix}-finding" type="text" data-repair-field="finding_id" placeholder="Finding-ID" />`;
+  const formHtml = !isScheduled && !locked
+    ? `<details class="repeat-repair-details">
+  <summary>${words("提交绑定当前裁决的定向返修单（仅唤醒一次）", "Submit bound repair brief (single wake)")}</summary>
+  <div class="repeat-repair-form" data-repair-form data-worker="${esc(w.name)}" data-target-sha="${esc(gate.source_oid)}" data-verdict-seq="${esc(gate.verdict_seq)}" data-channel="${ch}">
+    <div class="repeat-repair-meta">
+      <span>${words("绑定 SHA", "Target SHA")}: <code title="${esc(gate.source_oid)}">${esc(shortSha(gate.source_oid))}</code></span>
+      <span>${words("生效裁决", "Verdict")}: <strong>#${esc(gate.verdict_seq)}</strong></span>
+    </div>
+    <label class="repeat-repair-field"><span>${words("Finding-ID（必填）", "Finding-ID (required)")}</span>${findingField}</label>
+    <label class="repeat-repair-field"><span>${words("失守规则 / 契约（必填）", "Violated rule / contract (required)")}</span><input id="${idPrefix}-rule" type="text" data-repair-field="violated_rule" placeholder="${words("写明本次复发违背的规则或接口契约", "State the violated rule or invariant")}" /></label>
+    <label class="repeat-repair-field"><span>${words("应拦反例（必填）", "Blocked counterexample (required)")}</span><textarea id="${idPrefix}-counter" rows="2" data-repair-field="blocked_counterexample" placeholder="${words("写明必须被拦截的失败/越权/回归场景", "Describe the case that must be blocked")}"></textarea></label>
+    <label class="repeat-repair-field"><span>${words("应保正例（必填）", "Preserved positive case (required)")}</span><textarea id="${idPrefix}-positive" rows="2" data-repair-field="preserved_positive_case" placeholder="${words("写明不得误伤的正常流程或既有行为", "Describe valid behavior that must keep working")}"></textarea></label>
+    <label class="repeat-repair-field"><span>${words("复验方式与通过条件（必填）", "Re-verification method & criteria (required)")}</span><input id="${idPrefix}-verify" type="text" data-repair-field="reverification" placeholder="${words("例如：单测用例、构建/类型检查或复审检查点", "e.g., unit test, typecheck/build, review check")}" /></label>
+    <label class="repeat-repair-field"><span>${words("范围边界 / 补充约束（可选）", "Constraints / notes (optional)")}</span><input id="${idPrefix}-constraints" type="text" data-repair-field="constraints" placeholder="${words("例如：禁止改动无关文件", "e.g., do not touch unrelated files")}" /></label>
+    <div class="pill-row">
+      <button ${buttonAttrs("submit-repair-recovery", "btn btn-sm-pad btn-primary")} data-worker="${esc(w.name)}">${words("发送定向返修单并唤醒一次", "Dispatch bound repair (wake once)")}</button>
+      <button ${buttonAttrs("open-switch")} data-worker="${esc(w.name)}">${label("reassign")}</button>
+    </div>
+  </div>
+</details>`
+    : "";
+  const guidance = isScheduled
+    ? `<div class="muted">${words(`已于 #${gate.scheduled_seq ?? "?"} 放行单次定向返修；重复或过期返修单不再唤醒。`, `Single targeted repair dispatched at #${gate.scheduled_seq ?? "?"}; duplicates and stale briefs will not wake again.`)}</div>`
+    : `<div class="muted">${words("普通点名、广播及不完整/过期返修不会自动唤醒该作者；可在此填写定向返修单（仅唤醒一次）、点击「换人」，或让原审校员同 SHA 补证。", "Ordinary mentions, broadcasts, and incomplete/stale briefs will not wake this author. Submit a bound repair brief below (single wake), reassign the seat, or request same-SHA re-review.")}</div>`;
+  return `<section class="repeat-repair-card${isScheduled ? " is-scheduled" : ""}" aria-label="${words("重复阻断返修门禁", "Repeat-blocker repair gate")}">
+  <div class="repeat-repair-meta">${statusBadge}<span>Finding: <code>${esc(gate.finding_ids.join(", ") || "—")}</code></span><span>SHA <code title="${esc(gate.source_oid)}">${esc(shortSha(gate.source_oid))}</code> #${esc(gate.verdict_seq)}</span><span>${words("前次", "Prev")}: <code title="${esc(gate.previous_oid)}">${esc(shortSha(gate.previous_oid))}</code> #${esc(gate.previous_seq)}</span>${gate.stall_seq ? jump(gate.stall_seq) : ""}${gate.scheduled_seq ? jump(gate.scheduled_seq) : ""}</div>
+  ${guidance}
+  ${formHtml}
+</section>`;
+}
+
 export function renderDeliverablesPanel(snap: DashboardSnapshot, readOnly: boolean): string {
   const rows = projectDeliverables(snap);
   const task = projectTeamTaskCard(snap);
@@ -494,6 +544,8 @@ ${rows.map((item) => {
       : item.status === "review_failed"
         ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${esc(words("审校未通过，合入已锁定。", "Review verdict FAIL; merge locked."))}</div>`
         : "";
+    const seatWorker = snap.workers.find((candidate) => candidate.name === item.workerName);
+    const repeatGateCard = seatWorker ? renderRepeatRepairGateCard(seatWorker, readOnly, "deliv") : "";
     return `<article class="deliverable-row delivery-${item.merged || item.canMerge ? "green" : "amber"}">
 <div class="section-head"><button ${buttonAttrs("open-worker-detail", "link-btn")} data-worker="${worker}" title="@${worker}">${esc(workerLabel)}</button>
 ${item.dirty === true ? badge("badge-warn", label("dirty")) : item.dirty === null ? badge("badge-warn", words("未核实", "Unverified")) : item.headSha ? badge("badge-ok", label("clean")) : ""}</div>
@@ -509,6 +561,7 @@ ${item.independentReviewNeeded ? badge("badge-warn", label("independentReview"))
 ${item.reviewSeq ? jump(item.reviewSeq) : ""}
 </div>
 ${blockedBanner}
+${repeatGateCard}
 ${item.reviewText ? `<details><summary>${words("审校证据", "Review evidence")} · <code title="${esc(item.reviewedSha ?? "—")}">${esc(shortSha(item.reviewedSha))}</code></summary><p class="review-text">${esc(item.reviewText)}</p></details>` : ""}
 ${item.dirtyFiles.length ? `<div class="muted mono">${item.dirtyFiles.map(esc).join(" · ")}</div>` : ""}
 ${readOnly ? "" : `<div class="pill-row">
@@ -1514,6 +1567,7 @@ ${diff ? `<div class="mono">HEAD ${esc(diff.head_sha ?? "—")}</div><div class=
     </header>
     <div class="detail-actions">${([["follow-up","followUp"],["open-switch","reassign"],["kill","release"],["cancel","interrupt"]] as const).map(([action,key]) => `<button ${buttonAttrs(action)} data-worker="${esc(w.name)}" ${disabled || (action === "cancel" && w.state !== "working" ? "disabled" : "")}>${label(key)}</button>`).join("")}<button ${buttonAttrs("takeover")} data-worker="${esc(w.name)}" title="${esc(w.takeover?.reason ?? "")}" ${takeoverDisabled}>${label("takeover")}</button>${canRetire ? `<button ${buttonAttrs("retire-worker")} data-worker="${esc(w.name)}" ${disabled}>${words("退役", "Retire")}</button>` : ""}${canDiscard ? `<button ${buttonAttrs("discard-worker")} data-worker="${esc(w.name)}" ${disabled}>${words("废弃交付", "Discard")}</button>` : ""}</div>
     ${approvalCards}
+    ${renderRepeatRepairGateCard(w, Boolean(state.readOnly || state.historyBrowsingMode), "detail")}
     <nav class="top-nav">${tab("chat", "conversation")}${tab("trace", "trace")}${tab("config", "configDiff")}</nav>
     ${state.detailViewMode === "config" ? config : state.detailViewMode === "trace" ? renderTraceView(state, detail) : `
       ${renderChatView(state, w, detail, snap)}

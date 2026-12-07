@@ -2462,3 +2462,273 @@ it("wires multi-seat development plans through model MCP, app MCP, and the prote
     db.close();
   }
 });
+
+it("enforces and recovers repeat-repair gate across Antigravity MCP, Codex MCP, and workbench HTTP /api/board", async () => {
+  const dataDir = makeTempDir("poly-mcp-repeat-gate-");
+  const repo = makeTempDir("poly-mcp-repeat-repo-");
+  await runGit(repo, ["init", "-b", "main"]);
+  await runGit(repo, ["config", "user.name", "Poly Test"]);
+  await runGit(repo, ["config", "user.email", "poly@example.com"]);
+  fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+  await runGit(repo, ["add", "-A"]);
+  await runGit(repo, ["commit", "-m", "init"]);
+
+  const cfgPath = path.join(dataDir, "backends.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({}));
+  const db = new PolySwarmDB(dataDir);
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(cfgPath) });
+  const registry = (engine as unknown as {
+    registry: { adapters: Map<string, unknown> };
+  }).registry;
+  const authorCalls: Array<{ prompt: string }> = [];
+  const makeFake = (id: "codex" | "cursor", onTurn: (prompt: string) => Promise<string>) => ({
+    id,
+    capabilities: {
+      supportsAcp: false, cliSupportsAcp: false, activeProtocol: "headless_cli",
+      supportsHeadless: true, supportsResume: true, supportsExactUsage: true,
+      supportsStrictReadonly: true, defaultBinaryCandidates: ["fake"], versionArgs: ["--version"],
+    },
+    buildCommand: () => ({ args: [] }),
+    checkHealth: async () => ({
+      backend: id, installed: 1, binary_path: "/bin/fake", version: "1.0",
+      supports_acp: 0, cli_supports_acp: 0, active_protocol: "headless_cli",
+      supports_headless: 1, supports_resume: 1, supports_exact_usage: 1,
+      supports_strict_readonly: 1, installed_version: "1.0", last_checked_at: Date.now(), detail: "ok",
+    }),
+    runTurn: async (input: { prompt: string; model?: string }) => ({
+      ok: true,
+      outputText: await onTurn(input.prompt),
+      sessionId: `sess-${id}`,
+      actualModel: input.model ?? id,
+      errorKind: "none",
+      usage: { accuracy: "exact", input_tokens: 10, output_tokens: 10, total_tokens: 20, cost_usd: null },
+      durationMs: 5,
+      toolCallsCount: 1,
+      exitCode: 0,
+    }),
+  });
+  let reviewCalls = 0;
+  registry.adapters.set("codex", makeFake("codex", async (prompt) => {
+    authorCalls.push({ prompt });
+    return "[update] working";
+  }));
+  registry.adapters.set("cursor", makeFake("cursor", async (prompt) => {
+    reviewCalls += 1;
+    const sha = prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+    return `[review_fail] commit: ${sha}\nFinding-ID: MCP-REPEAT-01`;
+  }));
+
+  const server = startDashboardHttpServer(engine, 0);
+  await once(server, "listening");
+  const port = (server.address() as AddressInfo).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const agyMcp = createPolySwarmMcpServer(engine, (id) => `${origin}/?swarm_id=${id ?? ""}`, false);
+  const codexMcp = createPolySwarmMcpServer(engine, (id) => `${origin}/codex?swarm_id=${id ?? ""}`, true);
+  type RegisteredTools = Record<string, {
+    inputSchema?: { parse: (val: unknown) => Record<string, unknown> };
+    handler: (args: Record<string, unknown>, extra: unknown) => Promise<{
+      isError?: boolean;
+      content: Array<{ text?: string }>;
+      structuredContent?: Record<string, unknown>;
+    }>;
+  }>;
+  const agyTools = (agyMcp as unknown as { _registeredTools: RegisteredTools })._registeredTools;
+  const codexTools = (codexMcp as unknown as { _registeredTools: RegisteredTools })._registeredTools;
+  const callTool = async (tools: RegisteredTools, name: string, args: Record<string, unknown>) => {
+    const tool = tools[name]!;
+    const parsed = tool.inputSchema ? tool.inputSchema.parse(args) : args;
+    return tool.handler(parsed, {});
+  };
+
+  try {
+    const swarm = await engine.createSwarm({ title: "Dual Host Repeat Gate", repo_root: repo, base_branch: "main" });
+    const { worker: author } = await engine.addWorker({
+      swarm_id: swarm.id, name: "dev", backend: "codex", model: "gpt-5",
+      role: "author", workspace_mode: "share", brief: "Implement fix.",
+    });
+    while (authorCalls.length < 1 || db.getWorker(swarm.id, "dev")?.state !== "waiting") {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await engine.addWorker({
+      swarm_id: swarm.id, name: "rev", backend: "cursor", model: "gemini-2.5-pro",
+      role: "verifier", review_of: "dev", brief: "Review.",
+    });
+
+    const commitAuthor = async (file: string, content: string, msg: string) => {
+      fs.writeFileSync(path.join(author.workspace_path, file), content, "utf8");
+      await runGit(author.workspace_path, ["add", "-A"]);
+      await runGit(author.workspace_path, ["commit", "-m", msg]);
+      return (await runGit(author.workspace_path, ["rev-parse", "HEAD"])).stdout.trim().toLowerCase();
+    };
+
+    const c1 = await commitAuthor("mcp.ts", "export const r = 1;\n", "c1");
+    await engine.postMessage({ swarm_id: swarm.id, sender: "dev", tag: "done", text: `[done] ${c1}` });
+    while (
+      reviewCalls < 1 ||
+      db.getOpenDeliverable(author.id)?.state !== "changes_requested" ||
+      authorCalls.length < 2 ||
+      db.getWorker(swarm.id, "dev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "dev") ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const c2 = await commitAuthor("mcp.ts", "export const r = 2;\n", "c2");
+    await engine.postMessage({ swarm_id: swarm.id, sender: "dev", tag: "done", text: `[done] ${c2}` });
+    while (
+      reviewCalls < 2 ||
+      !db.listBlackboardMessages(swarm.id).some((m) => m.tag === "stall") ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    let snap = await engine.getModelSnapshot(swarm.id);
+    while (snap.workers.find((w) => w.name === "dev")?.repeat_repair_gate?.stall_seq == null) {
+      await new Promise((r) => setTimeout(r, 20));
+      snap = await engine.getModelSnapshot(swarm.id);
+    }
+    const callsAfterGate = authorCalls.length;
+    assert.equal(callsAfterGate, 2);
+
+    // Status exposes repeat_gate on both hosts.
+    const statusRes = await callTool(codexTools, "poly_swarm", { action: "status", swarm_id: swarm.id });
+    assert.match(statusRes.content[0]?.text ?? "", /repeat_gate=paused\(/);
+
+    const gate = snap.workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    assert.equal(gate?.status, "paused");
+    assert.equal(gate?.source_oid, c2);
+    const verdictSeq = gate!.verdict_seq;
+
+    // 1. Ordinary brief via Antigravity MCP is blocked from waking; message persists.
+    const ordinaryMcp = await callTool(agyTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        objective: "Try fixing again.",
+        deliverable: "Clean commit.",
+      },
+    });
+    assert.notEqual(ordinaryMcp.isError, true);
+    assert.deepEqual(ordinaryMcp.structuredContent?.woken, []);
+    assert.equal(authorCalls.length, callsAfterGate);
+
+    // 2. Incomplete repair brief via workbench HTTP /api/board is persisted and blocked from waking.
+    const incompleteHttp = await fetch(`${origin}/api/board`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        swarm_id: swarm.id,
+        text: "incomplete recovery",
+        repair_recovery: {
+          recipient: "dev",
+          target_sha: c2,
+          verdict_seq: verdictSeq,
+          finding_id: "MCP-REPEAT-01",
+        },
+      }),
+    });
+    assert.equal(incompleteHttp.status, 200);
+    const incompleteBody = await incompleteHttp.json() as { woken: string[]; repair_dispatch?: Array<{ status: string; reason: string }> };
+    assert.deepEqual(incompleteBody.woken, []);
+    assert.equal(incompleteBody.repair_dispatch?.[0]?.status, "blocked");
+    assert.equal(authorCalls.length, callsAfterGate);
+
+    // 3. Complete bound repair brief via Codex MCP wakes author ONCE; workbench app_board_post duplicate cannot wake again.
+    const boundCodex = await callTool(codexTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        target_sha: c2,
+        verdict_seq: verdictSeq,
+        finding_id: "MCP-REPEAT-01",
+        violated_rule: "Preserve MCP boundary contract.",
+        blocked_counterexample: "Ordinary brief wakes gated author.",
+        preserved_positive_case: "First rejection and peer wake remain unchanged.",
+        reverification: "Run MCP regression suite and resubmit clean commit.",
+      },
+    });
+    assert.notEqual(boundCodex.isError, true);
+    assert.deepEqual(boundCodex.structuredContent?.woken, ["dev"]);
+    while (
+      authorCalls.length < callsAfterGate + 1 ||
+      db.getWorker(swarm.id, "dev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "dev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const replayApp = await callTool(agyTools, "app_board_post", {
+      swarm_id: swarm.id,
+      text: "",
+      repair_recovery: {
+        recipient: "dev",
+        target_sha: c2,
+        verdict_seq: verdictSeq,
+        finding_id: "MCP-REPEAT-01",
+        violated_rule: "Preserve MCP boundary contract.",
+        blocked_counterexample: "Ordinary brief wakes gated author.",
+        preserved_positive_case: "First rejection and peer wake remain unchanged.",
+        reverification: "Run MCP regression suite and resubmit clean commit.",
+      },
+    });
+    assert.notEqual(replayApp.isError, true);
+    assert.deepEqual(replayApp.structuredContent?.woken, []);
+    assert.equal(authorCalls.length, callsAfterGate + 1);
+
+    // Also confirm app_board_post works as primary recovery path on HTTP after resetting gate via c3!
+    const c3 = await commitAuthor("mcp.ts", "export const r = 3;\n", "c3");
+    await engine.postMessage({ swarm_id: swarm.id, sender: "dev", tag: "done", text: `[done] ${c3}` });
+    while (
+      reviewCalls < 3 ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    let c3Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    while (c3Gate?.source_oid !== c3 || c3Gate?.status !== "paused" || c3Gate?.stall_seq == null) {
+      await new Promise((r) => setTimeout(r, 20));
+      c3Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    }
+    assert.equal(c3Gate?.status, "paused");
+    assert.equal(c3Gate?.source_oid, c3);
+    const httpRecovery = await fetch(`${origin}/api/board`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        swarm_id: swarm.id,
+        text: "",
+        repair_recovery: {
+          recipient: "dev",
+          target_sha: c3,
+          verdict_seq: c3Gate!.verdict_seq,
+          finding_id: "MCP-REPEAT-01",
+          violated_rule: "Preserve HTTP recovery path.",
+          blocked_counterexample: "Stale c2 fails.",
+          preserved_positive_case: "Current c3 verdict succeeds once.",
+          reverification: "Verify clean c4 pass.",
+        },
+      }),
+    });
+    assert.equal(httpRecovery.status, 200);
+    const httpBody = await httpRecovery.json() as { woken: string[]; repair_dispatch?: Array<{ status: string }> };
+    assert.deepEqual(httpBody.woken, ["dev"]);
+    assert.equal(httpBody.repair_dispatch?.[0]?.status, "scheduled");
+    while (
+      authorCalls.length < callsAfterGate + 2 ||
+      db.getWorker(swarm.id, "dev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "dev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await agyMcp.close();
+    await codexMcp.close();
+    engine.shutdown();
+    db.close();
+  }
+});
