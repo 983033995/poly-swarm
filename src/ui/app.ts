@@ -57,6 +57,10 @@ import {
   type TeamWorkflowDefaultsData,
 } from "./views_deliverable_workflow.js";
 import {
+  newDevelopmentPlan, renderDevelopmentPlan,
+  type DevelopmentPlanDraft, type DevelopmentPlanReceipt, type DevelopmentReviewPlan,
+} from "./development_plan.js";
+import {
   BACKEND_COLORS,
   renderBrandLogoSvg,
   renderChatIdentityAvatar,
@@ -236,6 +240,17 @@ interface UiState {
   deliverableWorkflowError: string | null;
   deliverableWorkflowAssignees: Record<string, string>;
   deliverableWorkflowReturnReason: string;
+  developmentPlanDraft: DevelopmentPlanDraft | null;
+  developmentPlanReceipt: DevelopmentPlanReceipt | null;
+  developmentPlanLoading: boolean;
+  developmentPlanBusy: boolean;
+  developmentPlanDirty: boolean;
+  developmentPlanError: string | null;
+  developmentPlanPreviewId: string | null;
+  developmentPlanEvidence: string;
+  developmentPlanRequestId: string;
+  developmentPlanLoadedFor: string | null;
+  developmentPlanMode: "legacy" | "multi";
   teamWorkflowView: "technical" | "deliverables";
   teamWorkflowDefaultsTeamId: string | null;
   teamWorkflowDefaultsWorkflowId: TeamWorkflowPresetId;
@@ -370,6 +385,17 @@ const state: UiState = {
   deliverableWorkflowError: null,
   deliverableWorkflowAssignees: {},
   deliverableWorkflowReturnReason: "",
+  developmentPlanDraft: null,
+  developmentPlanReceipt: null,
+  developmentPlanLoading: false,
+  developmentPlanBusy: false,
+  developmentPlanDirty: false,
+  developmentPlanError: null,
+  developmentPlanPreviewId: null,
+  developmentPlanEvidence: "",
+  developmentPlanRequestId: crypto.randomUUID(),
+  developmentPlanLoadedFor: null,
+  developmentPlanMode: "legacy",
   teamWorkflowView: "technical",
   teamWorkflowDefaultsTeamId: null,
   teamWorkflowDefaultsWorkflowId: "analysis_research",
@@ -2448,6 +2474,238 @@ async function loadDeliverableWorkflow(): Promise<void> {
   }
 }
 
+function developmentPlanContextKey(conversationId: string, swarmId: string | null | undefined): string {
+  return `${conversationId}:${swarmId ?? "no-swarm"}`;
+}
+
+function developmentPlanConversationId(): string | null {
+  const snap = state.snapshot;
+  return snap?.active_conversation_id || state.conversationId || null;
+}
+
+function developmentPlanInitialDraft(): DevelopmentPlanDraft {
+  const snap = state.snapshot;
+  const route = state.deliverableWorkflow?.route;
+  const goal = snap?.plan?.goal.line?.trim() || route?.reason || route?.deliverable || "";
+  const acceptance = route?.deliverable?.trim()
+    ? [route.deliverable.trim()]
+    : [tr("完成隔离实现、测试与独立审校。", "Complete isolated implementation, tests, and independent review.")];
+  return newDevelopmentPlan(
+    snap?.swarm?.title?.trim() || tr("本次研发需求", "Software request"),
+    goal,
+    acceptance,
+  );
+}
+
+async function callDevelopmentPlan(
+  op: "preview" | "start" | "status" | "advance" | "verify" | "confirm",
+  extra: Record<string, unknown> = {},
+): Promise<DevelopmentPlanReceipt> {
+  const snap = state.snapshot;
+  const conversationId = developmentPlanConversationId();
+  if (!snap || !conversationId) throw new Error(tr("找不到当前会话，无法读取研发分工。", "The current conversation is unavailable."));
+  const swarmId = state.developmentPlanReceipt?.swarm_id || snap.swarm?.id;
+  const payload: Record<string, unknown> = {
+    op,
+    conversation_id: conversationId,
+    ...(swarmId ? { swarm_id: swarmId } : {}),
+    ...(op !== "status" && state.developmentPlanReceipt?.run_id ? { run_id: state.developmentPlanReceipt.run_id } : {}),
+    ...extra,
+  };
+  const body = op === "preview" || op === "status"
+    ? payload
+    : { ...payload, action_token: snap.ui_action_token };
+  return callBackendTool<DevelopmentPlanReceipt>(
+    "app_development_plan",
+    payload,
+    { method: "POST", url: "/api/development-plan", body },
+  );
+}
+
+async function loadDevelopmentPlanStatus(initializeDraft = false): Promise<void> {
+  const conversationId = developmentPlanConversationId();
+  const snap = state.snapshot;
+  if (!conversationId || !snap) return;
+  const key = developmentPlanContextKey(conversationId, snap.swarm?.id);
+  if (initializeDraft && !state.developmentPlanDraft && !state.developmentPlanReceipt) {
+    state.developmentPlanDraft = developmentPlanInitialDraft();
+    state.developmentPlanDirty = false;
+    state.developmentPlanRequestId = crypto.randomUUID();
+    state.developmentPlanPreviewId = null;
+  }
+  if (state.developmentPlanLoading) return;
+  if (state.developmentPlanLoadedFor === key) {
+    return;
+  }
+  state.developmentPlanLoading = true;
+  state.developmentPlanError = null;
+  render();
+  try {
+    const receipt = await callDevelopmentPlan("status");
+    if (developmentPlanConversationId() !== conversationId || state.snapshot?.swarm?.id !== snap.swarm?.id) return;
+    state.developmentPlanLoadedFor = key;
+    state.developmentPlanReceipt = receipt.state === "idle" ? null : receipt;
+    if (receipt.run_id) {
+      state.developmentPlanMode = "multi";
+      state.developmentPlanDraft = null;
+      state.developmentPlanDirty = false;
+      state.developmentPlanPreviewId = null;
+    }
+  } catch (err) {
+    if (developmentPlanConversationId() === conversationId) {
+      state.developmentPlanError = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    if (developmentPlanConversationId() === conversationId) {
+      state.developmentPlanLoading = false;
+      render();
+    }
+  }
+}
+
+function developmentPlanPayload(draft: DevelopmentPlanDraft): Record<string, unknown> {
+  return {
+    title: draft.title.trim(),
+    goal: draft.goal.trim(),
+    acceptance: draft.acceptance.map((item) => item.trim()).filter(Boolean),
+    tasks: draft.tasks.map((task) => ({
+      id: task.id,
+      title: task.title.trim(),
+      objective: task.objective.trim(),
+      paths: task.paths.map((item) => item.trim()).filter(Boolean),
+      depends_on: [...task.depends_on],
+      author_staff_id: task.author_staff_id,
+      reviews: task.reviews.map((review) => ({
+        id: review.id,
+        staff_id: review.staff_id,
+        ...(review.scope.trim() ? { scope: review.scope.trim() } : {}),
+        required: review.required,
+      })),
+    })),
+    integration_reviews: draft.integration_reviews.map((review) => ({
+      id: review.id,
+      staff_id: review.staff_id,
+      ...(review.scope.trim() ? { scope: review.scope.trim() } : {}),
+      required: review.required,
+    })),
+  };
+}
+
+function updateDevelopmentPlanDraftInput(input: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): void {
+  if (input.dataset.devPlanReplacementReview) return;
+  const draft = state.developmentPlanDraft;
+  if (!draft || isReadOnly() || state.historyBrowsingMode || state.developmentPlanBusy || !input.dataset.devPlanField) return;
+  const next = structuredClone(draft);
+  const field = input.dataset.devPlanField;
+  const value = input instanceof HTMLSelectElement && input.multiple
+    ? Array.from(input.selectedOptions).map((option) => option.value)
+    : input instanceof HTMLInputElement && input.type === "checkbox" ? input.checked : input.value;
+  if (field === "title" || field === "goal") {
+    next[field] = String(value);
+  } else if (field === "acceptance") {
+    next.acceptance = String(value).split("\n").map((line) => line.trim()).filter(Boolean);
+  } else if (field.startsWith("task-") && input.dataset.index) {
+    const task = next.tasks.find((item) => item.id === input.dataset.index);
+    if (!task) return;
+    if (field === "task-title") task.title = String(value);
+    else if (field === "task-objective") task.objective = String(value);
+    else if (field === "task-paths") task.paths = String(value).split("\n").map((line) => line.trim()).filter(Boolean);
+    else if (field === "task-author") task.author_staff_id = String(value);
+    else if (field === "task-deps") task.depends_on = value as string[];
+  } else if (field === "review-staff" || field === "review-scope" || field === "review-required") {
+    const [kind, taskId, reviewId] = (input.dataset.index ?? "").split(":");
+    const reviews = kind === "integration"
+      ? next.integration_reviews
+      : next.tasks.find((task) => task.id === taskId)?.reviews;
+    const review = reviews?.find((item) => item.id === reviewId);
+    if (!review) return;
+    if (field === "review-staff") review.staff_id = String(value);
+    else if (field === "review-scope") review.scope = String(value);
+    else review.required = Boolean(value);
+  } else return;
+  state.developmentPlanDraft = next;
+  state.developmentPlanDirty = true;
+  state.developmentPlanPreviewId = null;
+  state.developmentPlanReceipt = null;
+  state.developmentPlanRequestId = crypto.randomUUID();
+  state.developmentPlanError = null;
+  render();
+}
+
+function mutateDevelopmentPlan(mutator: (draft: DevelopmentPlanDraft) => void): void {
+  const current = state.developmentPlanDraft;
+  if (!current || isReadOnly() || state.historyBrowsingMode || state.developmentPlanBusy) return;
+  const draft = structuredClone(current);
+  mutator(draft);
+  state.developmentPlanDraft = draft;
+  state.developmentPlanDirty = true;
+  state.developmentPlanPreviewId = null;
+  state.developmentPlanReceipt = null;
+  state.developmentPlanRequestId = crypto.randomUUID();
+  state.developmentPlanError = null;
+  render();
+}
+
+function requiredDevelopmentReviewsPassed(receipt: DevelopmentPlanReceipt | null): boolean {
+  const reviews = [
+    ...(receipt?.tasks ?? []).flatMap((task) => task.reviews),
+    ...(receipt?.integration_reviews ?? []),
+  ];
+  return reviews.filter((review) => review.required).every((review) => review.state === "passed");
+}
+
+async function runDevelopmentPlanAction(
+  op: "preview" | "start" | "advance" | "verify" | "confirm",
+  extra: Record<string, unknown> = {},
+): Promise<void> {
+  if (state.developmentPlanBusy) return;
+  const draft = state.developmentPlanDraft;
+  if ((op === "preview" || op === "start") && !draft) return;
+  if (op === "start" && (!state.developmentPlanPreviewId || state.developmentPlanDirty)) return;
+  const expectedSha = state.developmentPlanReceipt?.candidate_sha ?? undefined;
+  if (op === "verify" && (!expectedSha || !state.developmentPlanEvidence.trim() || !requiredDevelopmentReviewsPassed(state.developmentPlanReceipt))) return;
+  if (op === "confirm") {
+    if (!expectedSha || !state.developmentPlanReceipt?.verified || state.developmentPlanReceipt.state !== "ready" ||
+        !requiredDevelopmentReviewsPassed(state.developmentPlanReceipt)) return;
+    if (!window.confirm(tr(`确认将已验收的 SHA ${expectedSha} 合入目标分支？`, `Confirm merging verified SHA ${expectedSha} to the target branch?`))) return;
+  }
+
+  state.developmentPlanBusy = true;
+  state.developmentPlanError = null;
+  render();
+  try {
+    const details: Record<string, unknown> = { ...extra };
+    if (op === "preview") details.plan = developmentPlanPayload(draft!);
+    if (op === "start") {
+      details.plan = developmentPlanPayload(draft!);
+      details.preview_id = state.developmentPlanPreviewId;
+      details.request_id = state.developmentPlanRequestId;
+    }
+    if ((op === "verify" || op === "confirm") && expectedSha) details.expected_sha = expectedSha;
+    if (op === "verify") details.evidence = state.developmentPlanEvidence.trim();
+    const receipt = await callDevelopmentPlan(op, details);
+    state.developmentPlanReceipt = receipt;
+    if (op === "preview") {
+      state.developmentPlanPreviewId = receipt.preview_id ?? null;
+      state.developmentPlanDirty = false;
+    } else if (op === "start") {
+      state.developmentPlanMode = "multi";
+      state.developmentPlanPreviewId = null;
+      state.developmentPlanDirty = false;
+      const conversationId = developmentPlanConversationId();
+      if (conversationId) state.developmentPlanLoadedFor = developmentPlanContextKey(conversationId, receipt.swarm_id);
+      state.developmentPlanDraft = null;
+    }
+  } catch (err) {
+    state.developmentPlanError = err instanceof Error ? err.message : String(err);
+    if (op === "preview" || op === "start") state.developmentPlanPreviewId = null;
+  } finally {
+    state.developmentPlanBusy = false;
+    render();
+  }
+  if (op === "start") await refreshDashboard(false, true).catch((err) => { state.developmentPlanError = String(err); render(); });
+}
+
 async function refreshDeliverableWorkflowRun(): Promise<void> {
   const swarmId = state.snapshot?.swarm?.id;
   if (currentSurface() !== "workbench" || state.activeTab !== "graph" || state.flowSection !== "workflow" ||
@@ -2811,7 +3069,49 @@ function renderBoard(snap: DashboardSnapshot): string {
 }
 
 function renderTaskWorkflow(): string {
-  return renderDeliverableWorkflowPanel({
+  const snap = state.snapshot;
+  const route = state.deliverableWorkflow?.route;
+  const isTechnicalRequest = route?.workflow_id === "reviewed_change";
+  const hasDevelopmentRun = Boolean(state.developmentPlanReceipt?.run_id);
+  const hasGitWorkspace = Boolean(snap?.swarm?.repo_root || state.repoRoot);
+  const isKnownNonDevelopmentRoute = Boolean(route && route.workflow_id !== "reviewed_change");
+  const canOfferMultiSeatPlan = Boolean(!isKnownNonDevelopmentRoute && hasGitWorkspace && developmentPlanConversationId());
+  if ((state.developmentPlanMode === "multi" && (!isKnownNonDevelopmentRoute || hasDevelopmentRun)) || hasDevelopmentRun) {
+    const profile = snap ? effectiveTeamFlowProfile(snap) : null;
+    const config = profile?.enabled && profile ? profile.modes[profile.active_mode] : null;
+    const priorityIds = (slots: TeamFlowSlotRef[] | undefined): string[] => {
+      if (!slots || !snap?.staff_roster) return [];
+      const ids: string[] = [];
+      for (const slot of slots) {
+        const matches = slot.staff_id
+          ? snap.staff_roster.filter((member) => member.id === slot.staff_id)
+          : snap.staff_roster.filter((member) => member.backend === slot.backend && (!slot.company_id || member.company_id === slot.company_id));
+        for (const member of matches) if (!ids.includes(member.id)) ids.push(member.id);
+      }
+      return ids;
+    };
+    const returnToExisting = !hasDevelopmentRun ? `<button type="button" class="btn dwf-secondary-action" data-action="dev-plan-use-legacy" ${isReadOnly() || state.historyBrowsingMode ? "disabled" : ""}>${tr("返回现有技术协作流程", "Return to existing technical workflow")}</button>` : "";
+    const routeContext = route ? `<section class="dev-plan-route-context"><strong>${isTechnicalRequest ? tr("本次需求已判定为研发变更", "This request is classified as a software change") : tr("当前需求流程", "Current request workflow")}</strong><p>${tr("判断依据", "Reason")}: ${esc(route.reason)}</p><p>${tr("预期交付", "Expected deliverable")}: ${esc(route.deliverable)}</p></section>`
+      : `<section class="dev-plan-route-context"><strong>${tr("本次研发分工", "Development plan for this request")}</strong><p>${tr("当前尚无已确定的分析、写作或视频流程；请根据本次需求目标填写研发分工。", "No research, writing, or video workflow has been selected. Describe the software request and assign its development tasks.")}</p></section>`;
+    return `<div class="dev-plan-workflow">${routeContext}<div class="dev-plan-mode-toolbar">${returnToExisting}</div>${renderDevelopmentPlan({
+      draft: state.developmentPlanDraft,
+      receipt: state.developmentPlanReceipt,
+      staff: snap?.staff_roster ?? [],
+      loading: state.developmentPlanLoading,
+      busy: state.developmentPlanBusy,
+      dirty: state.developmentPlanDirty,
+      readOnly: isReadOnly() || state.historyBrowsingMode,
+      error: state.developmentPlanError,
+      requestId: state.developmentPlanRequestId,
+      previewId: state.developmentPlanPreviewId,
+      evidence: state.developmentPlanEvidence,
+      routeTitle: route?.deliverable,
+      authorPriorityIds: priorityIds(config?.execute_slots),
+      reviewerPriorityIds: priorityIds(config?.review_slots),
+    })}</div>`;
+  }
+
+  const existingWorkflow = renderDeliverableWorkflowPanel({
     data: state.deliverableWorkflow,
     open: state.deliverableWorkflowOpen,
     loading: state.deliverableWorkflowLoading,
@@ -2826,6 +3126,13 @@ function renderTaskWorkflow(): string {
     contextOpen: state.deliverableWorkflowContextOpen,
     route: state.deliverableWorkflow?.route,
   });
+  const multiSeatEntry = canOfferMultiSeatPlan ? `<section class="panel-card dev-plan-entry" aria-labelledby="dev-plan-entry-title">
+    <header><div><h3 id="dev-plan-entry-title">${tr("本次需求可配置多人研发分工", "Configure multiple development seats")}</h3>
+      <p class="muted">${tr("要求必须包含 Git 工作区。有 Git 工作区且未确定为调研、文章或视频流程时，可按本次需求拆分执行项并分别指定执行员工和审核员。团队架构中的常设席位仅用于候选排序，不会被改写。", "Requires a Git workspace. While the request is not routed to research, article, or video work, split it into execution tasks and assign executors and reviewers. Standing Team Architecture seats only affect candidate order; they are not changed.")}</p></div>
+      <button type="button" class="btn btn-primary" data-action="dev-plan-open" ${isReadOnly() || state.historyBrowsingMode ? "disabled" : ""}>${tr("配置多人执行与审核", "Configure multiple executors and reviewers")}</button>
+    </header>
+  </section>` : "";
+  return `${existingWorkflow}${multiSeatEntry}`;
 }
 
 function renderFlow(snap: DashboardSnapshot): string {
@@ -3491,6 +3798,7 @@ function render(boardJumpSeq?: number): void {
   const scroll = captureScrollPositions();
   const sameSwarm = root.dataset.renderedSwarm === (snap.swarm?.id ?? "");
   if (!sameSwarm) {
+    const planSwitchedToItsRun = Boolean(state.developmentPlanReceipt?.run_id && state.developmentPlanReceipt.run_id === snap.swarm?.id);
     state.deliverableWorkflow = null;
     state.deliverableWorkflowOpen = false;
     state.deliverableWorkflowLoading = false;
@@ -3501,6 +3809,23 @@ function render(boardJumpSeq?: number): void {
     state.deliverableWorkflowReturnReason = "";
     state.deliverableWorkflowContextOpen = false;
     state.deliverableWorkflowSelectedStep = null;
+    if (planSwitchedToItsRun) {
+      const conversationId = snap.active_conversation_id || state.conversationId;
+      if (conversationId) state.developmentPlanLoadedFor = developmentPlanContextKey(conversationId, snap.swarm?.id);
+      state.developmentPlanMode = "multi";
+    } else {
+      state.developmentPlanDraft = null;
+      state.developmentPlanReceipt = null;
+      state.developmentPlanLoading = false;
+      state.developmentPlanBusy = false;
+      state.developmentPlanDirty = false;
+      state.developmentPlanError = null;
+      state.developmentPlanPreviewId = null;
+      state.developmentPlanEvidence = "";
+      state.developmentPlanRequestId = crypto.randomUUID();
+      state.developmentPlanLoadedFor = null;
+      state.developmentPlanMode = "legacy";
+    }
   }
   const sameEmployee = sameSwarm && root.dataset.renderedWorker === state.selectedWorkerName;
   const sameEmployeeView = sameEmployee && root.dataset.renderedDetailMode === state.detailViewMode;
@@ -4420,6 +4745,19 @@ function bindDomEvents(): void {
     input.addEventListener("input", handle);
     input.addEventListener("change", handle);
   });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-dev-plan-field]").forEach((input) => {
+    if (input.dataset.devPlanReplacementReview) return;
+    const handle = () => updateDevelopmentPlanDraftInput(input);
+    input.addEventListener("input", handle);
+    input.addEventListener("change", handle);
+  });
+  document.querySelectorAll<HTMLTextAreaElement>("[data-dev-plan-evidence]").forEach((input) => {
+    input.addEventListener("input", () => {
+      state.developmentPlanEvidence = input.value;
+      const button = document.querySelector<HTMLButtonElement>('[data-action="dev-plan-verify"]');
+      if (button) button.disabled = state.developmentPlanBusy || isReadOnly() || !input.value.trim();
+    });
+  });
   for (const [formId, inputId, callback] of [
     ["team-new-wave-form", "team-wave-title", (id: string, name: string) => manageTeam("new_wave", id, undefined, name)],
     ["team-rename-form", "team-name-input", renameCurrentTeam],
@@ -4850,6 +5188,101 @@ function bindDomEvents(): void {
       if (action === "copy-first-dispatch-preview") { await copyText(firstDispatchPreviewPrompt()); return; }
       const worker = btn.dataset.worker;
       const swarmId = state.snapshot?.swarm?.id;
+
+      if (action === "dev-plan-open") {
+        state.developmentPlanMode = "multi";
+        const conversationId = developmentPlanConversationId();
+        const key = conversationId ? developmentPlanContextKey(conversationId, state.snapshot?.swarm?.id) : null;
+        if (!key || state.developmentPlanLoadedFor !== key || (!state.developmentPlanDraft && !state.developmentPlanReceipt)) {
+          void loadDevelopmentPlanStatus(true);
+        }
+        render();
+        return;
+      }
+      if (action === "dev-plan-use-legacy") {
+        if (state.developmentPlanReceipt?.run_id) return;
+        if ((state.developmentPlanDirty || state.developmentPlanPreviewId) && !window.confirm(tr(
+          "返回现有技术协作流程会丢弃当前未启动的多人分工及预览。继续吗？",
+          "Returning to the existing workflow discards this unstarted multi-seat plan and preview. Continue?",
+        ))) return;
+        state.developmentPlanMode = "legacy";
+        state.developmentPlanDraft = null;
+        state.developmentPlanReceipt = null;
+        state.developmentPlanDirty = false;
+        state.developmentPlanPreviewId = null;
+        state.developmentPlanError = null;
+        state.developmentPlanRequestId = crypto.randomUUID();
+        render();
+        return;
+      }
+      if (action === "dev-plan-add-task") {
+        mutateDevelopmentPlan((draft) => {
+          if (draft.tasks.length >= 6) return;
+          draft.tasks.push({
+            id: crypto.randomUUID().replaceAll("-", "").slice(0, 18), title: "", objective: "", paths: [], depends_on: [],
+            author_staff_id: "", reviews: [{ id: crypto.randomUUID().replaceAll("-", "").slice(0, 18), staff_id: "", scope: "functional", required: true }],
+          });
+        });
+        return;
+      }
+      if (action === "dev-plan-remove-task" && btn.dataset.task) {
+        mutateDevelopmentPlan((draft) => {
+          if (draft.tasks.length <= 1) return;
+          draft.tasks = draft.tasks.filter((task) => task.id !== btn.dataset.task);
+          for (const task of draft.tasks) task.depends_on = task.depends_on.filter((dependency) => dependency !== btn.dataset.task);
+        });
+        return;
+      }
+      if (action === "dev-plan-add-review") {
+        const kind = btn.dataset.kind;
+        const taskId = btn.dataset.task;
+        mutateDevelopmentPlan((draft) => {
+          const review: DevelopmentReviewPlan = {
+            id: crypto.randomUUID().replaceAll("-", "").slice(0, 18), staff_id: "", scope: kind === "integration" ? "integration" : "functional", required: true,
+          };
+          if (kind === "integration") {
+            if (draft.integration_reviews.length < 4) draft.integration_reviews.push(review);
+          } else {
+            const task = draft.tasks.find((item) => item.id === taskId);
+            if (task && task.reviews.length < 4) task.reviews.push(review);
+          }
+        });
+        return;
+      }
+      if (action === "dev-plan-remove-review" && btn.dataset.review) {
+        const kind = btn.dataset.kind;
+        const taskId = btn.dataset.index;
+        mutateDevelopmentPlan((draft) => {
+          if (kind === "integration") draft.integration_reviews = draft.integration_reviews.filter((review) => review.id !== btn.dataset.review);
+          else {
+            const task = draft.tasks.find((item) => item.id === taskId);
+            if (task) task.reviews = task.reviews.filter((review) => review.id !== btn.dataset.review);
+          }
+        });
+        return;
+      }
+      if (action === "dev-plan-preview") { await runDevelopmentPlanAction("preview"); return; }
+      if (action === "dev-plan-start") { await runDevelopmentPlanAction("start"); return; }
+      if (action === "dev-plan-refresh") { await loadDevelopmentPlanStatus(false); return; }
+      if (action === "dev-plan-advance") {
+        await runDevelopmentPlanAction("advance", { ...(btn.dataset.task ? { task_id: btn.dataset.task } : {}) });
+        return;
+      }
+      if (action === "dev-plan-advance-review" && btn.dataset.review) {
+        const reviewId = btn.dataset.review;
+        const select = Array.from(document.querySelectorAll<HTMLSelectElement>("[data-dev-plan-replacement-review]"))
+          .find((item) => item.dataset.devPlanReplacementReview === reviewId);
+        const reviewTask = state.developmentPlanReceipt?.tasks?.find((task) => task.reviews.some((review) => review.id === reviewId));
+        const replacementId = select?.value || reviewTask?.reviews.find((review) => review.id === reviewId)?.staff_id;
+        await runDevelopmentPlanAction("advance", {
+          review_id: reviewId,
+          ...(reviewTask ? { task_id: reviewTask.id } : {}),
+          ...(replacementId ? { replacement_staff_id: replacementId } : {}),
+        });
+        return;
+      }
+      if (action === "dev-plan-verify") { await runDevelopmentPlanAction("verify"); return; }
+      if (action === "dev-plan-confirm") { await runDevelopmentPlanAction("confirm"); return; }
 
       if (action === "team-dwf-select-step" && btn.dataset.stepId) {
         state.teamWorkflowDefaultsSelectedStep = btn.dataset.stepId;
@@ -5554,6 +5987,9 @@ function bindDomEvents(): void {
         if (state.flowSection === "workflow") {
           state.deliverableWorkflowOpen = true;
           if (!state.deliverableWorkflow) void loadDeliverableWorkflow();
+          const conversationId = developmentPlanConversationId();
+          const key = conversationId ? developmentPlanContextKey(conversationId, state.snapshot?.swarm?.id) : null;
+          if (key && state.developmentPlanLoadedFor !== key) void loadDevelopmentPlanStatus(false);
         }
         render();
         return;

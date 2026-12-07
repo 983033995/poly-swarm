@@ -8911,3 +8911,45 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
   padding: 8px 10px; border: 1px solid var(--bd-1); border-radius: 8px;
   background: var(--bg-1); color: var(--tx-1); font: inherit; resize: vertical;
 }
+.dev-plan-workflow{display:grid;gap:12px}
+.dev-plan-entry{margin-top:12px}
+.dev-plan-entry>header{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.dev-plan-entry h3,.dev-plan-route-context p{margin:0}
+.dev-plan-entry .muted{margin:.45rem 0 0;max-width:76ch}
+.dev-plan-route-context{padding:12px 14px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-muted);display:grid;gap:6px}
+.dev-plan-mode-toolbar{display:flex;justify-content:flex-end}
+.dev-plan-panel{display:grid;gap:14px}
+.dev-plan-panel .section-head{align-items:flex-start}
+.dev-plan-route-context strong{color:var(--text-primary)}
+.dev-plan-editor,.dev-plan-run{display:grid;gap:14px}
+.dev-plan-section-head,.dev-plan-row-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.dev-plan-section-head{margin-top:6px}
+.dev-plan-section-head h3,.dev-plan-section-head h4,.dev-plan-row-head h3,.dev-plan-row-head h4{margin:0}
+.dev-plan-task-list,.dev-plan-receipt-list,.dev-plan-reviews{display:grid;gap:10px}
+.dev-plan-task-edit,.dev-plan-receipt-task,.dev-plan-integration-reviews,.dev-plan-action-box{padding:14px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-muted)}
+.dev-plan-task-edit{display:grid;gap:12px}
+.dev-plan-review-row{display:grid;grid-template-columns:minmax(180px,1.25fr) minmax(180px,1fr) auto auto;align-items:end;gap:10px;padding:10px;border:1px solid var(--border-subtle);border-radius:10px}
+.dev-plan-review-row label,.dev-plan-review-reassign label,.dev-plan-action-box label{display:grid;gap:6px}
+.dev-plan-review-row .dev-plan-check{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.dev-plan-review-row .dev-plan-check input{width:auto}
+.dev-plan-validation{margin:0;padding:10px 12px 10px 30px;border-radius:10px;color:var(--danger,#c43d4b);background:color-mix(in srgb,var(--danger,#c43d4b) 8%,transparent)}
+.dev-plan-preview-result,.dev-plan-success{padding:12px;border-radius:10px;background:color-mix(in srgb,var(--success,#25845d) 10%,transparent)}
+.dev-plan-preview-result ul{margin:.5rem 0;padding-left:20px}
+.dev-plan-preview-result small{display:block;margin-top:8px}
+.dev-plan-receipt-task{display:grid;gap:8px}
+.dev-plan-receipt-task .muted{margin:0;overflow-wrap:anywhere}
+.dev-plan-review-status{display:grid;gap:6px;padding:10px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--surface-base,transparent)}
+.dev-plan-review-meta{display:grid;gap:3px;min-width:0}
+.dev-plan-review-meta small{overflow-wrap:anywhere}
+.dev-plan-review-reassign{display:flex;align-items:end;gap:8px;flex-wrap:wrap}
+.dev-plan-review-reassign label{min-width:min(240px,100%)}
+.dev-plan-action-box{display:grid;gap:10px}
+.dev-plan-action-box p{margin:0;overflow-wrap:anywhere}
+.dev-plan-action-box textarea{width:100%;box-sizing:border-box}
+.dev-plan-integration-reviews h4{margin:0 0 10px}
+.dev-plan-success{margin:0;color:var(--success,#25845d)}
+@media(max-width:800px){
+  .dev-plan-entry>header{align-items:flex-start;flex-direction:column}
+  .dev-plan-review-row{grid-template-columns:1fr}
+  .dev-plan-section-head{align-items:flex-start}
+}

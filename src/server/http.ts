@@ -1,4 +1,5 @@
 import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
+import { developmentPlanAction } from "../core/development_plan.js";
 import { BusinessWorkflowConflict } from "../core/business_workflow.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -280,6 +281,17 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         const parsed = DELIVERABLE_REQUEST.safeParse(raw);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         sendJson(res, 200, await deliverableAction(engine, parsed.data));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/development-plan") {
+        assertUiOrigin(req, server);
+        const raw = await readJsonBody(req);
+        if (raw.op !== "preview" && raw.op !== "status") {
+          assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
+        }
+        const { action_token: _actionToken, ...request } = raw;
+        sendJson(res, 200, await developmentPlanAction(engine, request));
         return;
       }
 

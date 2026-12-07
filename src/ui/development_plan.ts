@@ -1,0 +1,304 @@
+import type { StaffRosterMember } from "../shared/types.js";
+import { getLanguage } from "./i18n.js";
+import { esc } from "./markdown.js";
+
+const tr = (zh: string, en: string) => getLanguage() === "en" ? en : zh;
+export interface DevelopmentReviewPlan {
+  id: string; staff_id: string; scope: string; required: boolean;
+}
+export interface DevelopmentTaskPlan {
+  id: string; title: string; objective: string; paths: string[]; depends_on: string[];
+  author_staff_id: string; reviews: DevelopmentReviewPlan[];
+}
+export interface DevelopmentPlanDraft {
+  title: string; goal: string; acceptance: string[];
+  tasks: DevelopmentTaskPlan[]; integration_reviews: DevelopmentReviewPlan[];
+}
+export interface DevelopmentReviewReceipt extends DevelopmentReviewPlan {
+  state: string; sha?: string | null; seat_name?: string | null; error?: string | null;
+}
+export interface DevelopmentTaskReceipt {
+  id: string; title: string; author_staff_id: string; author_name?: string | null;
+  state: string; sha?: string | null; error?: string | null; depends_on?: string[];
+  reviews: DevelopmentReviewReceipt[];
+}
+export interface DevelopmentPlanReceipt {
+  state: string; run_id?: string; swarm_id?: string; preview_id?: string; title?: string;
+  target_branch?: string; base_sha?: string; candidate_sha?: string | null; evidence?: string | null;
+  verified?: boolean; tasks?: DevelopmentTaskReceipt[];
+  integration_reviews?: DevelopmentReviewReceipt[]; error?: string | null;
+}
+export interface DevelopmentPlanOptions {
+  draft: DevelopmentPlanDraft | null; receipt: DevelopmentPlanReceipt | null;
+  staff: StaffRosterMember[]; loading: boolean; busy: boolean; dirty: boolean;
+  readOnly: boolean; error: string | null; requestId: string;
+  previewId?: string | null; evidence?: string; conversationId?: string | null;
+  authorPriorityIds?: string[]; reviewerPriorityIds?: string[];
+  canManage?: boolean; routeTitle?: string | null;
+}
+const id = () => crypto.randomUUID().replaceAll("-", "").slice(0, 18);
+export function newDevelopmentPlan(title = "", goal = "", acceptance: string[] = []): DevelopmentPlanDraft {
+  return { title, goal, acceptance, tasks: [{ id: id(), title: "", objective: "", paths: [], depends_on: [], author_staff_id: "", reviews: [{ id: id(), staff_id: "", scope: "functional", required: true }] }], integration_reviews: [] };
+}
+const stateLabel = (value: string) => {
+  const map: Record<string,[string,string]> = {
+    idle:["尚未启动","Not started"], waiting:["等待调度","Waiting"], queued:["等待调度","Queued"],
+    preparing:["准备隔离工作区","Preparing workspaces"], running:["执行中","Running"],
+    reviewing:["等待/进行独立审核","Awaiting independent review"], integrated:["已纳入集成候选","Integrated into candidate"],
+    completed:["已完成","Completed"], ready:["验收通过，待确认合入","Verified; awaiting merge confirmation"],
+    merged:["已合入","Merged"], failed:["失败","Failed"], blocked:["受阻","Blocked"],
+    pending:["待审核","Pending review"], passed:["已通过","Passed"], approved:["已通过","Approved"],
+    changes_requested:["要求返修","Changes requested"], rejected:["已拒绝","Rejected"],
+    submitted:["已提交","Submitted"],
+  };
+  const pair = map[value.toLowerCase()];
+  return pair ? tr(...pair) : value;
+};
+const authorPool = (staff: StaffRosterMember[]) => staff.filter(s => s.enabled && (s.role === "author" || s.role === "worker"));
+const reviewPool = (staff: StaffRosterMember[]) => staff.filter(s => s.enabled && s.role === "verifier");
+
+function preferred<T extends { id: string }>(entries: T[], ids: string[] = []): T[] {
+  const rank = new Map(ids.map((id, index) => [id, index]));
+  return entries.slice().sort((a, b) => (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+}
+
+function staffSelect(
+  staff: StaffRosterMember[], role: "author"|"review", value: string, field: string, index: string,
+  disabled: boolean, priorityIds: string[] = [], excludedIds: string[] = [],
+) {
+  const pool = preferred((role === "author" ? authorPool(staff) : reviewPool(staff))
+    .filter(s => !excludedIds.includes(s.id) || s.id === value), priorityIds);
+  return `<select data-dev-plan-field="${field}" data-index="${esc(index)}" ${field === "review-replacement" ? `data-dev-plan-replacement-review="${esc(index)}"` : ""} ${disabled ? "disabled" : ""}>
+    <option value="">${tr("选择团队席位…","Choose a team seat…")}</option>${pool.map(s=>`<option value="${esc(s.id)}" ${value===s.id?"selected":""}>${esc(s.name)} · ${esc(s.backend)} · ${esc(s.title)}</option>`).join("")}</select>`;
+}
+function reviewEditor(
+  r: DevelopmentReviewPlan, staff: StaffRosterMember[], kind: string, index: string, disabled: boolean,
+  priorityIds: string[] = [], excludedIds: string[] = [],
+) {
+  return `<div class="dev-plan-review-row">
+    <label>${tr("审核员","Reviewer")}${staffSelect(staff,"review",r.staff_id,"review-staff",`${kind}:${index}:${r.id}`,disabled,priorityIds,excludedIds)}</label>
+    <label>${tr("审核范围","Review scope")}<input id="dev-plan-review-scope-${esc(r.id)}" data-dev-plan-field="review-scope" data-index="${esc(`${kind}:${index}:${r.id}`)}" value="${esc(r.scope)}" maxlength="240" ${disabled?"disabled":""}></label>
+    <label class="dev-plan-check"><input type="checkbox" data-dev-plan-field="review-required" data-index="${esc(`${kind}:${index}:${r.id}`)}" ${r.required?"checked":""} ${disabled?"disabled":""}> ${tr("必需审核","Required review")}</label>
+    <button type="button" class="btn btn-sm-pad" data-action="dev-plan-remove-review" data-kind="${esc(kind)}" data-index="${esc(index)}" data-review="${esc(r.id)}" ${disabled?"disabled":""}>${tr("移除","Remove")}</button>
+  </div>`;
+}
+
+const reviewedPathIsValid = (value: string): boolean => {
+  if (value !== value.trim() || value.startsWith("/") || value.includes("\\") || /[\u0000-\u001f\u007f*?\[\]{}]/.test(value)) return false;
+  const path = value.endsWith("/") ? value.slice(0, -1) : value;
+  return Boolean(path) && path.split("/").every((segment) => segment && segment !== "." && segment !== "..");
+};
+const uiPathsOverlap = (left: string, right: string): boolean => {
+  const a = left.endsWith("/") ? left.slice(0, -1) : left;
+  const b = right.endsWith("/") ? right.slice(0, -1) : right;
+  return left.endsWith("/") ? b === a || b.startsWith(`${a}/`)
+    : right.endsWith("/") ? a === b || a.startsWith(`${b}/`) : a === b;
+};
+
+function developmentPlanBlockers(draft: DevelopmentPlanDraft): string[] {
+  const blockers: string[] = [];
+  const tasks = draft.tasks;
+  if (!draft.title.trim()) blockers.push(tr("请填写计划标题。", "Enter a plan title."));
+  if (!draft.goal.trim()) blockers.push(tr("请填写需求目标。", "Describe the request goal."));
+  if (!draft.acceptance.some((item) => item.trim())) blockers.push(tr("至少设置一项验收要求。", "Add at least one acceptance criterion."));
+  if (!tasks.length) blockers.push(tr("至少添加一项研发交付。", "Add at least one development task."));
+  if (tasks.length > 6) blockers.push(tr("每个计划最多包含六项研发交付。", "A plan can contain at most six development tasks."));
+
+  const ids = new Set(tasks.map((task) => task.id));
+  for (const [index, task] of tasks.entries()) {
+    if (!task.title.trim() || !task.objective.trim() || !task.author_staff_id || !task.reviews.some((review) => review.required && review.staff_id)) {
+      blockers.push(tr(`第 ${index + 1} 项需有标题、目标、执行人和至少一名必需审核员。`, `Task ${index + 1} needs a title, objective, assignee, and required reviewer.`));
+    }
+    if (!task.paths.length || task.paths.some((path) => !reviewedPathIsValid(path))) {
+      blockers.push(tr(`第 ${index + 1} 项需填写安全的相对写入路径。`, `Task ${index + 1} needs safe relative write paths.`));
+    }
+    if (task.depends_on.some((dependency) => !ids.has(dependency) || dependency === task.id)) {
+      blockers.push(tr(`第 ${index + 1} 项依赖无效。`, `Task ${index + 1} has an invalid dependency.`));
+    }
+    if (task.reviews.length > 4) blockers.push(tr(`第 ${index + 1} 项最多配置四位审核员。`, `Task ${index + 1} can have at most four reviewers.`));
+    const reviewerIds = task.reviews.map((review) => review.staff_id).filter(Boolean);
+    if (new Set(reviewerIds).size !== reviewerIds.length) blockers.push(tr(`第 ${index + 1} 项不可重复配置同一审核员。`, `Task ${index + 1} cannot assign the same reviewer twice.`));
+    if (reviewerIds.includes(task.author_staff_id)) blockers.push(tr(`第 ${index + 1} 项的执行人不能审核自己的交付。`, `The executor of task ${index + 1} cannot review their own work.`));
+  }
+
+  for (let leftIndex = 0; leftIndex < tasks.length; leftIndex++) {
+    for (let rightIndex = leftIndex + 1; rightIndex < tasks.length; rightIndex++) {
+      const left = tasks[leftIndex]!;
+      const right = tasks[rightIndex]!;
+      const dependsOnTransitively = (from: string, target: string, seen = new Set<string>()): boolean => {
+        if (seen.has(from)) return false;
+        seen.add(from);
+        return (tasks.find((task) => task.id === from)?.depends_on ?? []).some((dependency) =>
+          dependency === target || dependsOnTransitively(dependency, target, seen),
+        );
+      };
+      if (left.paths.some((a) => right.paths.some((b) => uiPathsOverlap(a, b))) &&
+          !dependsOnTransitively(left.id, right.id) && !dependsOnTransitively(right.id, left.id)) {
+        blockers.push(tr(`「${left.title || leftIndex + 1}」与「${right.title || rightIndex + 1}」写入范围重叠，需拆分路径或设置先后依赖。`, `Write scopes overlap for “${left.title || leftIndex + 1}” and “${right.title || rightIndex + 1}”; split paths or declare an order.`));
+      }
+    }
+  }
+
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (taskId: string): boolean => {
+    if (visiting.has(taskId)) return false;
+    if (visited.has(taskId)) return true;
+    visiting.add(taskId);
+    const task = tasks.find((entry) => entry.id === taskId);
+    for (const dependency of task?.depends_on ?? []) if (!visit(dependency)) return false;
+    visiting.delete(taskId);
+    visited.add(taskId);
+    return true;
+  };
+  if (!tasks.every((task) => visit(task.id))) blockers.push(tr("研发任务依赖不能形成循环。", "Task dependencies must be acyclic."));
+
+  const authors = new Set(tasks.map((task) => task.author_staff_id).filter(Boolean));
+  const integrationIds = draft.integration_reviews.map((review) => review.staff_id).filter(Boolean);
+  if (draft.integration_reviews.length > 4) blockers.push(tr("集成版本最多配置四位审核员。", "The integration candidate can have at most four reviewers."));
+  if (new Set(integrationIds).size !== integrationIds.length) blockers.push(tr("集成版本不可重复配置同一审核员。", "The integration candidate cannot assign the same reviewer twice."));
+  if (integrationIds.some((staffId) => authors.has(staffId))) blockers.push(tr("执行员工不能担任集成版本审核员。", "An execution author cannot review the integration candidate."));
+  for (const [index, review] of draft.integration_reviews.entries()) {
+    if (review.required && (!review.staff_id || !review.scope.trim())) {
+      blockers.push(tr(`第 ${index + 1} 位集成审核员需要席位和审核范围。`, `Integration reviewer ${index + 1} needs a seat and scope.`));
+    }
+  }
+  if (tasks.length > 1 && !draft.integration_reviews.some((review) => review.required && review.staff_id)) {
+    blockers.push(tr("多项并行研发需设置至少一位必需的集成版本审核员。", "A multi-task plan needs at least one required integration reviewer."));
+  }
+  return [...new Set(blockers)];
+}
+
+function renderReviewStatus(
+  review: DevelopmentReviewReceipt, staff: StaffRosterMember[], options: DevelopmentPlanOptions,
+  taskId?: string, otherReviewIds: string[] = [], authorId?: string,
+): string {
+  const member = staff.find((entry) => entry.id === review.staff_id);
+  const internalName = review.seat_name || review.staff_id;
+  const displayName = member
+    ? `${member.name}${internalName && internalName !== member.name ? ` · @${internalName}` : ""}`
+    : internalName;
+  const canReplace = review.state === "blocked" || (review.state === "failed" && !review.required);
+  const excludedIds = [authorId, ...otherReviewIds].filter((id): id is string => Boolean(id));
+  const replacement = canReplace ? `<div class="dev-plan-review-reassign">
+      <label>${tr("改派审核员", "Replace reviewer")}${staffSelect(staff, "review", review.staff_id, "review-replacement", review.id, options.readOnly || options.busy, options.reviewerPriorityIds, excludedIds)}</label>
+      <button type="button" class="btn btn-sm-pad" data-action="dev-plan-advance-review" data-review="${esc(review.id)}" ${options.readOnly || options.busy ? "disabled" : ""}>${tr("重新派发此审核", "Retry this review")}</button>
+    </div>` : "";
+  return `<div class="dev-plan-review-status">
+    <div class="dev-plan-review-meta"><strong>${esc(review.scope || tr("审核范围未命名", "Unnamed review scope"))}</strong>
+      <span>${esc(displayName)} · ${esc(stateLabel(review.state))}${review.required ? ` · ${tr("必需审核", "Required")}` : ` · ${tr("可选", "Optional")}`}</span>
+      ${review.sha ? `<small class="muted">${tr("固定审查 SHA", "Reviewed SHA")} ${esc(review.sha)}</small>` : ""}
+      ${review.error ? `<small class="status-risk" role="alert">${esc(review.error)}</small>` : ""}
+    </div>${replacement}${review.state === "failed" && review.required ? `<small class="muted">${tr("必需审核已要求返修；请将执行项退回作者，不能通过更换审核员绕过。", "A required review requested changes. Return the task to its author; changing reviewers cannot bypass it.")}</small>` : ""}
+  </div>`;
+}
+
+export function renderDevelopmentPlan(options: DevelopmentPlanOptions): string {
+  const { draft, receipt, staff } = options;
+  const disabled = options.readOnly || options.busy;
+  const previewOnly = Boolean(receipt?.state === "ready" && !receipt.run_id);
+  const tasks = draft?.tasks ?? [];
+  const blockers = draft ? developmentPlanBlockers(draft) : [];
+  const status = receipt ? stateLabel(receipt.state) : tr("按需求分配", "Per-request assignments");
+  const tasksById = new Map((receipt?.tasks ?? []).map((task) => [task.id, task]));
+  const taskRows = (receipt?.tasks ?? []).map((task) => {
+    const waitingOn = (task.depends_on ?? []).map((id) => tasksById.get(id)).filter((entry) => entry && entry.state !== "integrated");
+    const failedRequiredReview = task.reviews.some((review) => review.required && review.state === "failed");
+    const canRetryTask = task.state === "blocked" || failedRequiredReview;
+    const reviewIds = task.reviews.map((review) => review.staff_id);
+    const author = staff.find((member) => member.id === task.author_staff_id);
+    const authorName = author
+      ? `${author.name}${task.author_name && task.author_name !== author.name ? ` · @${task.author_name}` : ""}`
+      : task.author_name || task.author_staff_id;
+    return `<article class="dev-plan-receipt-task">
+      <div class="dev-plan-row-head"><strong>${esc(task.title)}</strong><span class="badge">${esc(stateLabel(task.state))}</span></div>
+      <p class="muted">${esc(authorName)}${task.sha ? ` · ${tr("提交 SHA", "Commit SHA")} ${esc(task.sha)}` : ""}</p>
+      ${task.state === "waiting" ? `<p class="muted">${waitingOn.length
+        ? `${tr("等待前置任务", "Waiting for prerequisites")}: ${waitingOn.map((entry) => esc(entry!.title)).join("、")}`
+        : tr("等待调度位就绪。独立任务会并行推进。", "Waiting for an execution slot. Independent tasks can run in parallel.")}</p>` : ""}
+      ${task.error ? `<p class="status-risk" role="alert">${esc(task.error)}</p>` : ""}
+      <div class="dev-plan-reviews" aria-label="${tr("该执行项的审核明细", "Reviews for this execution task")}">${task.reviews.map((review) => renderReviewStatus(
+        review, staff, options, task.id, reviewIds.filter((id) => id !== review.staff_id), task.author_staff_id,
+      )).join("")}</div>
+      ${canRetryTask ? `<button class="btn btn-sm-pad" type="button" data-action="dev-plan-advance" data-task="${esc(task.id)}" ${disabled ? "disabled" : ""}>${failedRequiredReview ? tr("退回执行员工返修", "Return to executor for revision") : tr("重试此执行项", "Retry this task")}</button>` : ""}
+    </article>`;
+  }).join("");
+  const integrationReviews = receipt?.integration_reviews ?? [];
+  const integration = integrationReviews.map((review) => renderReviewStatus(
+    review, staff, options, undefined,
+    integrationReviews.filter((entry) => entry.id !== review.id).map((entry) => entry.staff_id),
+    undefined,
+  )).join("");
+  const requiredReviews = [
+    ...(receipt?.tasks ?? []).flatMap((task) => task.reviews),
+    ...integrationReviews,
+  ].filter((review) => review.required);
+  const requiredReviewsPassed = requiredReviews.every((review) => review.state === "passed");
+  const hasCandidate = Boolean(receipt?.candidate_sha);
+  const verified = Boolean(receipt?.verified && hasCandidate && requiredReviewsPassed);
+  const evidenceBox = hasCandidate && !verified ? `<div class="dev-plan-action-box">
+      <strong>${requiredReviewsPassed ? tr("集成候选等待人工验收", "Integration candidate awaits human verification") : tr("候选版本等待必需审核通过", "Candidate is waiting for required reviews")}</strong>
+      <p class="muted">${receipt?.target_branch ? `${tr("目标分支", "Target branch")} ${esc(receipt.target_branch)} · ` : ""}${tr("基线", "Base")} ${esc(receipt?.base_sha || "—")} · ${tr("候选 SHA", "Candidate SHA")} ${esc(receipt?.candidate_sha || "")}</p>
+      ${!requiredReviewsPassed ? `<p class="muted">${tr("需等所有必需执行审核和集成审核变为已通过后，才能登记验收依据。", "Wait for every required task and integration review to pass before recording verification evidence.")}</p>` : ""}
+      <label>${tr("登记人工验收依据（本地或 CI 结果）", "Record human verification evidence (local or CI results)")}<textarea id="dev-plan-evidence" data-dev-plan-evidence rows="3" maxlength="1500" placeholder="${tr("记录实际运行的测试命令、结果和关键验收证据。", "Record the actual test commands, results, and acceptance evidence.")}">${esc(options.evidence ?? "")}</textarea></label>
+      <button type="button" class="btn btn-primary" data-action="dev-plan-verify" ${disabled || !requiredReviewsPassed || !options.evidence?.trim() ? "disabled" : ""}>${tr("登记此 SHA 的人工验收依据", "Record human verification for this SHA")}</button>
+    </div>` : verified && receipt?.state === "ready" ? `<div class="dev-plan-action-box">
+      <strong>${tr("集成验收已通过，等待主干确认", "Integration verified; awaiting main-branch confirmation")}</strong>
+      <p class="muted">${receipt.target_branch ? `${tr("目标分支", "Target branch")} ${esc(receipt.target_branch)} · ` : ""}${tr("验收 SHA", "Verified SHA")} ${esc(receipt.candidate_sha || "")}</p>
+      <button type="button" class="btn btn-primary" data-action="dev-plan-confirm" ${disabled ? "disabled" : ""}>${tr("确认合入主干", "Confirm merge to main")}</button>
+    </div>` : "";
+
+  return `<section class="panel-card dwf-panel dev-plan-panel" aria-labelledby="dev-plan-title">
+    <header class="section-head"><div><h2 id="dev-plan-title">${tr("多人研发分工", "Multi-seat development")}</h2><p class="muted">${tr("调度者按需求拆分交付，分配多名执行员工和审核员；所有必需审核通过后才能进入集成验收。", "The coordinator splits the request into deliverables and assigns multiple executors and reviewers. Every required review gates integration.")}</p></div>
+      <span class="badge">${esc(status)}</span></header>
+    ${options.routeTitle ? `<p class="dev-plan-route-context">${tr("当前需求", "Current request")}: ${esc(options.routeTitle)}</p>` : ""}
+    ${options.error ? `<p class="status-risk" role="alert">${esc(options.error)}</p>` : ""}
+    ${options.loading ? `<p class="muted" role="status">${tr("正在读取多人研发分工…", "Loading multi-seat plan…")}</p>` : ""}
+    ${receipt?.error ? `<p class="status-risk" role="alert">${esc(receipt.error)}</p>` : ""}
+    ${draft && (!receipt || previewOnly) ? `<div class="dev-plan-editor">
+      <div class="dwf-fields">
+        <label>${tr("本次计划标题", "Plan title")}<input id="dev-plan-title-input" data-dev-plan-field="title" value="${esc(draft.title)}" maxlength="200" ${disabled ? "disabled" : ""}></label>
+        <label>${tr("需求目标", "Goal")}<textarea id="dev-plan-goal-input" data-dev-plan-field="goal" rows="3" maxlength="4000" ${disabled ? "disabled" : ""}>${esc(draft.goal)}</textarea></label>
+        <label>${tr("整体验收条件（每行一项）", "Overall acceptance (one per line)")}<textarea id="dev-plan-acceptance-input" data-dev-plan-field="acceptance" rows="3" ${disabled ? "disabled" : ""}>${esc(draft.acceptance.join("\n"))}</textarea></label>
+      </div>
+      <header class="dev-plan-section-head"><h3>${tr("研发执行任务", "Execution tasks")} <span class="badge">${tasks.length}</span></h3><button type="button" class="btn btn-sm-pad" data-action="dev-plan-add-task" ${disabled || tasks.length >= 6 ? "disabled" : ""}>${tr("添加执行任务", "Add execution task")}</button></header>
+      <div class="dev-plan-task-list">${tasks.map((task, index) => {
+        const otherReviewIds = task.reviews.map((review) => review.staff_id).filter(Boolean);
+        return `<article class="dev-plan-task-edit"><div class="dev-plan-row-head"><h4>${tr("执行项", "Task")} ${index + 1}</h4><button type="button" class="btn btn-sm-pad" data-action="dev-plan-remove-task" data-task="${esc(task.id)}" ${disabled || tasks.length <= 1 ? "disabled" : ""}>${tr("移除", "Remove")}</button></div>
+          <div class="dwf-fields">
+            <label>${tr("交付项名称", "Task title")}<input id="dev-plan-task-title-${esc(task.id)}" data-dev-plan-field="task-title" data-index="${esc(task.id)}" value="${esc(task.title)}" maxlength="120" ${disabled ? "disabled" : ""}></label>
+            <label>${tr("独立目标与交付", "Objective and deliverable")}<textarea id="dev-plan-task-objective-${esc(task.id)}" data-dev-plan-field="task-objective" data-index="${esc(task.id)}" rows="2" maxlength="2000" ${disabled ? "disabled" : ""}>${esc(task.objective)}</textarea></label>
+            <label>${tr("允许写入的相对路径（每行一项）", "Allowed relative write paths (one per line)")}<textarea id="dev-plan-task-paths-${esc(task.id)}" data-dev-plan-field="task-paths" data-index="${esc(task.id)}" rows="2" maxlength="1800" placeholder="src/api.ts" ${disabled ? "disabled" : ""}>${esc(task.paths.join("\n"))}</textarea></label>
+            <label>${tr("前置任务", "Depends on")}<select multiple data-dev-plan-field="task-deps" data-index="${esc(task.id)}" ${disabled ? "disabled" : ""}>${tasks.filter((entry) => entry.id !== task.id).map((entry) => `<option value="${esc(entry.id)}" ${task.depends_on.includes(entry.id) ? "selected" : ""}>${esc(entry.title || entry.id)}</option>`).join("")}</select><small class="muted">${tr("选择依赖后，本项会等待前置交付完成；没有依赖的任务可并行。", "Dependencies wait for upstream delivery; tasks without dependencies can run in parallel.")}</small></label>
+            <label>${tr("执行员工", "Executor")}${staffSelect(staff, "author", task.author_staff_id, "task-author", task.id, disabled, options.authorPriorityIds)}</label>
+          </div>
+          <div class="dev-plan-section-head"><h4>${tr("本项审核员", "Reviewers for this task")}</h4><button type="button" class="btn btn-sm-pad" data-action="dev-plan-add-review" data-kind="task" data-task="${esc(task.id)}" ${disabled || task.reviews.length >= 4 ? "disabled" : ""}>${tr("添加审核员", "Add reviewer")}</button></div>
+          ${task.reviews.map((review) => reviewEditor(review, staff, "task", task.id, disabled, options.reviewerPriorityIds, [task.author_staff_id, ...otherReviewIds.filter((id) => id !== review.staff_id)])).join("") || `<p class="status-risk">${tr("请至少添加一位必需审核员。", "Add at least one required reviewer.")}</p>`}
+        </article>`;
+      }).join("")}</div>
+      <div class="dev-plan-section-head"><div><h3>${tr("集成候选版本审核", "Integration candidate reviews")}</h3><p class="muted">${tr("多项研发任务必须设置至少一位必需集成审核员。", "A multi-task plan requires at least one integration reviewer.")}</p></div><button type="button" class="btn btn-sm-pad" data-action="dev-plan-add-review" data-kind="integration" ${disabled || draft.integration_reviews.length >= 4 ? "disabled" : ""}>${tr("添加集成审核员", "Add integration reviewer")}</button></div>
+      ${draft.integration_reviews.map((review) => reviewEditor(review, staff, "integration", "", disabled, options.reviewerPriorityIds, [...draft.tasks.map((task) => task.author_staff_id), ...draft.integration_reviews.filter((entry) => entry.id !== review.id).map((entry) => entry.staff_id)])).join("") || `<p class="muted">${tr("在多项研发任务中需要独立审查集成候选版本时添加。", "Add an independent review of the integrated candidate.")}</p>`}
+      ${blockers.length ? `<ul class="dev-plan-validation" role="alert">${blockers.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}
+      ${previewOnly ? `<div class="dev-plan-preview-result" role="status"><strong>${tr("分工预览已通过", "Plan preview ready")}</strong>${receipt?.tasks?.length ? `<ul>${receipt.tasks.map((task) => {
+        const author = staff.find((member) => member.id === task.author_staff_id);
+        const authorLabel = author ? `${author.name}${task.author_name && task.author_name !== author.name ? ` · @${task.author_name}` : ""}` : task.author_name || task.author_staff_id;
+        const reviewers = task.reviews.map((review) => {
+          const member = staff.find((entry) => entry.id === review.staff_id);
+          const internalName = review.seat_name || review.staff_id;
+          return member ? `${member.name}${internalName && internalName !== member.name ? ` · @${internalName}` : ""}` : internalName;
+        });
+        return `<li>${esc(task.title)} · ${esc(authorLabel)} · ${reviewers.map(esc).join("、")}</li>`;
+      }).join("")}</ul>` : ""}<small class="muted">${tr("此预览绑定当前计划、基线和席位；任何编辑都需要重新预览。", "This preview is bound to the plan, base revision, and seats. Any edit requires a new preview.")}</small></div>` : ""}
+      <div class="dwf-save-row"><button type="button" class="btn" data-action="dev-plan-preview" ${disabled || blockers.length ? "disabled" : ""}>${tr("校验并预览分工", "Validate and preview")}</button><button type="button" class="btn btn-primary" data-action="dev-plan-start" ${disabled || blockers.length > 0 || options.dirty || !options.previewId ? "disabled" : ""}>${tr("启动已预览的多人计划", "Start previewed multi-seat plan")}</button></div>
+      <p class="muted">${options.dirty ? tr("计划已有修改；启动按钮会在重新预览后启用。", "The plan changed. Preview it again before starting.") : tr("启动会严格复用上方预览的计划和固定请求 ID。", "Starting reuses this exact preview and its stable request ID.")}</p>
+    </div>` : ""}
+    ${receipt?.run_id ? `<section class="dev-plan-run"><div class="dev-plan-row-head"><div><h3>${esc(receipt.title || tr("本次研发计划", "Development plan"))}</h3><span class="badge">${esc(stateLabel(receipt.state))}</span></div><button type="button" class="btn" data-action="dev-plan-refresh" ${options.busy ? "disabled" : ""}>${tr("刷新状态", "Refresh status")}</button></div>
+      ${receipt.target_branch || receipt.base_sha ? `<p class="muted">${receipt.target_branch ? `${tr("目标分支", "Target branch")} ${esc(receipt.target_branch)} · ` : ""}${receipt.base_sha ? `${tr("固定基线", "Pinned base")} ${esc(receipt.base_sha)}` : ""}</p>` : ""}
+      ${taskRows ? `<div class="dev-plan-receipt-list">${taskRows}</div>` : ""}
+      ${integrationReviews.length ? `<section class="dev-plan-integration-reviews"><h4>${tr("集成候选审核明细", "Integration review details")}</h4><div class="dev-plan-reviews">${integration}</div></section>` : ""}
+      ${receipt.state === "running" || receipt.state === "blocked" ? `<button type="button" class="btn" data-action="dev-plan-advance" ${disabled ? "disabled" : ""}>${tr("继续调度已就绪任务", "Advance ready tasks")}</button>` : ""}
+      ${evidenceBox}
+      ${receipt.state === "merged" ? `<p class="dev-plan-success" role="status">${tr("多人研发计划已按已验收 SHA 合入目标分支。", "The multi-seat plan was merged using the verified SHA.")}</p>` : ""}
+    </section>` : ""}
+  </section>`;
+}

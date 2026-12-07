@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import pkg from "../../package.json";
+import { developmentMutationActive, developmentRunKey, developmentSeatKey, followDevelopmentTurn } from "./development_plan.js";
 import type {
   ActiveRiskItem,
   AgyCompany,
@@ -459,6 +460,8 @@ export interface AddWorkerParams {
   channels?: string[];
   brief: string;
   auto_fallback?: boolean;
+  /** Internal: create a seat without starting a turn. */
+  deferWake?: boolean;
 }
 
 export function truncateUtf8Bytes(text: string, maxBytes: number, suffix = ""): string {
@@ -636,7 +639,7 @@ export class PolySwarmEngine extends EventEmitter {
     this.db.transaction(() => {
       const host = this.reviewSchedulingHost();
       for (const s of this.db.listSwarms(-1)) {
-        if (s.status !== "active") continue;
+        if (s.status !== "active" || this.db.getAppKv(developmentRunKey(s.id))) continue;
         for (const item of reconcileSwarmReviewSlotsOnStartup(host, s.id)) {
           startupPromotions.push({ swarmId: s.id, ...item });
         }
@@ -657,16 +660,25 @@ export class PolySwarmEngine extends EventEmitter {
         }
       });
     }
+    queueMicrotask(() => { if (!this.isShutdown) this.followDevelopmentRuns(); });
     this.instanceHeartbeatTimer = setInterval(() => {
       if (!this.isShutdown) {
         try {
           this.db.heartbeatInstance(this.instanceId);
+          this.followDevelopmentRuns();
         } catch {
           // ignore if DB already closed
         }
       }
     }, 15_000);
     this.instanceHeartbeatTimer.unref();
+  }
+
+  private followDevelopmentRuns(): void {
+    // Reconcile after interruptions and after another host released a plan lock.
+    for (const swarm of this.db.listSwarms(-1)) {
+      if (swarm.status === "active") followDevelopmentTurn(this, swarm.id);
+    }
   }
 
   private async resumePendingDispatches(
@@ -1622,6 +1634,7 @@ export class PolySwarmEngine extends EventEmitter {
     this.db.transaction(() => {
       const current = this.assertSwarmWritable(swarmId);
       if (current.run_generation !== swarm.run_generation) throw new Error("Swarm reopened during preflight; retry.");
+      if (developmentMutationActive(this, swarmId)) throw new Error("Wait for the active development plan update before finishing.");
       if (this.mergingSwarms.has(swarmId) || this.cleaningSwarms.has(swarmId)) {
         throw new Error("Wait for the current merge or cleanup before finishing.");
       }
@@ -2074,6 +2087,35 @@ export class PolySwarmEngine extends EventEmitter {
   async planStaffSchedule(request: StaffScheduleRequest, target: {
     swarmId?: string; repoRoot: string; teamId?: string; cachedOnly?: boolean;
   }): Promise<StaffSchedulePlan> {
+    const { profiles, excluded, unbound } = await this.collectScheduledStaff(request.task, target);
+    const plan = selectScheduledStaff(request, profiles, (reviewer, author) => this.isIndependentReviewer(reviewer, author),
+      excluded, this.getTeamFlowProfile(target));
+    if (!plan.primary && unbound) {
+      plan.reasons.splice(-1, 0, request.task === "write"
+        ? "In Global HR, register your already signed-in CLIs and bind one enabled writer and one strict read-only verifier from different model vendors."
+        : "In Global HR, register an already signed-in CLI and bind an enabled researcher or verifier that supports strict read-only mode.");
+    }
+    return plan;
+  }
+
+  async developmentStaff(repoRoot: string, swarmId?: string) {
+    return (await this.collectScheduledStaff("write", { repoRoot, swarmId, cachedOnly: true })).profiles;
+  }
+
+  independentDevelopmentReview(
+    reviewer: Pick<WorkerRecord, "backend" | "model" | "company_id">,
+    author: Pick<WorkerRecord, "backend" | "model" | "company_id">,
+  ) {
+    return this.isIndependentReviewer(reviewer, author);
+  }
+
+  supportsIndependentDevelopmentReview(backend: BackendId) {
+    return backend !== "mock" && this.registry.get(backend).capabilities.supportsStrictReadonly;
+  }
+
+  private async collectScheduledStaff(task: "read" | "write", target: {
+    swarmId?: string; repoRoot: string; teamId?: string; cachedOnly?: boolean;
+  }) {
     const health = new Map((target.cachedOnly ? this.db.listBackendHealth() : await this.ensureHealthChecked()).map((h) => [h.backend, h]));
     const policy = this.resolvePolicy(target);
     const running = new Map(this.db.listStaffPerformance().map((entry) => [entry.staff_id, entry.running_turns]));
@@ -2097,7 +2139,7 @@ export class PolySwarmEngine extends EventEmitter {
         continue;
       }
       const assignment = this.defaultStaffAssignment(staff, policy);
-      if (request.task === "read" ? !isReadonlyRole(assignment.role) : assignment.role === "researcher") {
+      if (task === "read" ? !isReadonlyRole(assignment.role) : assignment.role === "researcher") {
         reject("Employee's effective role does not match the required seats."); continue;
       }
       try {
@@ -2120,19 +2162,7 @@ export class PolySwarmEngine extends EventEmitter {
         reject("Employee's effective policy or backend is unavailable.");
       }
     }
-    const plan = selectScheduledStaff(
-      request,
-      profiles,
-      (reviewer, author) => this.isIndependentReviewer(reviewer, author),
-      excluded,
-      this.getTeamFlowProfile(target),
-    );
-    if (!plan.primary && unbound) {
-      plan.reasons.splice(-1, 0, request.task === "write"
-        ? "In Global HR, register your already signed-in CLIs and bind one enabled writer and one strict read-only verifier from different model vendors."
-        : "In Global HR, register an already signed-in CLI and bind an enabled researcher or verifier that supports strict read-only mode.");
-    }
-    return plan;
+    return { profiles, excluded, unbound };
   }
 
   getSwarmScheduleReceipt(swarmId: string): { key: string; receipt: StaffScheduleReceipt } | null {
@@ -2397,6 +2427,9 @@ export class PolySwarmEngine extends EventEmitter {
     brief_message: BoardMessage;
   }> {
     const swarm = this.assertSwarmWritable(params.swarm_id);
+    if (!params.deferWake && this.db.getAppKv(developmentRunKey(swarm.id))) {
+      throw new Error("This wave uses a development plan. Assign its members from the development plan.");
+    }
     const name = validateWorkerName(params.name);
     if (this.db.getWorker(swarm.id, name)) {
       throw new Error(`Worker '${name}' already exists in swarm '${swarm.id}'.`);
@@ -2594,7 +2627,7 @@ export class PolySwarmEngine extends EventEmitter {
       channel: primaryChannel,
       tag: "brief",
       text: briefText,
-      suppressWake: Boolean(automatic),
+      suppressWake: Boolean(automatic || params.deferWake),
     });
 
     this.db.insertDispatchEdge({
@@ -2690,16 +2723,17 @@ export class PolySwarmEngine extends EventEmitter {
     const senderIsAuthor = Boolean(
       senderWorker && (senderWorker.role === "author" || senderWorker.role === "worker"),
     );
+    const managedDevelopment = Boolean(this.db.getAppKv(developmentRunKey(input.swarm_id)));
     const senderIsIsolatedAuthor = Boolean(
-      senderWorker && senderIsAuthor && isIsolatedWriteSeat(senderWorker),
+      !managedDevelopment && senderWorker && senderIsAuthor && isIsolatedWriteSeat(senderWorker),
     );
-    const senderIsVerifier = Boolean(senderWorker && senderWorker.role === "verifier");
+    const senderIsVerifier = Boolean(!managedDevelopment && senderWorker && senderWorker.role === "verifier");
     const isCoordinatorBrief = input.sender === "coordinator" && resolvedTag === "brief";
     const blockGenericVerifierOnIsolatedDone = senderIsIsolatedAuthor && resolvedTag === "done";
 
     let effectiveTag: MessageTag = resolvedTag;
     let effectiveText: string = input.text;
-    let effectiveSuppressWake = Boolean(input.suppressWake);
+    let effectiveSuppressWake = managedDevelopment || Boolean(input.suppressWake);
 
     // Pre-validate verifier verdicts against isolated authors or bound assignments before persisting on the board.
     let reviewTargetAuthor: WorkerRecord | undefined;
@@ -4088,6 +4122,8 @@ export class PolySwarmEngine extends EventEmitter {
     options?: { alreadyEnqueued?: boolean },
   ): void {
     if (this.isShutdown || !this.isSwarmOpen(swarmId)) return;
+    if (this.db.getAppKv(developmentRunKey(swarmId)) &&
+        this.db.getAppKv<number>(developmentSeatKey(swarmId, workerName)) !== triggerSeq) return;
     const key = this.workerKey(swarmId, workerName);
     if (!options?.alreadyEnqueued) {
       this.db.transaction(() => {
@@ -4186,6 +4222,7 @@ export class PolySwarmEngine extends EventEmitter {
         } finally {
           this.releaseConcurrencySlot();
           this.settleWorkerDispatchAndPromote(swarmId, workerName, claimed.trigger_seq, claimEpoch);
+          if (!this.isShutdown) followDevelopmentTurn(this, swarmId);
         }
       }
     } catch (err) {
@@ -4659,6 +4696,8 @@ export class PolySwarmEngine extends EventEmitter {
     triggerSeq: number,
     claimEpoch: number,
   ): Promise<void> {
+    if (this.db.getAppKv(developmentRunKey(swarmId)) &&
+        this.db.getAppKv<number>(developmentSeatKey(swarmId, workerName)) !== triggerSeq) return;
     const triedBackends = new Set<BackendId>();
     const maxAttempts = 3;
 
@@ -4905,6 +4944,7 @@ export class PolySwarmEngine extends EventEmitter {
     const scheduled = automaticDispatch(worker);
     const triggerMsg = this.db.getMessagesBySeqs(swarmId, [triggerSeq])[0];
     const host = this.reviewSchedulingHost();
+    const managedDevelopment = Boolean(this.db.getAppKv(developmentRunKey(swarmId)));
 
     let pinnedReview: PinnedReviewTarget | null = null;
     let verifierTargetAuthor: WorkerRecord | null = null;
@@ -5036,8 +5076,8 @@ export class PolySwarmEngine extends EventEmitter {
       }
     }
 
-    // Lifecycle ledger: open a draft deliverable for write seats.
-    if (mode === "write") {
+    // Managed plans track their own task revisions and audit obligations.
+    if (mode === "write" && !managedDevelopment) {
       try {
         this.db.ensureDraftDeliverable({
           worker_id: worker.id,
@@ -5765,6 +5805,11 @@ export class PolySwarmEngine extends EventEmitter {
           });
           console.error(`[poly-swarm] readonly audit failed for ${worker.name}:`, auditErr);
         }
+        if (managedDevelopment && rollback && (concurrentInternalWriter ||
+            rollback.skippedReason === "head_changed" || (rollback.observedChanges?.length ?? 0) > 0)) {
+          res = { ...res, ok: false, errorKind: "config_error",
+            errorMessage: "The shared review checkout changed during this turn. Repeat the review on the same pinned submission." };
+        }
         if (!rollback) {
           // Audit threw. The turn is already a config_error and must not publish.
         } else if (concurrentInternalWriter) {
@@ -5888,7 +5933,9 @@ export class PolySwarmEngine extends EventEmitter {
         status: finalStatus,
         error_kind: res.errorKind,
         error_message: res.errorMessage,
-        output_text: res.outputText,
+        output_text: managedDevelopment
+          ? (res.finalReply !== undefined ? res.finalReply ?? "" : mode === "write" ? res.outputText : "")
+          : res.outputText,
         structured_json: res.structuredJson,
         session_id_returned: res.sessionId,
         actual_model: res.actualModel ?? null,
@@ -5914,7 +5961,7 @@ export class PolySwarmEngine extends EventEmitter {
       }
 
       let submittedScheduledRevision = false;
-      if (mode === "write") {
+      if (mode === "write" && !managedDevelopment) {
         const isolatedAuthor = isIsolatedWriteSeat(worker);
         const head = this.resolveHeadOidSync(worker.workspace_path);
         const headValid = Boolean(head && isFullHexOid(head));
@@ -5956,7 +6003,7 @@ export class PolySwarmEngine extends EventEmitter {
         }
       }
 
-      let body = res.outputText || "(no text output)";
+      let body = (managedDevelopment ? (res.finalReply ?? (mode === "write" ? res.outputText : null)) : res.outputText) || "(no text output)";
       let tag = inferMessageTag(body);
       let forceSuppressWake = false;
       if (worker.role === "verifier" && res.finalReply !== undefined && (pinnedReview || scheduled?.phase === "review")) {
@@ -6216,6 +6263,9 @@ export class PolySwarmEngine extends EventEmitter {
     resume_prompt?: string;
   }): Promise<WorkerRecord> {
     this.assertSwarmWritable(params.swarm_id);
+    if (this.db.getAppKv(developmentRunKey(params.swarm_id))) {
+      throw new Error("This seat is pinned to a development plan. Retry or reassign from that plan.");
+    }
     const worker = this.db.getWorker(params.swarm_id, params.name);
     if (!worker) throw new Error(`Worker '${params.name}' not found.`);
     const scheduled = automaticDispatch(worker);
@@ -6549,6 +6599,9 @@ export class PolySwarmEngine extends EventEmitter {
 
   async mergeWorker(swarmId: string, name: string, opts?: { expectedSha?: string }) {
     this.assertSwarmWritable(swarmId);
+    if (this.db.getAppKv(developmentRunKey(swarmId))) {
+      throw new Error("This wave uses a multi-seat development plan. Confirm its reviewed integration SHA to merge.");
+    }
     if (this.mergingSwarms.has(swarmId) || this.cleaningSwarms.has(swarmId)) {
       throw new Error("A merge or cleanup is already in progress for this swarm.");
     }

@@ -2381,3 +2381,72 @@ it("scopes app_team_flow and app_update_dispatch_policy snapshots by repo_root a
     db.close();
   }
 });
+
+it("wires multi-seat development plans through model MCP, app MCP, and the protected HTTP endpoint", async () => {
+  const dataDir = makeTempDir("poly-mcp-development-plan-");
+  const cfgPath = path.join(dataDir, "backends.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({}));
+  const db = new PolySwarmDB(dataDir);
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(cfgPath) });
+  const server = startDashboardHttpServer(engine, 0);
+  await once(server, "listening");
+  const port = (server.address() as AddressInfo).port;
+  const mcp = createPolySwarmMcpServer(engine, (id) => `http://127.0.0.1:${port}/codex?swarm_id=${id ?? ""}`, true);
+  const registered = (mcp as unknown as {
+    _registeredTools: Record<string, {
+      handler: (args: Record<string, unknown>, extra: unknown) => Promise<{
+        isError?: boolean;
+        content: Array<{ text?: string }>;
+        structuredContent?: Record<string, unknown>;
+      }>;
+    }>;
+  })._registeredTools;
+
+  try {
+    assert.ok(registered.poly_development_plan);
+    assert.ok(registered.app_development_plan);
+    const status = await registered.poly_development_plan!.handler(
+      { op: "status", conversation_id: "chat-dev-plan" },
+      { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.equal(status.isError, undefined, status.content[0]?.text);
+    assert.equal(status.structuredContent?.state, "idle");
+
+    const crossChat = await registered.app_development_plan!.handler(
+      { op: "status", conversation_id: "another-chat" },
+      { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.equal(crossChat.isError, true);
+    assert.match(crossChat.content[0]?.text ?? "", /different conversation/i);
+
+    const origin = `http://127.0.0.1:${port}`;
+    const read = await fetch(`${origin}/api/development-plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({ op: "status", conversation_id: "chat-dev-plan" }),
+    });
+    assert.equal(read.status, 200);
+    assert.equal((await read.json() as { state: string }).state, "idle");
+
+    const mutation = {
+      op: "confirm", conversation_id: "chat-dev-plan", run_id: "missing",
+      expected_sha: "a".repeat(40),
+    };
+    const deniedInChat = await registered.poly_development_plan!.handler(
+      mutation, { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.equal(deniedInChat.isError, true);
+    assert.match(deniedInChat.content[0]?.text ?? "", /工作台/);
+    const denied = await fetch(`${origin}/api/development-plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify(mutation),
+    });
+    assert.equal(denied.status, 403);
+    assert.match(await denied.text(), /action token/i);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    engine.shutdown();
+    db.close();
+  }
+});

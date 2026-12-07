@@ -1,0 +1,244 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { it } from "node:test";
+import type { AdapterRunInput, WorkerAdapter } from "../src/core/adapters/base.js";
+import { AdapterRegistry } from "../src/core/adapters/registry.js";
+import { MockAdapter } from "../src/core/adapters/mock.js";
+import { loadPolySwarmConfig } from "../src/core/config.js";
+import { PolySwarmDB } from "../src/core/db.js";
+import { developmentPlanAction } from "../src/core/development_plan.js";
+import { developmentCandidateRef } from "../src/core/development_git.js";
+import { PolySwarmEngine } from "../src/core/engine.js";
+import { runGit } from "../src/core/worktree.js";
+import type { BackendId } from "../src/shared/types.js";
+
+function fixtureTurn() {
+  let complete!: (reply: { text: string; actualModel?: string }) => void;
+  const result = new Promise<{ text: string; actualModel?: string }>(done => { complete = done; });
+  return { result, release: (text: string, actualModel?: string) => complete({ text, actualModel }) };
+}
+
+class LocalRegistry extends AdapterRegistry {
+  readonly mock = new MockAdapter();
+  readonly calls: Array<{
+    id: BackendId; input: AdapterRunInput; release: (reply: string, actualModel?: string) => void;
+  }> = [];
+  override get(id: BackendId): WorkerAdapter {
+    return {
+      id,
+      capabilities: this.mock.capabilities,
+      buildCommand: input => this.mock.buildCommand(input),
+      checkHealth: async () => ({ ...await this.mock.checkHealth(), backend: id }),
+      runTurn: async input => {
+        const pending = fixtureTurn();
+        this.calls.push({ id, input, release: pending.release });
+        const { text, actualModel } = await pending.result;
+        const mock = await this.mock.runTurn({ ...input, prompt: `[MOCK:${JSON.stringify({ text })}]` });
+        return { ...mock, finalReply: text, actualModel };
+      },
+    };
+  }
+}
+
+async function waitFor<T>(fn: () => T | undefined | Promise<T | undefined>, message: string) {
+  for (let i = 0; i < 800; i++) {
+    const value = await fn();
+    if (value) return value;
+    await delay(15);
+  }
+  throw new Error(message);
+}
+
+it("runs independent authors and review obligations concurrently and gates an exact candidate on every required approval", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "poly-development-plan-"));
+  const repo = await fs.realpath(dir);
+  const db = new PolySwarmDB(path.join(repo, ".fixture-data"));
+  const registry = new LocalRegistry();
+  const config = loadPolySwarmConfig(path.join(repo, ".fixture-config.json"));
+  config.maxConcurrency = 6;
+  const engine = new PolySwarmEngine({ db, config, registry });
+  const git = async (cwd: string, ...args: string[]) => (await runGit(cwd, args)).stdout.trim();
+  const head = (cwd: string) => git(cwd, "rev-parse", "HEAD");
+  try {
+    await git(repo, "init", "-b", "main");
+    await git(repo, "config", "user.name", "Poly Fixture");
+    await git(repo, "config", "user.email", "fixture@example.invalid");
+    await fs.writeFile(path.join(repo, ".gitignore"), ".fixture-data/\n.poly-swarm/\n");
+    await git(repo, "add", ".gitignore");
+    await git(repo, "commit", "-m", "fixture");
+    const base = await head(repo);
+    for (const [backend, id, model, vendor, role] of [
+      ["codex", "author-a", "gpt-6.2-sol", "openai", "author"],
+      ["codex", "author-b", "gpt-6.2-sol", "openai", "author"],
+      ["grok", "review-a", "grok-4.7", "xai", "verifier"],
+      ["codebuddy", "review-b", "deepseek-v4.1-flash", "deepseek", "verifier"],
+    ] as const) {
+      const profileDir = path.join(repo, ".fixture-data", id);
+      await fs.mkdir(profileDir);
+      db.upsertCompany({ id, backend, name: id, default_model: model, vendor_family: vendor, profile_dir: profileDir });
+      db.upsertBackendHealth(await registry.get(backend).checkHealth());
+      engine.upsertStaffMember({ id, company_id: id, name: id, backend, model, role, capability: role });
+    }
+    const review = (id: string, staff: string) => ({ id, staff_id: staff, scope: "review the declared diff", required: true });
+    const plan = {
+      title: "Parallel delivery", goal: "Deliver isolated changes", acceptance: ["All three files present"],
+      tasks: [
+        { id: "first", title: "First", objective: "first task", paths: ["first.txt"], author_staff_id: "author-a", depends_on: [], reviews: [review("first-functional", "review-a"), review("first-compatibility", "review-b")] },
+        { id: "second", title: "Second", objective: "second task", paths: ["second.txt"], author_staff_id: "author-b", depends_on: [], reviews: [review("second-review", "review-a")] },
+        { id: "dependent", title: "Dependent", objective: "third task", paths: ["third.txt"], author_staff_id: "author-a", depends_on: ["first"], reviews: [review("third-review", "review-b")] },
+      ],
+      integration_reviews: [review("integration-review", "review-a")],
+    };
+    const call = (op: string, extras: Record<string, unknown> = {}) => developmentPlanAction(engine, {
+      op, conversation_id: "fixture-conversation", repo_root: repo, ...extras,
+    });
+    const preview = await call("preview", { plan });
+    assert.ok("preview_id" in preview);
+    assert.equal(registry.calls.length, 0);
+    const start = { plan, preview_id: preview.preview_id, request_id: "fixed-request" };
+    const run = await call("start", start);
+    assert.ok("swarm_id" in run);
+    assert.equal(run.state, "running", JSON.stringify(run));
+    const replay = await call("start", start);
+    assert.ok("swarm_id" in replay);
+    assert.equal(replay.swarm_id, run.swarm_id);
+    const status = async () => {
+      const value = await call("status");
+      if (!("swarm_id" in value)) throw new Error("Missing run");
+      return value;
+    };
+    const take = (needle: string, index = 0) => waitFor(
+      () => registry.calls.filter(c => c.input.prompt.includes("Current Trigger Message") &&
+        c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle))[index],
+      `Expected assignment: ${needle} / ${index}: ${registry.calls.length}`,
+    );
+    const commit = async (input: AdapterRunInput, file: string, content: string) => {
+      await fs.writeFile(path.join(input.cwd, file), content);
+      await git(input.cwd, "add", file);
+      await git(input.cwd, "commit", "-m", file);
+      return head(input.cwd);
+    };
+    const [a, b] = await Promise.all([take("执行子任务：First"), take("执行子任务：Second")]);
+    assert.equal(a.input.mode, "write");
+    assert.notEqual(a.input.cwd, b.input.cwd);
+    assert.equal(await head(a.input.cwd), base);
+    assert.equal(await head(b.input.cwd), base);
+    assert.equal(registry.calls.length, 2, "dependency is idle while two disjoint tasks run");
+    await engine.postMessage({ swarm_id: run.swarm_id, sender: "coordinator", tag: "brief", text: "@dev-3 unrelated freeform brief" });
+    await assert.rejects(engine.mergeWorker(run.swarm_id, "dev-1"), /development|研发/i);
+
+    const aSha = await commit(a.input, "first.txt", "first revision");
+    a.release("[done] first");
+    const [checkA, checkB] = await Promise.all([take(`核对固定提交 ${aSha}`), take(`核对固定提交 ${aSha}`, 1)]);
+    assert.equal(checkA.input.mode, "readonly");
+    assert.equal(checkB.input.mode, "readonly");
+    assert.notEqual(checkA.id, checkB.id);
+    assert.ok(checkA.input.prompt.includes("first revision"));
+    checkA.release(`[review_pass] commit: ${aSha}\nVerified first change`);
+    await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "passed") || undefined, "Expected first individual pass");
+    assert.equal((await status()).tasks[2]?.state, "waiting");
+    assert.equal(await git(repo, "rev-parse", developmentCandidateRef(run.swarm_id)), base);
+    checkB.release(`[review_fail] commit: ${aSha}\nRevise first change`);
+    await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "failed") || undefined, "Expected first submission rejected");
+    await waitFor(async () => {
+      try { return await call("advance", { task_id: "first" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected revision dispatch");
+    const repeated = await take("返修 First");
+    await git(repeated.input.cwd, "commit", "--allow-empty", "-m", "same rejected tree with a different SHA");
+    repeated.release("[done] identical content");
+    await waitFor(async () => (await status()).tasks[0]?.error?.includes("与被必需审核退回的版本相同") || undefined,
+      "Expected an identical rejected tree with a new SHA to be blocked");
+    await waitFor(async () => {
+      try { return await call("advance", { task_id: "first" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected correction after duplicate submission");
+    const repaired = await take("返修 First", 1);
+    const aNew = await commit(repaired.input, "first.txt", "second revision");
+    assert.notEqual(aNew, aSha);
+    repaired.release("[done] fixed first");
+    const [newA, newB] = await Promise.all([take(`核对固定提交 ${aNew}`), take(`核对固定提交 ${aNew}`, 1)]);
+    newA.release(`[review_pass] commit: ${aSha}\nWrong revision`);
+    newB.release(`[review_pass] commit: ${aNew}\nVerified`);
+    const recheck = await waitFor(async () => (await status()).tasks[0]?.reviews.find(r => r.state === "blocked"), "Expected stale review to block");
+    assert.equal((await status()).tasks[2]?.state, "waiting");
+    await waitFor(async () => {
+      try { return await call("advance", { task_id: "first", review_id: recheck.id }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected retry of only the missing review");
+    const corrected = await take(`核对固定提交 ${aNew}`, 2);
+    corrected.release(`[review_pass] commit: ${aNew}\nVerified`);
+    const d = await take("执行子任务：Dependent");
+    const integratedA = (await status()).tasks[0]?.integrated_sha;
+    assert.equal(await head(d.input.cwd), integratedA);
+    assert.equal(await head(repo), base, "dependency unlock must not advance main");
+
+    const bSha = await commit(b.input, "second.txt", "second");
+    const dSha = await commit(d.input, "third.txt", "dependent");
+    b.release("[done] second");
+    d.release("[done] dependent");
+    (await take(`核对固定提交 ${bSha}`)).release(`[review_pass] commit: ${bSha}\nVerified second file`);
+    (await take(`核对固定提交 ${dSha}`)).release(`[review_pass] commit: ${dSha}\nVerified dependent diff`);
+    const candidate = await waitFor(async () => (await status()).candidate_sha, "Expected combined candidate");
+    const integration = await take(`核对固定提交 ${candidate}`);
+    await assert.rejects(call("confirm", { expected_sha: candidate }), /必需审核|正在更新/);
+    await assert.rejects(call("verify", { expected_sha: base, evidence: "wrong base" }), /候选 SHA|正在更新/);
+    integration.release(`[review_pass] commit: ${candidate}\n- @coordinator: evidence status is [blocked] because the reproduction is incomplete`);
+    await waitFor(async () => (await status()).integration_reviews[0]?.state === "blocked" || undefined, "Expected ambiguous verdict to block");
+    await assert.rejects(call("verify", { expected_sha: candidate, evidence: "evidence before a trustworthy review" }), /必需审核|正在更新/);
+    await waitFor(async () => {
+      try { return await call("advance", { review_id: "integration-review" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected integration review retry");
+    const noEvidence = await take(`核对固定提交 ${candidate}`, 1);
+    noEvidence.release(`[review_pass] commit: ${candidate}`);
+    await waitFor(async () => (await status()).integration_reviews[0]?.state === "blocked" || undefined, "Expected verdict without evidence to block");
+    await waitFor(async () => {
+      try { return await call("advance", { review_id: "integration-review" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected integration review retry after missing evidence");
+    (await take(`核对固定提交 ${candidate}`, 2)).release(
+      `[review_pass] commit: ${candidate}\nEvidence from the author's vendor`, "gpt-6.2-sol",
+    );
+    await waitFor(async () => (await status()).integration_reviews[0]?.state === "blocked" || undefined, "Expected same actual model vendor to block");
+    await waitFor(async () => {
+      try { return await call("advance", { review_id: "integration-review" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected integration review retry after actual model mismatch");
+    const observedDrift = await take(`核对固定提交 ${candidate}`, 3);
+    await fs.writeFile(path.join(repo, "external-edit.txt"), "Concurrent checkout change while the reviewer was active.");
+    observedDrift.release(`[review_pass] commit: ${candidate}\nRead the integration diff`);
+    await waitFor(async () => (await status()).integration_reviews[0]?.state === "blocked" || undefined, "Expected shared checkout drift to block");
+    assert.match(await fs.readFile(path.join(repo, "external-edit.txt"), "utf8"), /Concurrent/);
+    await fs.unlink(path.join(repo, "external-edit.txt"));
+    await waitFor(async () => {
+      try { return await call("advance", { review_id: "integration-review" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected integration review retry on a stable checkout");
+    (await take(`核对固定提交 ${candidate}`, 4)).release(`[review_pass] commit: ${candidate}\nVerified the complete integrated diff`);
+    await waitFor(async () => (await status()).integration_reviews[0]?.state === "passed" || undefined, "Expected integrated review");
+    await assert.rejects(call("confirm", { expected_sha: candidate }), /集成验收|正在更新/);
+    // Verify the candidate's exact committed contents before registering evidence.
+    for (const [file, contents] of [["first.txt", "second revision"], ["second.txt", "second"], ["third.txt", "dependent"]]) {
+      assert.equal(await git(repo, "show", `${candidate}:${file}`), contents);
+    }
+    assert.equal(await head(repo), base);
+    await waitFor(async () => {
+      try { return await call("verify", { expected_sha: candidate, evidence: "git show verified all three exact candidate blobs" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected validation receipt");
+    const merged = await call("confirm", { expected_sha: candidate });
+    assert.equal(merged.state, "merged");
+    assert.equal(await head(repo), candidate);
+    assert.equal(await git(repo, "status", "--porcelain"), "");
+  } finally {
+    for (const fixture of registry.calls) fixture.release("[blocked] fixture concluded");
+    engine.shutdown();
+    await delay(80);
+    db.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

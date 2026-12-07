@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { getBusinessRun, hasLiveDeliverableRun, planDeliverableSeats, startBusinessRun } from "../core/business_workflow.js";
 import { deliverableTaskDraftKey, readTeamWorkflowPreset } from "../core/deliverable_defaults.js";
+import { hasInFlightDevelopmentPlan } from "../core/development_plan.js";
 import type { PolySwarmEngine } from "../core/engine.js";
 import { STAFF_SCHEDULE_SCHEMA, type StaffSchedulePlan } from "../core/staff_scheduler.js";
 import { decideWorkflowRoute } from "../core/workflow_intent.js";
@@ -115,7 +116,7 @@ function scopeStillCurrent(engine: PolySwarmEngine, scope: Scope, chat: string) 
 
 function hasInFlightWork(engine: PolySwarmEngine, swarmId: string | undefined) {
   if (!swarmId) return false;
-  return hasLiveDeliverableRun(engine, swarmId) ||
+  return hasLiveDeliverableRun(engine, swarmId) || hasInFlightDevelopmentPlan(engine, swarmId) ||
     engine.db.listWorkers(swarmId).some((worker) => worker.state === "working") ||
     engine.db.listPendingDispatches(undefined, swarmId).length > 0 ||
     engine.db.listWorkflows(swarmId, 50).some((workflow) => workflow.status === "running");
