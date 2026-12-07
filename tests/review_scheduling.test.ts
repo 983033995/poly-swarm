@@ -320,7 +320,7 @@ describe("review scheduling & delivery protocol gating", () => {
     const pausedSnapshot = await engine.getModelSnapshot(swarm.id);
     assert.equal(pausedSnapshot.team_task?.stage, "needs_attention");
     assert.equal(pausedSnapshot.team_task?.reason, "repeated_finding");
-    assert.equal(pausedSnapshot.team_task?.next_actor, "user");
+    assert.equal(pausedSnapshot.team_task?.next_actor, "coordinator");
     assert.equal(pausedSnapshot.team_task?.evidence?.seq, stalls[0]!.seq);
     assert.equal(pausedSnapshot.team_task?.evidence?.sha, c2);
 
@@ -3539,12 +3539,18 @@ describe("review scheduling & delivery protocol gating", () => {
 
     const codexCap = installFakeAdapter(engine, "codex");
     const claudeCap = installFakeAdapter(engine, "claude-code");
-    let failMode: "repeat" | "pass" = "repeat";
+    let failMode: "repeat" | "recheck_b" | "recheck_none" | "recheck_a" | "pass" = "repeat";
     const reviewCap = installFakeAdapter(engine, "cursor", {
       execute: async (input) => {
         const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
         if (failMode === "pass") {
           return `[review_pass] commit: ${sha}\nAll checks closed.`;
+        }
+        if (failMode === "recheck_b") {
+          return `[review_fail] commit: ${sha}\nFinding-ID: GATE-INVARIANT-02\nScenario: updated invariant check.`;
+        }
+        if (failMode === "recheck_none") {
+          return `[review_fail] commit: ${sha}\nScenario: no stable finding id declared.`;
         }
         return `[review_fail] commit: ${sha}\nFinding-ID: GATE-INVARIANT-01\nScenario: boundary bypass.`;
       },
@@ -3596,15 +3602,96 @@ describe("review scheduling & delivery protocol gating", () => {
     await waitForCondition(() => db.getWorker(swarm.id, reviewer.name)?.state === "waiting" && !db.getPendingDispatch(swarm.id, reviewer.name));
     const firstC2VerdictSeq = getRepeatedFindingRepairGate(db, swarm.id, author.name)!.verdict_seq;
 
-    // Refresh verdict_seq via same-SHA re-review by original verifier.
+    // Refresh verdict_seq via same-SHA re-review:
+    // (a) Changing Finding-ID (GATE-INVARIANT-01 -> GATE-INVARIANT-02) drops the old ID so binding old ID fails.
+    failMode = "recheck_b";
     await engine.postMessage({
       swarm_id: swarm.id,
       sender: "coordinator",
       tag: "brief",
-      text: `[brief] @${reviewer.name} recheck ${c2}`,
+      text: `[brief] @${reviewer.name} recheck ${c2} with updated finding`,
     });
-    await waitForCondition(() => reviewCap.length === 3 && (getRepeatedFindingRepairGate(db, swarm.id, author.name)?.verdict_seq ?? 0) > firstC2VerdictSeq);
+    await waitForCondition(
+      () =>
+        reviewCap.length === 3 &&
+        (getRepeatedFindingRepairGate(db, swarm.id, author.name)?.verdict_seq ?? 0) > firstC2VerdictSeq &&
+        db.getWorker(swarm.id, reviewer.name)?.state === "waiting" &&
+        !db.getPendingDispatch(swarm.id, reviewer.name),
+    );
+    const recheckBSeq = getRepeatedFindingRepairGate(db, swarm.id, author.name)!.verdict_seq;
+    assert.deepEqual(getRepeatedFindingRepairGate(db, swarm.id, author.name)?.finding_ids, ["GATE-INVARIANT-02"]);
+    const staleIdAfterChange = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${author.name} stale id A on verdict B`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c2,
+        verdict_seq: recheckBSeq,
+        finding_id: "GATE-INVARIANT-01",
+        violated_rule: "Rule",
+        blocked_counterexample: "Counterexample",
+        preserved_positive_case: "Positive",
+        reverification: "Verify",
+      },
+    });
+    assert.deepEqual(staleIdAfterChange.woken, []);
+    assert.equal(staleIdAfterChange.repair_dispatch?.[0]?.reason, "mismatched_finding_id");
+
+    // (b) Same-SHA re-review with NO Finding-ID clears finding_ids so neither old ID nor arbitrary ID is accepted.
+    failMode = "recheck_none";
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewer.name} recheck ${c2} without finding id`,
+    });
+    await waitForCondition(
+      () =>
+        reviewCap.length === 4 &&
+        (getRepeatedFindingRepairGate(db, swarm.id, author.name)?.verdict_seq ?? 0) > recheckBSeq &&
+        db.getWorker(swarm.id, reviewer.name)?.state === "waiting" &&
+        !db.getPendingDispatch(swarm.id, reviewer.name),
+    );
+    const recheckNoneSeq = getRepeatedFindingRepairGate(db, swarm.id, author.name)!.verdict_seq;
+    assert.deepEqual(getRepeatedFindingRepairGate(db, swarm.id, author.name)?.finding_ids, []);
+    const bindWithoutId = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${author.name} old id on idless verdict`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c2,
+        verdict_seq: recheckNoneSeq,
+        finding_id: "GATE-INVARIANT-02",
+        violated_rule: "Rule",
+        blocked_counterexample: "Counterexample",
+        preserved_positive_case: "Positive",
+        reverification: "Verify",
+      },
+    });
+    assert.deepEqual(bindWithoutId.woken, []);
+    assert.equal(bindWithoutId.repair_dispatch?.[0]?.reason, "mismatched_finding_id");
+
+    // (c) Same-SHA re-review retaining GATE-INVARIANT-01 allows binding that current verdict once.
+    failMode = "recheck_a";
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewer.name} recheck ${c2} retaining id A`,
+    });
+    await waitForCondition(
+      () =>
+        reviewCap.length === 5 &&
+        (getRepeatedFindingRepairGate(db, swarm.id, author.name)?.verdict_seq ?? 0) > recheckNoneSeq &&
+        db.getWorker(swarm.id, reviewer.name)?.state === "waiting" &&
+        !db.getPendingDispatch(swarm.id, reviewer.name),
+    );
     const activeVerdictSeq = getRepeatedFindingRepairGate(db, swarm.id, author.name)!.verdict_seq;
+    assert.deepEqual(getRepeatedFindingRepairGate(db, swarm.id, author.name)?.finding_ids, ["GATE-INVARIANT-01"]);
     const callsPaused = codexCap.length;
 
     // 3. @all and @#main broadcasts persist on board, wake @helper ONLY, never wake gated @dev.
@@ -3630,7 +3717,7 @@ describe("review scheduling & delivery protocol gating", () => {
     await waitForCondition(() => claudeCap.length === peerCallsBefore + 2 && db.getWorker(swarm.id, peer.name)?.state === "waiting");
     assert.equal(codexCap.length, callsPaused);
 
-    // 4. Stale verdict_seq (firstC2VerdictSeq < activeVerdictSeq) & wrong finding_id are blocked.
+    // 4. Stale verdict_seq (firstC2VerdictSeq & recheckBSeq < activeVerdictSeq) & wrong finding_id are blocked.
     const staleVerdict = await engine.postMessage({
       swarm_id: swarm.id,
       sender: "coordinator",
@@ -3639,8 +3726,8 @@ describe("review scheduling & delivery protocol gating", () => {
       repair_recovery: {
         recipient: author.name,
         target_sha: c2,
-        verdict_seq: firstC2VerdictSeq,
-        finding_id: "GATE-INVARIANT-01",
+        verdict_seq: recheckBSeq,
+        finding_id: "GATE-INVARIANT-02",
         violated_rule: "Rule",
         blocked_counterexample: "Counterexample",
         preserved_positive_case: "Positive",
@@ -3683,7 +3770,8 @@ describe("review scheduling & delivery protocol gating", () => {
     assert.equal(db.getPendingDispatch(swarm.id, author.name), null);
     assert.equal(codexCap.length, callsPaused);
 
-    // 6. Concurrent valid repair_recovery requests race safely: exactly ONE wakes the author.
+    // 6. Concurrent valid repair_recovery requests race safely: exactly ONE wakes the author,
+    // and the non-empty plain text message delivered to the author includes ALL validated fields.
     const validRecovery = {
       recipient: author.name,
       target_sha: c2,
@@ -3698,15 +3786,24 @@ describe("review scheduling & delivery protocol gating", () => {
       engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @${author.name} r1`, repair_recovery: validRecovery }),
       engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @${author.name} r2`, repair_recovery: validRecovery }),
     ]);
-    const wokenCount = [raceA, raceB].filter((r) => r.woken.includes(author.name)).length;
-    assert.equal(wokenCount, 1);
+    const wokenRes = [raceA, raceB].filter((r) => r.woken.includes(author.name));
+    assert.equal(wokenRes.length, 1);
     await waitForCondition(() => codexCap.length === callsPaused + 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+    const deliveredPrompt = codexCap[codexCap.length - 1]!.prompt;
+    assert.ok(deliveredPrompt.includes(c2));
+    assert.ok(deliveredPrompt.includes(`#${activeVerdictSeq}`));
+    assert.ok(deliveredPrompt.includes("GATE-INVARIANT-01"));
+    assert.ok(deliveredPrompt.includes(validRecovery.violated_rule));
+    assert.ok(deliveredPrompt.includes(validRecovery.blocked_counterexample));
+    assert.ok(deliveredPrompt.includes(validRecovery.preserved_positive_case));
+    assert.ok(deliveredPrompt.includes(validRecovery.reverification));
+    assert.ok(wokenRes[0]!.message.text.includes(validRecovery.violated_rule));
 
     // 7. New commit + review_pass clears the repeat gate.
     failMode = "pass";
     const c3 = await commitInAuthor(author, "edge.ts", "export const step = 3;\n", "c3");
     await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c3}` });
-    await waitForCondition(() => reviewCap.length === 4 && db.getOpenDeliverable(author.id)?.state === "approved");
+    await waitForCondition(() => reviewCap.length === 6 && db.getOpenDeliverable(author.id)?.state === "approved");
     assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name), null);
   });
 

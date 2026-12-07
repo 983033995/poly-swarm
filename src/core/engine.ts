@@ -197,6 +197,7 @@ import {
   type TeamTaskRecoveryRecord,
 } from "./staff_scheduler.js";
 import { fetchHostConversationMeta, hasHostConversationEnv } from "./host_conversations.js";
+import { detectPlainTextRepairConflict, formatBoardPostWithRepairRecovery } from "./task_brief.js";
 import { aggregateNormalizedUsage, buildSessionTurnUsageItem } from "./pricing.js";
 import {
   buildEffectiveGlobalUiLayer,
@@ -2729,15 +2730,29 @@ export class PolySwarmEngine extends EventEmitter {
   }> {
     const swarm = this.assertSwarmWritable(input.swarm_id);
 
+    const repairInput = input.repair_recovery ?? null;
+    const explicitRepairRecipient = repairInput?.recipient?.trim().toLowerCase().replace(/^@/, "") || null;
+    const plainRepairConflict = repairInput ? detectPlainTextRepairConflict(input.text, repairInput) : null;
+    const formattedInputText =
+      repairInput && !plainRepairConflict ? formatBoardPostWithRepairRecovery(input.text, repairInput) : input.text;
+
     const resolvedTag: MessageTag =
-      input.tag ?? (input.repair_recovery && (input.sender === "coordinator" || input.sender === "user") ? "brief" : inferMessageTag(input.text));
+      input.tag ?? (repairInput && (input.sender === "coordinator" || input.sender === "user") ? "brief" : inferMessageTag(formattedInputText));
     const workers = this.db.listWorkers(input.swarm_id);
     const workerByName = new Map(workers.map((w) => [w.name, w]));
     const seatMap = new Map(
       this.db.listSwarmSeatLifecycles(input.swarm_id).map((s) => [s.worker_id, s]),
     );
     const senderWorker = workerByName.get(input.sender);
-    const preSignals = parseMessageSignals(input.text);
+    const preSignals = parseMessageSignals(formattedInputText);
+    const explicitRepairMismatch = Boolean(
+      repairInput &&
+        explicitRepairRecipient &&
+        !preSignals.hasAll &&
+        preSignals.channelMentions.length === 0 &&
+        (!preSignals.mentions.includes(explicitRepairRecipient) ||
+          preSignals.mentions.some((m) => m !== explicitRepairRecipient && m !== "coordinator")),
+    );
     const host = this.reviewSchedulingHost();
 
     const senderIsAuthor = Boolean(
@@ -2752,7 +2767,7 @@ export class PolySwarmEngine extends EventEmitter {
     const blockGenericVerifierOnIsolatedDone = senderIsIsolatedAuthor && resolvedTag === "done";
 
     let effectiveTag: MessageTag = resolvedTag;
-    let effectiveText: string = input.text;
+    let effectiveText: string = formattedInputText;
     let effectiveSuppressWake = managedDevelopment || Boolean(input.suppressWake);
 
     // Pre-validate verifier verdicts against isolated authors or bound assignments before persisting on the board.
@@ -3018,9 +3033,7 @@ export class PolySwarmEngine extends EventEmitter {
     const isolatedBriefTargets: Array<{ verifier: WorkerRecord; author: WorkerRecord; evalOid: string; deliverable: WorkerDeliverableRecord }> = [];
     const reviewDispatch: Array<{ reviewer: string; status: "blocked" | "queued"; reason: string }> = [];
     const repairDispatch: RepairRecoveryDispatchResult[] = [];
-    const repairInput = input.repair_recovery ?? null;
-    const explicitRepairRecipient = repairInput?.recipient?.trim().toLowerCase().replace(/^@/, "") || null;
-    if (formalExplicitVerifiers.length > 0) {
+    if (formalExplicitVerifiers.length > 0 && !(repairInput && (explicitRepairMismatch || plainRepairConflict))) {
       const seenInheritAuthors = new Set<string>();
       for (const v of formalExplicitVerifiers) {
         const targetAuthor = v.review_of ? workerByName.get(v.review_of) : undefined;
@@ -3215,6 +3228,23 @@ export class PolySwarmEngine extends EventEmitter {
           if (w && (w.role === "author" || w.role === "worker")) {
             const freshOpen = this.db.getOpenDeliverable(w.id);
             const activeGate = getActiveRepeatedFindingGate(this.db, input.swarm_id, w, freshOpen);
+            if (repairInput && explicitRepairRecipient && explicitRepairRecipient !== w.name) {
+              if (sigs.mentions.includes(w.name)) {
+                handledRepairInput = true;
+                repairDispatch.push({
+                  author: w.name,
+                  status: "blocked",
+                  reason: "mismatched_recipient",
+                });
+                continue;
+              }
+              if (activeGate) {
+                continue;
+              }
+              if (explicitRepairMismatch || plainRepairConflict) {
+                continue;
+              }
+            }
             const repairAppliesToWorker = Boolean(
               repairInput &&
                 (explicitRepairRecipient
@@ -3232,6 +3262,7 @@ export class PolySwarmEngine extends EventEmitter {
                 suppressWake: effectiveSuppressWake,
                 signals: sigs,
                 repairInput,
+                plainTextConflict: plainRepairConflict,
                 openDeliverable: freshOpen,
                 gate: activeGate,
               });
@@ -3272,6 +3303,8 @@ export class PolySwarmEngine extends EventEmitter {
               }
               continue;
             }
+          } else if (repairInput && (explicitRepairMismatch || plainRepairConflict)) {
+            continue;
           }
           if (w?.role === "verifier") {
             const existingP = this.db.getPendingDispatch(input.swarm_id, wName);
@@ -3317,6 +3350,7 @@ export class PolySwarmEngine extends EventEmitter {
             "";
           const targetWorker = fallbackTargetName ? workerByName.get(fallbackTargetName) : undefined;
           let blockReason = "ambiguous_target";
+          let missingFields: string[] | undefined;
           if (!targetWorker) {
             blockReason = fallbackTargetName ? "unknown_recipient" : "ambiguous_target";
           } else if (!this.isSeatActive(targetWorker, seatMap)) {
@@ -3333,15 +3367,18 @@ export class PolySwarmEngine extends EventEmitter {
               suppressWake: effectiveSuppressWake,
               signals: sigs,
               repairInput,
+              plainTextConflict: plainRepairConflict,
               openDeliverable: this.db.getOpenDeliverable(targetWorker.id),
               gate: getActiveRepeatedFindingGate(this.db, input.swarm_id, targetWorker),
             });
             blockReason = check.ok ? "ambiguous_target" : check.reason;
+            if (!check.ok && check.missing?.length) missingFields = check.missing;
           }
           repairDispatch.push({
             author: fallbackTargetName || "(unknown)",
             status: "blocked",
             reason: blockReason,
+            ...(missingFields ? { missing: missingFields } : {}),
           });
         }
       } else if (repairInput) {
@@ -3556,17 +3593,13 @@ export class PolySwarmEngine extends EventEmitter {
                 ? getActiveRepeatedFindingGate(this.db, input.swarm_id, targetAuthor, openDeliverable)
                 : null;
               if (existingGate && openDeliverable) {
-                const newIds = [...extractStableReviewFindingIds(effectiveText)];
-                const mergedIds =
-                  newIds.length > 0
-                    ? [...new Set([...existingGate.finding_ids, ...newIds])]
-                    : existingGate.finding_ids;
+                const currentVerdictIds = [...extractStableReviewFindingIds(effectiveText)];
                 setRepeatedFindingRepairGate(this.db, {
                   ...existingGate,
                   review_epoch: openDeliverable.review_epoch,
                   verdict_seq: msg.seq,
                   verdict_review_id: recResult.reviewId,
-                  finding_ids: mergedIds,
+                  finding_ids: currentVerdictIds,
                   status: "paused",
                   scheduled_seq: null,
                   scheduled_request_id: null,

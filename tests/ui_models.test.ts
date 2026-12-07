@@ -432,7 +432,7 @@ describe("personal team task", () => {
     const stages = {
       assigned: 1, implementing: 1, reviewing: 1, revising: 1, needs_attention: 1, reviewed: 1, merged: 1,
     } satisfies Record<TeamTaskStage, 1>;
-    const actors = { author: 1, reviewer: 1, user: 1 } satisfies Record<Exclude<TeamTaskNextActor, null>, 1>;
+    const actors = { author: 1, reviewer: 1, coordinator: 1, user: 1 } satisfies Record<Exclude<TeamTaskNextActor, null>, 1>;
     const reasons = {
       preparing: 1, preparation_failed: 1, preparation_interrupted: 1, write_outcome_unknown: 1,
       review_retry_limit: 1, repeated_finding: 1, review_blocked: 1, same_sha_rereview_blocked: 1, seat_unavailable: 1,

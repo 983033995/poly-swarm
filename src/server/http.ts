@@ -5,7 +5,7 @@ import fs from "node:fs";
 import http from "node:http";
 import { z } from "zod";
 import { isValidBackendId } from "../core/config.js";
-import { formatBoardPostWithRepairRecovery, REPAIR_RECOVERY_INPUT_SCHEMA } from "../core/task_brief.js";
+import { REPAIR_RECOVERY_INPUT_SCHEMA } from "../core/task_brief.js";
 import { STAFF_AVATAR_IDS } from "../shared/avatars.js";
 import type { PolySwarmEngine } from "../core/engine.js";
 import {
@@ -605,13 +605,12 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           }
           repairRecovery = parsedRepair.data;
         }
-        const postText = formatBoardPostWithRepairRecovery(String(body.text || ""), repairRecovery);
         const result = await engine.postMessage({
           swarm_id: swarmId,
           sender: "user",
           channel: typeof body.channel === "string" ? body.channel : "main",
           tag: repairRecovery ? "brief" : "update",
-          text: postText,
+          text: String(body.text || ""),
           suppressWake,
           repair_recovery: repairRecovery,
         });

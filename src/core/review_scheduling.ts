@@ -14,6 +14,7 @@ import type {
 } from "../shared/types.js";
 import { parseMessageSignals, type ParsedMessageSignals, type PolySwarmDB } from "./db.js";
 import type { StaffScheduleReceipt } from "./staff_scheduler.js";
+import { extractTopLevelFindingIds } from "./task_brief.js";
 
 export const FULL_HEX_OID_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 export const STABLE_FINDING_ID_RE = /^[A-Za-z][A-Za-z0-9._/-]{2,63}$/;
@@ -368,6 +369,13 @@ function findLegacyRepeatedFindingGate(
   const latestFail = [...reviews]
     .filter((review) => review.decision === "fail" && review.board_seq != null)
     .sort((a, b) => (b.board_seq ?? 0) - (a.board_seq ?? 0) || b.created_at - a.created_at)[0];
+  const latestFailMsg =
+    latestFail?.board_seq != null ? db.getMessagesBySeqs(swarmId, [latestFail.board_seq])[0] : undefined;
+  const latestFailIds = latestFailMsg ? [...extractStableReviewFindingIds(latestFailMsg.text)] : null;
+  const legacyFindingIds =
+    latestFail?.board_seq != null && latestFail.board_seq > candidate.seq
+      ? (latestFailIds ?? [])
+      : (latestFailIds && latestFailIds.length > 0 ? latestFailIds : [findingId]);
 
   return {
     version: 1,
@@ -381,7 +389,7 @@ function findLegacyRepeatedFindingGate(
     verdict_review_id: latestFail?.id ?? null,
     previous_oid: previousOid,
     previous_seq: previousSeq,
-    finding_ids: [findingId],
+    finding_ids: legacyFindingIds,
     stall_seq: candidate.seq,
     status: "paused",
     scheduled_seq: null,
@@ -427,12 +435,25 @@ export function validateRepairRecoveryAttempt(params: {
   suppressWake: boolean;
   signals: ParsedMessageSignals;
   repairInput: RepairRecoveryInput;
+  plainTextConflict?: string | null;
   openDeliverable: WorkerDeliverableRecord | null;
   gate: RepeatedFindingRepairGateRecord | null;
 }):
   | { ok: true; gate: RepeatedFindingRepairGateRecord | null }
   | { ok: false; reason: string; missing?: string[] } {
-  const { db, swarmId, author, sender, tag, suppressWake, signals, repairInput, openDeliverable, gate } = params;
+  const {
+    db,
+    swarmId,
+    author,
+    sender,
+    tag,
+    suppressWake,
+    signals,
+    repairInput,
+    plainTextConflict,
+    openDeliverable,
+    gate,
+  } = params;
 
   if (sender !== "coordinator" && sender !== "user") {
     return { ok: false, reason: "repair_recovery_requires_coordinator_or_user" };
@@ -453,6 +474,9 @@ export function validateRepairRecoveryAttempt(params: {
     signals.mentions.some((m) => m !== author.name && m !== "coordinator")
   ) {
     return { ok: false, reason: "ambiguous_target" };
+  }
+  if (plainTextConflict) {
+    return { ok: false, reason: plainTextConflict };
   }
 
   const missing: string[] = [];
@@ -500,6 +524,10 @@ export function validateRepairRecoveryAttempt(params: {
       return { ok: false, reason: "expired_or_mismatched_verdict" };
     }
     if (!gate.finding_ids.includes(normalizedFinding)) {
+      return { ok: false, reason: "mismatched_finding_id" };
+    }
+    const gateVerdictMsg = db.getMessagesBySeqs(swarmId, [gate.verdict_seq])[0];
+    if (gateVerdictMsg && !extractStableReviewFindingIds(gateVerdictMsg.text).has(normalizedFinding)) {
       return { ok: false, reason: "mismatched_finding_id" };
     }
     return { ok: true, gate };
@@ -922,36 +950,7 @@ export function buildVerifierReviewProtocol(options?: {
 
 /** Extract only explicit top-level finding declarations, never IDs copied from quoted or code examples. */
 export function extractStableReviewFindingIds(text: string): Set<string> {
-  const ids = new Set<string>();
-  let fenced = false;
-  let fenceMarker = "";
-  let fenceLength = 0;
-  for (const line of text.split(/\r?\n/)) {
-    const fenceOpen = /^\s*(`{3,}|~{3,})(?:[^`~].*)?$/.exec(line);
-    if (!fenced && fenceOpen) {
-      fenced = true;
-      fenceMarker = fenceOpen[1]![0]!;
-      fenceLength = fenceOpen[1]!.length;
-      continue;
-    }
-    if (fenced) {
-      const fenceClose = /^\s*(`+|~+)\s*$/.exec(line);
-      if (
-        fenceClose &&
-        fenceClose[1]![0] === fenceMarker &&
-        fenceClose[1]!.length >= fenceLength
-      ) {
-        fenced = false;
-        fenceMarker = "";
-        fenceLength = 0;
-      }
-      continue;
-    }
-    if (line.startsWith(">") || line.trim() !== line) continue;
-    const match = /^Finding-ID:\s*([A-Za-z][A-Za-z0-9._/-]{2,63})\s*$/i.exec(line);
-    if (match) ids.add(match[1]!.toUpperCase());
-  }
-  return ids;
+  return extractTopLevelFindingIds(text);
 }
 
 export function isIsolatedWriteSeat(worker: Pick<WorkerRecord, "workspace_mode">): boolean {

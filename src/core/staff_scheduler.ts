@@ -350,7 +350,7 @@ export function deriveTeamTaskProjection(facts: TeamTaskProjectionFacts): TeamTa
   }
 
   if (facts.repeatedFindingPause) {
-    return make("needs_attention", "user", "repeated_finding", {
+    return make("needs_attention", "coordinator", "repeated_finding", {
       worker_name: facts.authorName,
       seq: facts.repeatedFindingPause.seq,
       sha: facts.repeatedFindingPause.sha,

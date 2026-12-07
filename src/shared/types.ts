@@ -1242,7 +1242,7 @@ export type TeamTaskStage =
   | "reviewed"
   | "merged";
 
-export type TeamTaskNextActor = "author" | "reviewer" | "user" | null;
+export type TeamTaskNextActor = "author" | "reviewer" | "coordinator" | "user" | null;
 
 export type TeamTaskReasonCode =
   | "preparing"

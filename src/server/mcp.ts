@@ -28,8 +28,8 @@ import { runTeamAction, SESSION_FIELDS, SURFACE, TEAM_ACTION_SCHEMA } from "./te
 import { formatDispatchGraphSummary } from "../core/graph.js";
 import {
   ASSIGNMENT_BRIEF,
-  formatBoardPostWithRepairRecovery,
   hasRepairRecoverySignal,
+  mergeRepairRecoveryInputs,
   REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA,
   REPAIR_RECOVERY_INPUT_SCHEMA,
   renderRepairRecoveryBrief,
@@ -1464,15 +1464,38 @@ export function createPolySwarmMcpServer(
           const isRepairObj = hasRepairRecoverySignal(brief as Record<string, unknown>);
           if (isRepairObj) {
             const repairBrief = brief as z.infer<typeof REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA>;
-            if (repairRecovery?.recipient && repairRecovery.recipient.trim().toLowerCase().replace(/^@/, "") !== repairBrief.recipient) {
-              return errJson("repair_recovery.recipient conflicts with brief.recipient.");
+            const merged = mergeRepairRecoveryInputs(repairBrief, repairRecovery);
+            if (!merged.ok) {
+              return errJson(`repair_recovery.${merged.conflictField} conflicts with brief.${merged.conflictField}.`);
             }
-            repairRecovery = { ...repairBrief, ...(repairRecovery ?? {}), recipient: repairBrief.recipient };
-            bodyText = renderRepairRecoveryBrief(repairBrief);
+            repairRecovery = merged.merged;
+            bodyText = renderRepairRecoveryBrief({
+              ...repairRecovery,
+              ...(repairBrief.evidence ? { evidence: repairBrief.evidence } : {}),
+              ...(repairBrief.deliverable ? { deliverable: repairBrief.deliverable } : {}),
+            });
           } else {
-            bodyText = renderTaskBrief(brief as z.infer<typeof ASSIGNMENT_BRIEF>);
+            const assignBrief = brief as z.infer<typeof ASSIGNMENT_BRIEF> & { recipient: string };
             if (repairRecovery) {
-              repairRecovery = { ...repairRecovery, recipient: repairRecovery.recipient ?? brief.recipient };
+              const merged = mergeRepairRecoveryInputs(
+                {
+                  recipient: assignBrief.recipient,
+                  objective: assignBrief.objective,
+                  ...(assignBrief.constraints ? { constraints: assignBrief.constraints } : {}),
+                },
+                repairRecovery,
+              );
+              if (!merged.ok) {
+                return errJson(`repair_recovery.${merged.conflictField} conflicts with brief.${merged.conflictField}.`);
+              }
+              repairRecovery = merged.merged;
+              bodyText = renderRepairRecoveryBrief({
+                ...repairRecovery,
+                ...(assignBrief.evidence ? { evidence: assignBrief.evidence } : {}),
+                deliverable: assignBrief.deliverable,
+              });
+            } else {
+              bodyText = renderTaskBrief(assignBrief);
             }
           }
           const signals = parseMessageSignals(bodyText);
@@ -1482,7 +1505,7 @@ export function createPolySwarmMcpServer(
         }
         const postText = brief
           ? `@${brief.recipient} ${bodyText}`
-          : formatBoardPostWithRepairRecovery(args.text as string, repairRecovery);
+          : (args.text as string);
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: args.sender ?? "coordinator",
@@ -1959,13 +1982,12 @@ export function createPolySwarmMcpServer(
       try {
         const suppressWake = Boolean(args.suppress_wake);
         const repairRecovery = args.repair_recovery ?? null;
-        const postText = formatBoardPostWithRepairRecovery(args.text, repairRecovery);
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: "user",
           channel: args.channel ?? "main",
           tag: repairRecovery ? "brief" : "update",
-          text: postText,
+          text: args.text,
           suppressWake,
           repair_recovery: repairRecovery,
         });

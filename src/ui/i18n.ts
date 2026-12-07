@@ -365,6 +365,7 @@ const taskCopy: Record<TeamTaskStage | NonNullable<TeamTaskNextActor> | TeamTask
   merged: ["已合入", "Merged"],
   author: ["作者", "Author"],
   reviewer: ["审校员", "Reviewer"],
+  coordinator: ["主会话协调者", "Coordinator"],
   user: ["你", "You"],
   preparing: ["准备中，请勿重复派发。", "Preparing. Do not dispatch again."],
   preparation_failed: ["准备失败，请查看原因后再试。", "Preparation failed. Check the cause before retrying."],
