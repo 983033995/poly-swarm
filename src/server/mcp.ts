@@ -28,6 +28,7 @@ import { runTeamAction, SESSION_FIELDS, SURFACE, TEAM_ACTION_SCHEMA } from "./te
 import { formatDispatchGraphSummary } from "../core/graph.js";
 import {
   ASSIGNMENT_BRIEF,
+  detectPlainTextRepairConflict,
   hasRepairRecoverySignal,
   mergeRepairRecoveryInputs,
   REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA,
@@ -1462,41 +1463,45 @@ export function createPolySwarmMcpServer(
         if (brief) {
           if (!engine.db.getWorker(args.swarm_id, brief.recipient)) return errJson("Unknown brief recipient.");
           const isRepairObj = hasRepairRecoverySignal(brief as Record<string, unknown>);
-          if (isRepairObj) {
-            const repairBrief = brief as z.infer<typeof REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA>;
-            const merged = mergeRepairRecoveryInputs(repairBrief, repairRecovery);
+          if (isRepairObj || repairRecovery) {
+            const structuredBrief = brief as {
+              recipient: string;
+              objective?: string;
+              evidence?: string;
+              deliverable?: string;
+              constraints?: string;
+            };
+            const primaryInput = isRepairObj
+              ? (brief as z.infer<typeof REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA>)
+              : {
+                  recipient: structuredBrief.recipient,
+                  objective: structuredBrief.objective,
+                  ...(structuredBrief.constraints ? { constraints: structuredBrief.constraints } : {}),
+                };
+            const merged = mergeRepairRecoveryInputs(primaryInput, repairRecovery);
             if (!merged.ok) {
               return errJson(`repair_recovery.${merged.conflictField} conflicts with brief.${merged.conflictField}.`);
             }
             repairRecovery = merged.merged;
+            const briefTextParts = [
+              structuredBrief.objective,
+              structuredBrief.evidence,
+              structuredBrief.deliverable,
+              structuredBrief.constraints,
+            ]
+              .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+              .join("\n\n");
+            const textConflict = detectPlainTextRepairConflict(briefTextParts, repairRecovery);
+            if (textConflict) {
+              return errJson(`repair_recovery conflicts with brief text (${textConflict}).`);
+            }
             bodyText = renderRepairRecoveryBrief({
               ...repairRecovery,
-              ...(repairBrief.evidence ? { evidence: repairBrief.evidence } : {}),
-              ...(repairBrief.deliverable ? { deliverable: repairBrief.deliverable } : {}),
+              ...(structuredBrief.evidence ? { evidence: structuredBrief.evidence } : {}),
+              ...(structuredBrief.deliverable ? { deliverable: structuredBrief.deliverable } : {}),
             });
           } else {
-            const assignBrief = brief as z.infer<typeof ASSIGNMENT_BRIEF> & { recipient: string };
-            if (repairRecovery) {
-              const merged = mergeRepairRecoveryInputs(
-                {
-                  recipient: assignBrief.recipient,
-                  objective: assignBrief.objective,
-                  ...(assignBrief.constraints ? { constraints: assignBrief.constraints } : {}),
-                },
-                repairRecovery,
-              );
-              if (!merged.ok) {
-                return errJson(`repair_recovery.${merged.conflictField} conflicts with brief.${merged.conflictField}.`);
-              }
-              repairRecovery = merged.merged;
-              bodyText = renderRepairRecoveryBrief({
-                ...repairRecovery,
-                ...(assignBrief.evidence ? { evidence: assignBrief.evidence } : {}),
-                deliverable: assignBrief.deliverable,
-              });
-            } else {
-              bodyText = renderTaskBrief(assignBrief);
-            }
+            bodyText = renderTaskBrief(brief as z.infer<typeof ASSIGNMENT_BRIEF>);
           }
           const signals = parseMessageSignals(bodyText);
           if (signals.hasAll || signals.channelMentions.length || signals.mentions.some(n => n !== brief.recipient && n !== "coordinator")) {

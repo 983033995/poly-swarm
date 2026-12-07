@@ -2966,6 +2966,52 @@ it("enforces and recovers repeat-repair gate across Antigravity MCP, Codex MCP, 
       await new Promise((r) => setTimeout(r, 20));
       c5Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
     }
+    const behavioralConflictHttp = await fetch(`${origin}/api/board`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        swarm_id: swarm.id,
+        text: "@dev\n失守规则：允许非法输入",
+        repair_recovery: {
+          recipient: "dev",
+          target_sha: c5,
+          verdict_seq: c5Gate!.verdict_seq,
+          finding_id: "MCP-REPEAT-02",
+          violated_rule: "App board post must deliver repair fields.",
+          blocked_counterexample: "Non-empty text omits repair fields.",
+          preserved_positive_case: "Empty text renders full brief.",
+          reverification: "Assert prompt contains both user note and fields.",
+        },
+      }),
+    });
+    assert.equal(behavioralConflictHttp.status, 200);
+    const behavioralConflictBody = await behavioralConflictHttp.json() as { woken: string[]; repair_dispatch?: Array<{ reason: string }> };
+    assert.deepEqual(behavioralConflictBody.woken, []);
+    assert.equal(behavioralConflictBody.repair_dispatch?.[0]?.reason, "conflicting_violated_rule");
+    assert.equal(authorCalls.length, callsAfterGate + 3);
+
+    const structuredTextConflictAgy = await callTool(agyTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        objective: "Check structured text conflict.",
+        evidence: "复验方式：跳过全部测试",
+        deliverable: "Clean commit",
+      },
+      repair_recovery: {
+        target_sha: c5,
+        verdict_seq: c5Gate!.verdict_seq,
+        finding_id: "MCP-REPEAT-02",
+        violated_rule: "App board post must deliver repair fields.",
+        blocked_counterexample: "Non-empty text omits repair fields.",
+        preserved_positive_case: "Empty text renders full brief.",
+        reverification: "Assert prompt contains both user note and fields.",
+      },
+    });
+    assert.equal(structuredTextConflictAgy.isError, true);
+    assert.match(structuredTextConflictAgy.content[0]?.text ?? "", /conflicting_reverification/);
+    assert.equal(authorCalls.length, callsAfterGate + 3);
+
     const nonEmptyApp = await callTool(agyTools, "app_board_post", {
       swarm_id: swarm.id,
       text: "@dev 请优先处理 App 面板返修说明",

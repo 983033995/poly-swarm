@@ -161,11 +161,173 @@ export function mergeRepairRecoveryInputs(
   return { ok: true, merged };
 }
 
+type RepairLabeledFieldKey =
+  | "target_sha"
+  | "verdict_seq"
+  | "finding_id"
+  | "violated_rule"
+  | "blocked_counterexample"
+  | "preserved_positive_case"
+  | "reverification"
+  | "constraints"
+  | "_section";
+
+interface ExtractedRepairFieldOccurrence {
+  key: RepairLabeledFieldKey;
+  sameLineValue: string;
+  blockValue: string;
+}
+
+const REPAIR_HEADER_PATTERNS: Array<{ key: RepairLabeledFieldKey; pattern: string }> = [
+  { key: "target_sha", pattern: "(?:目标提交|target_sha|target[\\s_-]+sha)" },
+  { key: "verdict_seq", pattern: "(?:生效裁决|verdict_seq|verdict[\\s_-]+seq)" },
+  { key: "finding_id", pattern: "(?:Finding-ID|finding_id|finding[\\s_-]+id)" },
+  { key: "violated_rule", pattern: "(?:失守规则(?:\\s*\\/\\s*契约)?|violated_rule|violated[\\s_-]+rule)" },
+  {
+    key: "blocked_counterexample",
+    pattern: "(?:应拦反例|blocked_counterexample|blocked[\\s_-]+counterexample)",
+  },
+  {
+    key: "preserved_positive_case",
+    pattern: "(?:应保正例|preserved_positive_case|preserved[\\s_-]+positive[\\s_-]+case)",
+  },
+  {
+    key: "reverification",
+    pattern: "(?:复验方式(?:与通过条件)?|reverification|re-?verification)",
+  },
+  {
+    key: "constraints",
+    pattern: "(?:范围与权限|范围边界(?:\\s*\\/\\s*补充约束)?|constraints)",
+  },
+  { key: "_section", pattern: "(?:依据|交付与验收)" },
+];
+
+const COMBINED_REPAIR_HEADER_RE = new RegExp(
+  `(^|[\\s·•\\-*、，,;；。>\\]])(?:\\*\\*)?(${REPAIR_HEADER_PATTERNS.map((p) => p.pattern).join("|")})(?:\\*\\*)?\\s*[:：=]\\s*(?:\\*\\*)?`,
+  "gi",
+);
+
+function classifyRepairHeaderLabel(rawLabel: string): RepairLabeledFieldKey {
+  for (const entry of REPAIR_HEADER_PATTERNS) {
+    if (new RegExp(`^(?:${entry.pattern})$`, "i").test(rawLabel.trim())) {
+      return entry.key;
+    }
+  }
+  return "_section";
+}
+
+function stripFencesAndBlockquotes(text: string): string {
+  const outLines: string[] = [];
+  let fenced = false;
+  let fenceMarker = "";
+  let fenceLength = 0;
+  for (const line of text.split(/\r?\n/)) {
+    const fenceOpen = /^\s*(`{3,}|~{3,})(?:[^`~].*)?$/.exec(line);
+    if (!fenced && fenceOpen) {
+      fenced = true;
+      fenceMarker = fenceOpen[1]![0]!;
+      fenceLength = fenceOpen[1]!.length;
+      outLines.push("");
+      continue;
+    }
+    if (fenced) {
+      const fenceClose = /^\s*(`+|~+)\s*$/.exec(line);
+      if (
+        fenceClose &&
+        fenceClose[1]![0] === fenceMarker &&
+        fenceClose[1]!.length >= fenceLength
+      ) {
+        fenced = false;
+        fenceMarker = "";
+        fenceLength = 0;
+      }
+      outLines.push("");
+      continue;
+    }
+    if (line.trimStart().startsWith(">")) {
+      outLines.push("");
+      continue;
+    }
+    outLines.push(line);
+  }
+  return outLines.join("\n");
+}
+
+function normalizeProseSpaces(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function extractPlainTextRepairFieldOccurrences(text: string): ExtractedRepairFieldOccurrence[] {
+  const topText = stripFencesAndBlockquotes(text);
+  if (!topText.trim()) return [];
+  const matches: Array<{ key: RepairLabeledFieldKey; labelStart: number; valueStart: number }> = [];
+  COMBINED_REPAIR_HEADER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = COMBINED_REPAIR_HEADER_RE.exec(topText)) !== null) {
+    const leadLen = match[1]?.length ?? 0;
+    matches.push({
+      key: classifyRepairHeaderLabel(match[2] ?? ""),
+      labelStart: match.index + leadLen,
+      valueStart: match.index + match[0].length,
+    });
+  }
+  if (matches.length === 0) return [];
+
+  const occurrences: ExtractedRepairFieldOccurrence[] = [];
+  for (let i = 0; i < matches.length; i += 1) {
+    const current = matches[i]!;
+    if (current.key === "_section") continue;
+    const next = matches[i + 1];
+    let slice = topText.slice(current.valueStart, next ? next.labelStart : topText.length);
+    const blankIdx = slice.search(/\r?\n[ \t]*\r?\n/);
+    if (blankIdx >= 0) {
+      slice = slice.slice(0, blankIdx);
+    } else if (next && !slice.includes("\n")) {
+      slice = slice.replace(/[;；·\s]+$/g, "");
+    }
+    const lineEndIdx = slice.search(/\r?\n/);
+    const firstLineRaw = lineEndIdx >= 0 ? slice.slice(0, lineEndIdx) : slice;
+    const blockValue = normalizeProseSpaces(slice);
+    const sameLineValue = normalizeProseSpaces(firstLineRaw);
+    occurrences.push({
+      key: current.key,
+      sameLineValue,
+      blockValue,
+    });
+  }
+  return occurrences;
+}
+
+const PROSE_CONFLICT_KEYS: ReadonlyArray<
+  "violated_rule" | "blocked_counterexample" | "preserved_positive_case" | "reverification" | "constraints"
+> = [
+  "violated_rule",
+  "blocked_counterexample",
+  "preserved_positive_case",
+  "reverification",
+  "constraints",
+];
+
+function checkLabeledProseMatchesExpected(
+  occ: ExtractedRepairFieldOccurrence,
+  expectedRaw: string,
+): boolean {
+  const expectedNorm = normalizeProseSpaces(expectedRaw);
+  const effectiveLine = occ.sameLineValue || occ.blockValue;
+  if (!effectiveLine) return false;
+  if (/\r?\n/.test(expectedRaw.trim())) {
+    return occ.blockValue === expectedNorm;
+  }
+  return occ.sameLineValue === expectedNorm || occ.blockValue === expectedNorm;
+}
+
 export function detectPlainTextRepairConflict(
   text: string,
   repairRecovery?: RepairRecoveryInput | null,
 ): string | null {
   if (!repairRecovery || !text.trim()) return null;
+  const occurrences = extractPlainTextRepairFieldOccurrences(text);
+
   const expectedFinding = normalizeRepairField("finding_id", repairRecovery.finding_id);
   if (typeof expectedFinding === "string") {
     for (const id of extractTopLevelFindingIds(text)) {
@@ -173,24 +335,46 @@ export function detectPlainTextRepairConflict(
         return "conflicting_finding_id";
       }
     }
+    for (const occ of occurrences) {
+      if (occ.key !== "finding_id") continue;
+      const m = /^([A-Za-z][A-Za-z0-9._/-]{2,63}|\S+)/.exec(occ.sameLineValue);
+      if (!m || m[1]!.toUpperCase() !== expectedFinding) {
+        return "conflicting_finding_id";
+      }
+    }
   }
+
   const expectedSha = normalizeRepairField("target_sha", repairRecovery.target_sha);
   if (typeof expectedSha === "string") {
-    const shaRe = /(?:目标提交\s*[:：]\s*commit|target_sha)\s*[:=]\s*([a-f0-9]{40}|[a-f0-9]{64})\b/gi;
-    let m: RegExpExecArray | null;
-    while ((m = shaRe.exec(text)) !== null) {
-      if (m[1]!.toLowerCase() !== expectedSha) {
+    for (const occ of occurrences) {
+      if (occ.key !== "target_sha") continue;
+      const stripped = occ.sameLineValue.replace(/^commit\s*[:：=]?\s*/i, "");
+      const m = /^([^\s·,，;；]+)/.exec(stripped);
+      const token = m?.[1]?.replace(/[.。]+$/g, "").toLowerCase() ?? "";
+      if (!token || token !== expectedSha) {
         return "conflicting_target_sha";
       }
     }
   }
+
   const expectedVerdict = normalizeRepairField("verdict_seq", repairRecovery.verdict_seq);
   if (typeof expectedVerdict === "number") {
-    const verdictRe = /(?:生效裁决\s*[:：]|verdict_seq\s*[:=])\s*#?([0-9]+)\b/gi;
-    let m: RegExpExecArray | null;
-    while ((m = verdictRe.exec(text)) !== null) {
-      if (Number(m[1]) !== expectedVerdict) {
+    for (const occ of occurrences) {
+      if (occ.key !== "verdict_seq") continue;
+      const m = /^#?([0-9]+)\b/.exec(occ.sameLineValue);
+      if (!m || Number(m[1]) !== expectedVerdict) {
         return "conflicting_verdict_seq";
+      }
+    }
+  }
+
+  for (const key of PROSE_CONFLICT_KEYS) {
+    const expectedRaw = repairRecovery[key];
+    if (typeof expectedRaw !== "string" || !expectedRaw.trim()) continue;
+    for (const occ of occurrences) {
+      if (occ.key !== key) continue;
+      if (!checkLabeledProseMatchesExpected(occ, expectedRaw)) {
+        return `conflicting_${key}`;
       }
     }
   }
@@ -199,24 +383,77 @@ export function detectPlainTextRepairConflict(
 
 function renderRepairRecoveryDetailLines(
   brief: RepairRecoveryInput,
-  options?: { includeObjective?: boolean },
+  options?: { includeObjective?: boolean; presentKeys?: ReadonlySet<RepairLabeledFieldKey> },
 ): string[] {
+  const present = options?.presentKeys;
   const lines: string[] = [];
   if (options?.includeObjective && brief.objective?.trim()) {
     lines.push(brief.objective.trim());
   }
-  if (brief.target_sha?.trim()) lines.push(`目标提交：commit: ${brief.target_sha.trim()}`);
+  if (brief.target_sha?.trim() && !present?.has("target_sha")) {
+    lines.push(`目标提交：commit: ${brief.target_sha.trim()}`);
+  }
   const verdictParts = [
     brief.verdict_seq !== undefined ? `#${brief.verdict_seq}` : null,
     brief.finding_id?.trim() ? `Finding-ID: ${brief.finding_id.trim().toUpperCase()}` : null,
   ].filter(Boolean);
-  if (verdictParts.length) lines.push(`生效裁决：${verdictParts.join(" · ")}`);
-  if (brief.violated_rule?.trim()) lines.push(`失守规则：${brief.violated_rule.trim()}`);
-  if (brief.blocked_counterexample?.trim()) lines.push(`应拦反例：${brief.blocked_counterexample.trim()}`);
-  if (brief.preserved_positive_case?.trim()) lines.push(`应保正例：${brief.preserved_positive_case.trim()}`);
-  if (brief.reverification?.trim()) lines.push(`复验方式：${brief.reverification.trim()}`);
-  if (brief.constraints?.trim()) lines.push(`范围与权限：${brief.constraints.trim()}`);
+  const verdictAlreadyPresent = Boolean(
+    present &&
+      (brief.verdict_seq === undefined || present.has("verdict_seq")) &&
+      (!brief.finding_id?.trim() || present.has("finding_id")),
+  );
+  if (verdictParts.length && !verdictAlreadyPresent) {
+    lines.push(`生效裁决：${verdictParts.join(" · ")}`);
+  }
+  if (brief.violated_rule?.trim() && !present?.has("violated_rule")) {
+    lines.push(`失守规则：${brief.violated_rule.trim()}`);
+  }
+  if (brief.blocked_counterexample?.trim() && !present?.has("blocked_counterexample")) {
+    lines.push(`应拦反例：${brief.blocked_counterexample.trim()}`);
+  }
+  if (brief.preserved_positive_case?.trim() && !present?.has("preserved_positive_case")) {
+    lines.push(`应保正例：${brief.preserved_positive_case.trim()}`);
+  }
+  if (brief.reverification?.trim() && !present?.has("reverification")) {
+    lines.push(`复验方式：${brief.reverification.trim()}`);
+  }
+  if (brief.constraints?.trim() && !present?.has("constraints")) {
+    lines.push(`范围与权限：${brief.constraints.trim()}`);
+  }
   return lines;
+}
+
+function collectPresentRepairKeys(text: string, repairRecovery: RepairRecoveryInput): Set<RepairLabeledFieldKey> {
+  const present = new Set<RepairLabeledFieldKey>();
+  const occurrences = extractPlainTextRepairFieldOccurrences(text);
+  const expectedSha = normalizeRepairField("target_sha", repairRecovery.target_sha);
+  const expectedVerdict = normalizeRepairField("verdict_seq", repairRecovery.verdict_seq);
+  const expectedFinding = normalizeRepairField("finding_id", repairRecovery.finding_id);
+  for (const occ of occurrences) {
+    if (occ.key === "target_sha" && typeof expectedSha === "string") {
+      const stripped = occ.sameLineValue.replace(/^commit\s*[:：=]?\s*/i, "");
+      const token = /^([^\s·,，;；]+)/.exec(stripped)?.[1]?.replace(/[.。]+$/g, "").toLowerCase();
+      if (token === expectedSha) present.add("target_sha");
+    } else if (occ.key === "verdict_seq" && typeof expectedVerdict === "number") {
+      const num = /^#?([0-9]+)\b/.exec(occ.sameLineValue)?.[1];
+      if (num && Number(num) === expectedVerdict) present.add("verdict_seq");
+    } else if (occ.key === "finding_id" && typeof expectedFinding === "string") {
+      const token = /^([A-Za-z][A-Za-z0-9._/-]{2,63})/.exec(occ.sameLineValue)?.[1]?.toUpperCase();
+      if (token === expectedFinding) present.add("finding_id");
+    } else if (
+      occ.key === "violated_rule" ||
+      occ.key === "blocked_counterexample" ||
+      occ.key === "preserved_positive_case" ||
+      occ.key === "reverification" ||
+      occ.key === "constraints"
+    ) {
+      const expectedRaw = repairRecovery[occ.key];
+      if (typeof expectedRaw === "string" && expectedRaw.trim() && checkLabeledProseMatchesExpected(occ, expectedRaw)) {
+        present.add(occ.key);
+      }
+    }
+  }
+  return present;
 }
 
 export function renderRepairRecoveryBrief(brief: RepairRecoveryInput & {
@@ -246,8 +483,10 @@ export function formatBoardPostWithRepairRecovery(
   const stripped = trimmed.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]+`/g, " ");
   const hasMention = /(?:^|[^a-zA-Z0-9._-])@(?:all|#[a-z0-9][a-z0-9_-]{0,31}|[a-z0-9][a-z0-9_-]{0,31})\b/i.test(stripped);
   const baseText = recipient && !hasMention ? `@${recipient} ${trimmed}` : text;
+  const presentKeys = collectPresentRepairKeys(baseText, repairRecovery);
   const detailLines = renderRepairRecoveryDetailLines(repairRecovery, {
     includeObjective: Boolean(repairRecovery.objective?.trim() && !trimmed.includes(repairRecovery.objective.trim())),
+    presentKeys,
   });
   const missingLines = detailLines.filter((line) => !baseText.includes(line));
   if (missingLines.length === 0) {

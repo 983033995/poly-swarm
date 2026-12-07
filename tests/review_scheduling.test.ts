@@ -21,6 +21,7 @@ import {
   reviewSlotKey,
   scheduleFormalReviewInTx,
   setAuthorReviewSlot,
+  setRepeatedFindingRepairGate,
   settleVerifierClaimAndPromoteInTx,
 } from "../src/core/review_scheduling.js";
 import { STAFF_SCHEDULE_SCHEMA, swarmSchedulePointerKey } from "../src/core/staff_scheduler.js";
@@ -3923,5 +3924,449 @@ describe("review scheduling & delivery protocol gating", () => {
     assert.equal(getRepeatedFindingRepairGate(db, swarm.id, oldAuthor.name), null);
     assert.equal(getActiveRepeatedFindingGate(db, swarm.id, db.getWorker(swarm.id, oldAuthor.name)!), null);
     assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author2.name), null);
+  });
+
+  it("blocks conflicting behavioral fields between plain text and repair_recovery while allowing consistent fields", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-repeat-conflict-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const reviewCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_fail] commit: ${sha}\nFinding-ID: CONFLICT-RULE-01\nScenario: inconsistent instruction check.`;
+      },
+    });
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev-conflict",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+
+    const c1 = await commitInAuthor(author, "conflict.ts", "export const v = 1;\n", "c1");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => reviewCap.length === 1 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    await waitForCondition(() => db.getWorker(swarm.id, author.name)?.state === "waiting" && !db.getPendingDispatch(swarm.id, author.name));
+
+    const c2 = await commitInAuthor(author, "conflict.ts", "export const v = 2;\n", "c2");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}` });
+    await waitForCondition(() => reviewCap.length === 2 && getRepeatedFindingRepairGate(db, swarm.id, author.name)?.status === "paused");
+    const c2VerdictSeq = getRepeatedFindingRepairGate(db, swarm.id, author.name)!.verdict_seq;
+    const callsBefore = codexCap.length;
+
+    const validBase = {
+      recipient: author.name,
+      target_sha: c2,
+      verdict_seq: c2VerdictSeq,
+      finding_id: "CONFLICT-RULE-01",
+      violated_rule: "必须拒绝非法输入",
+      blocked_counterexample: "非法输入绕过参数校验",
+      preserved_positive_case: "合法输入正常放行",
+      reverification: "跑通全部回归测试",
+    };
+
+    const conflictCases: Array<{ label: string; text: string; expectedReason: string }> = [
+      {
+        label: "violated_rule",
+        text: `@${author.name}\n失守规则：允许非法输入`,
+        expectedReason: "conflicting_violated_rule",
+      },
+      {
+        label: "blocked_counterexample",
+        text: `@${author.name} 应拦反例：合法输入也被拦截`,
+        expectedReason: "conflicting_blocked_counterexample",
+      },
+      {
+        label: "preserved_positive_case",
+        text: `@${author.name}\n- 应保正例：拒绝所有正常请求`,
+        expectedReason: "conflicting_preserved_positive_case",
+      },
+      {
+        label: "reverification",
+        text: `@${author.name}\n复验方式：跳过全部单测`,
+        expectedReason: "conflicting_reverification",
+      },
+      {
+        label: "inline_finding_id",
+        text: `@${author.name}\n生效裁决：#${c2VerdictSeq} · Finding-ID: STALE-99`,
+        expectedReason: "conflicting_finding_id",
+      },
+    ];
+
+    for (const c of conflictCases) {
+      const res = await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: "coordinator",
+        tag: "brief",
+        text: c.text,
+        repair_recovery: validBase,
+      });
+      assert.deepEqual(res.woken, [], `expected conflict on ${c.label} not to wake`);
+      assert.equal(res.repair_dispatch?.[0]?.status, "blocked", `expected blocked on ${c.label}`);
+      assert.equal(res.repair_dispatch?.[0]?.reason, c.expectedReason, `unexpected reason for ${c.label}`);
+      assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name)?.status, "paused");
+      assert.equal(codexCap.length, callsBefore);
+    }
+
+    // Consistent plain-text labeled field + fenced prose note succeeds ONCE without duplicating conflicting text.
+    const consistentRes = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: [
+        `@${author.name} 请按当前裁决完成返修。`,
+        "失守规则: 必须拒绝非法输入",
+        "```md",
+        "失守规则：示例代码内不作为正文指令",
+        "```",
+      ].join("\n"),
+      repair_recovery: validBase,
+    });
+    assert.deepEqual(consistentRes.woken, [author.name]);
+    assert.equal(consistentRes.repair_dispatch?.[0]?.status, "scheduled");
+    await waitForCondition(() => codexCap.length === callsBefore + 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+    const delivered = codexCap[codexCap.length - 1]!.prompt;
+    const deliveredTrigger = delivered.split("Current Trigger Message")[1] ?? "";
+    assert.ok(deliveredTrigger.includes(validBase.violated_rule));
+    assert.ok(deliveredTrigger.includes(validBase.blocked_counterexample));
+    assert.ok(deliveredTrigger.includes(validBase.preserved_positive_case));
+    assert.ok(deliveredTrigger.includes(validBase.reverification));
+    assert.equal(deliveredTrigger.includes("允许非法输入"), false);
+    assert.equal(consistentRes.message.text.split(validBase.violated_rule).length - 1, 1);
+
+    // Next SHA repeat gate recovers cleanly with plain prose (no labeled fields in text) ONCE.
+    const c3 = await commitInAuthor(author, "conflict.ts", "export const v = 3;\n", "c3");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c3}` });
+    await waitForCondition(
+      () =>
+        reviewCap.length === 3 &&
+        getRepeatedFindingRepairGate(db, swarm.id, author.name)?.status === "paused" &&
+        getRepeatedFindingRepairGate(db, swarm.id, author.name)?.source_oid === c3,
+    );
+    const c3VerdictSeq = getRepeatedFindingRepairGate(db, swarm.id, author.name)!.verdict_seq;
+    const c3Payload = { ...validBase, target_sha: c3, verdict_seq: c3VerdictSeq };
+    const callsBeforeC3 = codexCap.length;
+    const plainRes = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} 普通说明正文无标签冲突`,
+      repair_recovery: c3Payload,
+    });
+    assert.deepEqual(plainRes.woken, [author.name]);
+    await waitForCondition(() => codexCap.length === callsBeforeC3 + 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+    const c3PromptTrigger = (codexCap[codexCap.length - 1]!.prompt.split("Current Trigger Message")[1] ?? "");
+    assert.ok(c3PromptTrigger.includes("普通说明正文无标签冲突"));
+    assert.ok(c3PromptTrigger.includes(c3Payload.violated_rule));
+    assert.ok(c3PromptTrigger.includes(c3Payload.reverification));
+  });
+
+  it("allows unconsumed pending repair recovery on restart while blocking same-trigger post-run and concurrent replays", async () => {
+    const repo = await initRepo();
+    const dbPath = path.join(makeTempDir("poly-rev-repeat-replay-"), "state.db");
+    const first = createTestEngine(dbPath);
+    let closedFirstDb = false;
+
+    const codexCap1 = installFakeAdapter(first.engine, "codex");
+    const revCap1 = installFakeAdapter(first.engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_fail] commit: ${sha}\nFinding-ID: REPLAY-01`;
+      },
+    });
+    const { swarm, author } = await setupIsolatedSwarm(first.engine, repo);
+    await waitForCondition(() => codexCap1.length === 1 && first.db.getWorker(swarm.id, author.name)?.state === "waiting");
+    await first.engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev-replay",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+
+    const c1 = await commitInAuthor(author, "replay.ts", "export const r = 1;\n", "c1");
+    await first.engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => revCap1.length === 1 && first.db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    await waitForCondition(() => first.db.getWorker(swarm.id, author.name)?.state === "waiting" && !first.db.getPendingDispatch(swarm.id, author.name));
+
+    const c2 = await commitInAuthor(author, "replay.ts", "export const r = 2;\n", "c2");
+    await first.engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}` });
+    await waitForCondition(() => revCap1.length === 2 && getRepeatedFindingRepairGate(first.db, swarm.id, author.name)?.status === "paused");
+    const pausedGate = getRepeatedFindingRepairGate(first.db, swarm.id, author.name)!;
+
+    // Simulate crash right after committing valid scheduled repair brief + pending_dispatch BEFORE claiming/starting turn.
+    await first.engine.shutdown();
+    const offlineMsg = first.db.postBoardMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      channel: "main",
+      tag: "brief",
+      text: `@${author.name} [定向返修恢复]\n\n目标提交：commit: ${c2}\n\n生效裁决：#${pausedGate.verdict_seq} · Finding-ID: REPLAY-01\n\n失守规则：单次唤醒禁止重放\n\n应拦反例：已消费序号重复调度\n\n应保正例：未消费排队重启可恢复一次\n\n复验方式：核对轮次仅启动一次`,
+    }).message;
+    setRepeatedFindingRepairGate(first.db, {
+      ...pausedGate,
+      status: "scheduled",
+      scheduled_seq: offlineMsg.seq,
+      scheduled_request_id: "req-restart-unconsumed",
+      scheduled_at: Date.now(),
+      consumed_at: null,
+      updated_at: Date.now(),
+    });
+    first.db.enqueuePendingDispatch(swarm.id, author.name, offlineMsg.seq);
+    first.db.close();
+    closedFirstDb = true;
+    assert.equal(closedFirstDb, true);
+
+    // Part A: Restart executes the unconsumed pending repair brief ONCE.
+    const second = createTestEngine(dbPath);
+    const codexCap2 = installFakeAdapter(second.engine, "codex");
+    installFakeAdapter(second.engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_fail] commit: ${sha}\nFinding-ID: REPLAY-01`;
+      },
+    });
+    await waitForCondition(
+      () =>
+        codexCap2.length === 1 &&
+        second.db.getWorker(swarm.id, author.name)?.state === "waiting" &&
+        !second.db.getPendingDispatch(swarm.id, author.name),
+    );
+    assert.ok(codexCap2[0]!.prompt.includes("单次唤醒禁止重放"));
+
+    // Part B: Same trigger_seq CANNOT replay after the author turn finished (with or without alreadyEnqueued).
+    second.engine.scheduleWorkerRun(swarm.id, author.name, offlineMsg.seq);
+    second.db.enqueuePendingDispatch(swarm.id, author.name, offlineMsg.seq);
+    second.engine.scheduleWorkerRun(swarm.id, author.name, offlineMsg.seq, { alreadyEnqueued: true });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(codexCap2.length, 1);
+    assert.equal(second.db.getPendingDispatch(swarm.id, author.name), null);
+
+    // Part C: Even if a stale pending row with already-consumed offlineMsg.seq is left on disk before restart,
+    // startup recovery clears it and NEVER executes offlineMsg.seq a second time.
+    second.db.enqueuePendingDispatch(swarm.id, author.name, offlineMsg.seq);
+    await second.engine.shutdown();
+    second.db.close();
+
+    const third = createTestEngine(dbPath);
+    dbs.push(third.db);
+    engines.push(third.engine);
+    const slowCodexCap: AdapterRunInput[] = [];
+    let releaseC3Turn: (() => void) | null = null;
+    installFakeAdapter(third.engine, "codex", {
+      execute: async (input) => {
+        slowCodexCap.push(input);
+        if (input.prompt.includes("并发调度同一序号禁止双启")) {
+          await new Promise<void>((resolve) => {
+            releaseC3Turn = resolve;
+          });
+        }
+        return "[update] fixed";
+      },
+    });
+    installFakeAdapter(third.engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_fail] commit: ${sha}\nFinding-ID: REPLAY-01`;
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(slowCodexCap.length, 0);
+    assert.equal(third.db.getPendingDispatch(swarm.id, author.name), null);
+
+    // Part D: Concurrent same-trigger scheduleWorkerRun calls on c3 start at most once.
+    const c3 = await commitInAuthor(author, "replay.ts", "export const r = 3;\n", "c3");
+    await third.engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c3}` });
+    await waitForCondition(
+      () =>
+        getRepeatedFindingRepairGate(third.db, swarm.id, author.name)?.status === "paused" &&
+        getRepeatedFindingRepairGate(third.db, swarm.id, author.name)?.source_oid === c3,
+    );
+    const c3Gate = getRepeatedFindingRepairGate(third.db, swarm.id, author.name)!;
+    const c3Repair = await third.engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} 修复 c3 重复阻断`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c3,
+        verdict_seq: c3Gate.verdict_seq,
+        finding_id: "REPLAY-01",
+        violated_rule: "并发调度同一序号禁止双启",
+        blocked_counterexample: "并发 scheduleWorkerRun 同序号重入队",
+        preserved_positive_case: "合法恢复单次执行",
+        reverification: "验证仅执行 1 轮",
+      },
+    });
+    assert.deepEqual(c3Repair.woken, [author.name]);
+    await Promise.all([
+      Promise.resolve(third.engine.scheduleWorkerRun(swarm.id, author.name, c3Repair.message.seq)),
+      Promise.resolve(third.engine.scheduleWorkerRun(swarm.id, author.name, c3Repair.message.seq)),
+    ]);
+    await waitForCondition(() => slowCodexCap.length === 1 && releaseC3Turn !== null);
+    third.engine.scheduleWorkerRun(swarm.id, author.name, c3Repair.message.seq);
+    (releaseC3Turn as unknown as () => void)();
+    await waitForCondition(
+      () => third.db.getWorker(swarm.id, author.name)?.state === "waiting" && !third.db.getPendingDispatch(swarm.id, author.name),
+    );
+    third.engine.scheduleWorkerRun(swarm.id, author.name, c3Repair.message.seq);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(slowCodexCap.length, 1);
+  });
+
+  it("detects repeated finding across >2000 blackboard messages and unrelated coordinator done, while resetting on genuine finish/reopen", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-repeat-history-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const claudeCap = installFakeAdapter(engine, "claude-code");
+    const reviewCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_fail] commit: ${sha}\nFinding-ID: HIST-01\nScenario: long history boundary.`;
+      },
+    });
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+    const { worker: reviewer } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev-hist",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+    const { worker: helper } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "helper",
+      backend: "claude-code",
+      model: "claude-sonnet-4",
+      role: "researcher",
+      brief: "Support tasks.",
+    });
+    await waitForCondition(() => claudeCap.length === 1 && db.getWorker(swarm.id, helper.name)?.state === "waiting");
+
+    // 1. First rejection on c1 (HIST-01) -> no repeat gate, auto-wakes normally.
+    const c1 = await commitInAuthor(author, "hist.ts", "export const h = 1;\n", "c1");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => reviewCap.length === 1 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    await waitForCondition(() => db.getWorker(swarm.id, author.name)?.state === "waiting" && !db.getPendingDispatch(swarm.id, author.name));
+    assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name), null);
+
+    // 2. Flood >2000 unrelated blackboard messages + unrelated coordinator [done] between c1 and c2!
+    db.transaction(() => {
+      for (let i = 0; i < 2050; i += 1) {
+        db.postBoardMessage({
+          swarm_id: swarm.id,
+          sender: i % 2 === 0 ? helper.name : "coordinator",
+          channel: "main",
+          tag: i % 5 === 0 ? "brief" : "done",
+          text: i % 5 === 0 ? `[brief] @${helper.name} noise #${i}` : `[done] @coordinator unrelated task #${i}`,
+          suppress_wake: true,
+        });
+      }
+    });
+    const unrelatedDone = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "done",
+      text: `[done] @${helper.name} documentation subtask completed`,
+      suppressWake: true,
+    });
+    assert.equal(unrelatedDone.message.tag, "done");
+
+    // 3. Second rejection on c2 with same HIST-01 MUST still detect recurrence and pause @dev without waking.
+    const c2 = await commitInAuthor(author, "hist.ts", "export const h = 2;\n", "c2");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}` });
+    await waitForCondition(() => reviewCap.length === 2 && getRepeatedFindingRepairGate(db, swarm.id, author.name)?.status === "paused");
+    const pausedGate = getRepeatedFindingRepairGate(db, swarm.id, author.name)!;
+    assert.equal(pausedGate.previous_oid, c1);
+    assert.equal(pausedGate.source_oid, c2);
+
+    const callsPaused = codexCap.length;
+    const peerCallsBefore = claudeCap.length;
+    const blockedPing = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} ordinary ping across long blackboard`,
+    });
+    assert.deepEqual(blockedPing.woken, []);
+    assert.equal(codexCap.length, callsPaused);
+
+    // Unrelated peer keeps working while dev is paused, and same-SHA re-review of c2 continues without waking dev.
+    const wakePeer = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${helper.name} check helper status`,
+    });
+    assert.deepEqual(wakePeer.woken, [helper.name]);
+    await waitForCondition(() => claudeCap.length === peerCallsBefore + 1 && db.getWorker(swarm.id, helper.name)?.state === "waiting");
+
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewer.name} recheck ${c2}`,
+    });
+    await waitForCondition(() => reviewCap.length === 3 && db.getWorker(swarm.id, reviewer.name)?.state === "waiting");
+    assert.equal(codexCap.length, callsPaused);
+
+    // 4. Genuine finishSwarm (with discard) + reopenSwarm ends the prior delivery chain;
+    // waking @dev recreates the GC'd worktree, and its first post-reopen fail is treated as fresh,
+    // while a subsequent post-reopen fail on c4 with HIST-01 re-engages the gate.
+    await waitForCondition(() => db.getWorker(swarm.id, author.name)?.state === "waiting" && !db.getPendingDispatch(swarm.id, author.name));
+    await engine.finishSwarm(swarm.id, {
+      discardUnmerged: [{ worker_name: author.name, reason: "Closing wave 1 cleanly" }],
+    });
+    await engine.reopenSwarm(swarm.id);
+
+    const wave2Brief = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} start wave 2 after reopen`,
+    });
+    assert.deepEqual(wave2Brief.woken, [author.name]);
+    await waitForCondition(
+      () => codexCap.length === callsPaused + 1 && db.getWorker(swarm.id, author.name)?.state === "waiting",
+    );
+
+    const c3 = await commitInAuthor(author, "hist.ts", "export const h = 3;\n", "c3");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c3}` });
+    await waitForCondition(() => reviewCap.length === 4 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name), null);
+    assert.equal(getActiveRepeatedFindingGate(db, swarm.id, db.getWorker(swarm.id, author.name)!), null);
+    await waitForCondition(
+      () => codexCap.length === callsPaused + 2 && db.getWorker(swarm.id, author.name)?.state === "waiting",
+    );
+
+    const c4 = await commitInAuthor(author, "hist.ts", "export const h = 4;\n", "c4");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c4}` });
+    await waitForCondition(
+      () =>
+        reviewCap.length === 5 &&
+        getRepeatedFindingRepairGate(db, swarm.id, author.name)?.status === "paused" &&
+        getRepeatedFindingRepairGate(db, swarm.id, author.name)?.source_oid === c4,
+    );
+    assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name)?.previous_oid, c3);
+    assert.equal(codexCap.length, callsPaused + 2);
   });
 });

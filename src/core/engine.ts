@@ -143,6 +143,7 @@ import {
   clearAuthorReviewSlotInTx,
   clearFormalReviewBlock,
   clearRepeatedFindingRepairGate,
+  consumeRepeatedFindingGateForPendingDispatch,
   evaluateIsolatedAuthorSubmission,
   evaluatePromotablePendingReviewTarget,
   evaluateTemplateReviewPause,
@@ -150,6 +151,7 @@ import {
   getActiveRepeatedFindingGate,
   getAuthorReviewSlot,
   getFormalReviewBlock,
+  getRepeatedFindingChainResetSeq,
   getRepeatedFindingRepairGate,
   hasEffectivePassForOpenDeliverable,
   hasEffectiveReviewEvidence,
@@ -169,6 +171,7 @@ import {
   scheduleFormalReviewInTx,
   selectEligibleVerifierForAuthor,
   setFormalReviewBlock,
+  setRepeatedFindingChainResetSeq,
   setRepeatedFindingRepairGate,
   settleVerifierClaimAndPromoteInTx,
   toRepeatedFindingGateSummary,
@@ -1691,6 +1694,8 @@ export class PolySwarmEngine extends EventEmitter {
         for (const worker of workers) {
           if (worker.role === "author" || worker.role === "worker") {
             clearAuthorReviewSlotInTx(this.db, swarmId, worker.name, worker.id);
+            clearRepeatedFindingRepairGate(this.db, swarmId, worker.name);
+            clearFormalReviewBlock(this.db, swarmId, worker.name);
           }
           const seat = this.db.getSeatLifecycle(worker.id);
           if (seat && seat.seat_state !== "active") continue;
@@ -1702,10 +1707,12 @@ export class PolySwarmEngine extends EventEmitter {
         if (swarm.team_id && this.db.getTeam(swarm.team_id)?.active_swarm_id === swarmId) {
           this.db.updateTeam(swarm.team_id, { status: "paused" });
         }
-        return this.db.postBoardMessage({
+        const doneMessage = this.db.postBoardMessage({
           swarm_id: swarmId, sender: "coordinator", tag: "done",
           text: `[done] ${summary || "Swarm completed."}`, suppress_wake: true,
         }).message;
+        setRepeatedFindingChainResetSeq(this.db, swarmId, doneMessage.seq);
+        return doneMessage;
       });
       finished = true;
       this.emit("board:message", message);
@@ -3282,6 +3289,7 @@ export class PolySwarmEngine extends EventEmitter {
                   scheduled_seq: msg.seq,
                   scheduled_request_id: repairInput.request_id?.trim() || null,
                   scheduled_at: now,
+                  consumed_at: null,
                   updated_at: now,
                 });
               }
@@ -3584,6 +3592,7 @@ export class PolySwarmEngine extends EventEmitter {
                   scheduled_seq: null,
                   scheduled_request_id: null,
                   scheduled_at: null,
+                  consumed_at: null,
                   triggered_at: gateNow,
                   updated_at: gateNow,
                 });
@@ -3604,6 +3613,7 @@ export class PolySwarmEngine extends EventEmitter {
                   scheduled_seq: null,
                   scheduled_request_id: null,
                   scheduled_at: null,
+                  consumed_at: null,
                   updated_at: Date.now(),
                 });
                 if (fuseConsecutiveFails === 5) fuseTripped = true;
@@ -4035,6 +4045,18 @@ export class PolySwarmEngine extends EventEmitter {
     const currentIds = extractStableReviewFindingIds(currentText);
     if (currentIds.size === 0) return null;
 
+    const chainResetSeq = getRepeatedFindingChainResetSeq(this.db, swarmId);
+    const deliverables = this.db.listWorkerDeliverables(author.id);
+    let lastClosedIdx = -1;
+    for (let i = deliverables.length - 1; i >= 0; i -= 1) {
+      const state = deliverables[i]!.state;
+      if (state === "merged" || state === "discarded") {
+        lastClosedIdx = i;
+        break;
+      }
+    }
+    const activeChainDeliverables = deliverables.slice(lastClosedIdx + 1);
+
     const candidates: Array<{
       decision: "pass" | "fail";
       oid: string;
@@ -4042,12 +4064,12 @@ export class PolySwarmEngine extends EventEmitter {
       text: string;
       deliverableState: DeliverableState;
     }> = [];
-    for (const deliverable of this.db.listWorkerDeliverables(author.id)) {
-      if (deliverable.state === "discarded") continue;
+    for (const deliverable of activeChainDeliverables) {
       for (const review of this.db.listDeliverableReviews(deliverable.id)) {
         if (
           !review.assignment_id ||
           review.board_seq == null ||
+          review.board_seq <= chainResetSeq ||
           review.board_seq >= beforeSeq ||
           !isFullHexOid(review.reviewed_oid) ||
           !hasEffectiveReviewEvidence(this.db, review)
@@ -4084,18 +4106,17 @@ export class PolySwarmEngine extends EventEmitter {
       return null;
     }
 
-    const recentMessages = this.db.listBlackboardMessages(swarmId, 2000);
-    if (recentMessages.length > 0 && previous.seq < recentMessages[0]!.seq) return null;
-    const coordinatorReset = recentMessages.some((message) => {
-      if (
-        message.seq <= previous.seq ||
-        message.seq >= beforeSeq ||
-        message.sender !== "coordinator"
-      ) {
-        return false;
+    const coordinatorMerges = this.db.listBoardMessagesByFilter(swarmId, {
+      sender: "coordinator",
+      tags: ["merged", "system"],
+      sinceSeq: previous.seq,
+      beforeSeq,
+    });
+    const coordinatorReset = coordinatorMerges.some((message) => {
+      if (message.tag === "merged") {
+        return parseMessageSignals(message.text).mentions.includes(author.name);
       }
-      if (message.tag === "done") return true;
-      return message.tag === "merged" && parseMessageSignals(message.text).mentions.includes(author.name);
+      return message.tag === "system" && message.text.includes("项目组已重新打开继续推进");
     });
     if (coordinatorReset) return null;
 
@@ -4351,27 +4372,46 @@ export class PolySwarmEngine extends EventEmitter {
     const managedDevelopment = Boolean(this.db.getAppKv(developmentRunKey(swarmId)));
     if (managedDevelopment &&
         this.db.getAppKv<number>(developmentSeatKey(swarmId, workerName)) !== triggerSeq) return;
-    if (!managedDevelopment) {
-      const worker = this.db.getWorker(swarmId, workerName);
-      if (worker && isTriggerBlockedByRepeatedFindingGate(this.db, swarmId, worker, triggerSeq)) {
-        if (options?.alreadyEnqueued) {
-          const pending = this.db.getPendingDispatch(swarmId, workerName);
-          if (pending && pending.trigger_seq === triggerSeq && pending.status === "pending") {
-            this.db.clearPendingDispatch(swarmId, workerName);
+    const key = this.workerKey(swarmId, workerName);
+    let skipDrainLaunch = false;
+    const shouldProceed = this.db.atomic((): boolean => {
+      if (!managedDevelopment) {
+        const worker = this.db.getWorker(swarmId, workerName);
+        if (worker) {
+          if (isTriggerBlockedByRepeatedFindingGate(this.db, swarmId, worker, triggerSeq)) {
+            const pending = this.db.getPendingDispatch(swarmId, workerName);
+            if (pending && pending.trigger_seq === triggerSeq && pending.status === "pending") {
+              this.db.clearPendingDispatch(swarmId, workerName);
+            }
+            return false;
+          }
+          const activeGate = getActiveRepeatedFindingGate(this.db, swarmId, worker);
+          if (activeGate && activeGate.status === "scheduled" && activeGate.scheduled_seq === triggerSeq) {
+            const existingPending = this.db.getPendingDispatch(swarmId, workerName);
+            if (existingPending?.trigger_seq === triggerSeq) {
+              if (existingPending.status !== "pending") {
+                return false;
+              }
+              skipDrainLaunch = this.runningWorkers.has(key);
+              return true;
+            }
+            if (options?.alreadyEnqueued) {
+              return false;
+            }
           }
         }
-        return;
       }
-    }
-    const key = this.workerKey(swarmId, workerName);
-    if (!options?.alreadyEnqueued) {
-      this.db.transaction(() => {
+      if (!options?.alreadyEnqueued) {
         this.preserveUncertainRecoveryBeforeEnqueueInTx(swarmId, workerName);
         this.db.enqueuePendingDispatch(swarmId, workerName, triggerSeq);
-      });
-    }
+      }
+      return true;
+    });
+    if (!shouldProceed) return;
     if (this.runningWorkers.has(key)) {
-      this.rescheduleRequested.add(key);
+      if (!skipDrainLaunch) {
+        this.rescheduleRequested.add(key);
+      }
       return;
     }
     const promise = this.drainWorkerQueue(swarmId, workerName);
@@ -4434,13 +4474,29 @@ export class PolySwarmEngine extends EventEmitter {
         // A finish bumps the epoch while this drain may still be unwinding.
         // Stop here so the captured promise cannot claim a reopened brief.
         if (this.lifecycleEpoch(swarmId) !== queueEpoch) break;
-        const worker = this.db.getWorker(swarmId, workerName);
-        if (!this.isSwarmOpen(swarmId)) break;
-        if (!worker || !this.isSeatActive(worker)) {
-          this.db.clearPendingDispatch(swarmId, workerName);
-          break;
-        }
-        const claimed = this.db.claimPendingDispatch(swarmId, workerName, this.instanceId);
+        const claimed = this.db.atomic(() => {
+          const worker = this.db.getWorker(swarmId, workerName);
+          if (!this.isSwarmOpen(swarmId)) return null;
+          if (!worker || !this.isSeatActive(worker)) {
+            this.db.clearPendingDispatch(swarmId, workerName);
+            return null;
+          }
+          const row = this.db.claimPendingDispatch(swarmId, workerName, this.instanceId);
+          if (!row) return null;
+          if (!this.db.getAppKv(developmentRunKey(swarmId))) {
+            const { allowed } = consumeRepeatedFindingGateForPendingDispatch(
+              this.db,
+              swarmId,
+              worker,
+              row.trigger_seq,
+            );
+            if (!allowed) {
+              this.db.completePendingDispatch(swarmId, workerName, row.trigger_seq, this.instanceId);
+              return null;
+            }
+          }
+          return row;
+        });
         if (!claimed) break;
         const claimEpoch = this.lifecycleEpoch(swarmId);
 
@@ -4980,7 +5036,9 @@ export class PolySwarmEngine extends EventEmitter {
       }
       if (
         !this.db.getAppKv(developmentRunKey(swarmId)) &&
-        isTriggerBlockedByRepeatedFindingGate(this.db, swarmId, worker, triggerSeq)
+        isTriggerBlockedByRepeatedFindingGate(this.db, swarmId, worker, triggerSeq, {
+          activeClaimInstanceId: this.instanceId,
+        })
       ) {
         return;
       }

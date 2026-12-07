@@ -1398,6 +1398,10 @@ export class PolySwarmDB {
     return immediateTransaction(this.db, operation);
   }
 
+  atomic<T>(operation: () => T): T {
+    return this.runAtomic(operation);
+  }
+
   talentTransaction<T>(operation: () => T): T {
     return this.runTalentAtomic(operation);
   }
@@ -2496,7 +2500,7 @@ export class PolySwarmDB {
   }
 
   claimPendingDispatch(swarmId: string, workerName: string, instanceId: string): PendingDispatchRecord | null {
-    return this.transaction(() => {
+    return this.runAtomic(() => {
       const existing = normalizeRow<PendingDispatchRecord>(
         this.db
           .prepare(
@@ -2643,6 +2647,39 @@ export class PolySwarmDB {
         ORDER BY seq DESC LIMIT ?
       ) ORDER BY seq ASC
     `).all(swarmId, limit);
+    return normalizeRows<BoardMessage>(rows);
+  }
+
+  listBoardMessagesByFilter(
+    swarmId: string,
+    options: {
+      sender?: string;
+      tags?: MessageTag[];
+      sinceSeq?: number;
+      beforeSeq?: number;
+    },
+  ): BoardMessage[] {
+    const clauses = ["swarm_id = ?"];
+    const params: Array<string | number> = [swarmId];
+    if (options.sender !== undefined) {
+      clauses.push("sender = ?");
+      params.push(options.sender);
+    }
+    if (options.tags && options.tags.length > 0) {
+      clauses.push(`tag IN (${options.tags.map(() => "?").join(",")})`);
+      params.push(...options.tags);
+    }
+    if (options.sinceSeq !== undefined) {
+      clauses.push("seq > ?");
+      params.push(options.sinceSeq);
+    }
+    if (options.beforeSeq !== undefined) {
+      clauses.push("seq < ?");
+      params.push(options.beforeSeq);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM board_messages WHERE ${clauses.join(" AND ")} ORDER BY seq ASC`)
+      .all(...params);
     return normalizeRows<BoardMessage>(rows);
   }
 
@@ -3015,6 +3052,17 @@ export class PolySwarmDB {
       )
       .get(swarmId, workerName);
     return normalizeRow<TurnRecord>(row);
+  }
+
+  hasStartedWorkerTriggerTurn(swarmId: string, workerName: string, triggerSeq: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found FROM turns
+         WHERE swarm_id = ? AND worker_name = ? AND trigger_seq = ?
+         LIMIT 1`,
+      )
+      .get(swarmId, workerName, triggerSeq);
+    return Boolean(row);
   }
 
   insertEvent(input: {

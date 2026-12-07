@@ -214,6 +214,7 @@ export interface RepeatedFindingRepairGateRecord {
   scheduled_seq: number | null;
   scheduled_request_id: string | null;
   scheduled_at: number | null;
+  consumed_at?: number | null;
   triggered_at: number;
   updated_at: number;
 }
@@ -222,6 +223,30 @@ export interface RepeatedFindingGateClearedRecord {
   version: 1;
   cleared_up_to_seq: number;
   cleared_at: number;
+}
+
+export interface RepeatedFindingChainResetRecord {
+  version: 1;
+  reset_up_to_seq: number;
+  reset_at: number;
+}
+
+export function repeatedFindingChainResetKey(swarmId: string): string {
+  return `repeat_repair_chain_reset:${swarmId}`;
+}
+
+export function getRepeatedFindingChainResetSeq(db: PolySwarmDB, swarmId: string): number {
+  return db.getAppKv<RepeatedFindingChainResetRecord>(repeatedFindingChainResetKey(swarmId))?.reset_up_to_seq ?? 0;
+}
+
+export function setRepeatedFindingChainResetSeq(db: PolySwarmDB, swarmId: string, seq: number): void {
+  if (!Number.isInteger(seq) || seq <= 0) return;
+  const prev = getRepeatedFindingChainResetSeq(db, swarmId);
+  db.setAppKv<RepeatedFindingChainResetRecord>(repeatedFindingChainResetKey(swarmId), {
+    version: 1,
+    reset_up_to_seq: Math.max(prev, seq),
+    reset_at: Date.now(),
+  });
 }
 
 export function repeatedFindingGateKey(swarmId: string, authorName: string): string {
@@ -313,15 +338,18 @@ function findLegacyRepeatedFindingGate(
     return null;
   }
   if (!isFullHexOid(openDeliverable.source_oid)) return null;
-  const recentMessages = db.listBlackboardMessages(swarmId, 2000);
+  const chainResetSeq = getRepeatedFindingChainResetSeq(db, swarmId);
+  const stallMessages = db.listBoardMessagesByFilter(swarmId, {
+    sender: "coordinator",
+    tags: ["stall"],
+    sinceSeq: chainResetSeq,
+  });
   const escapedName = author.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const repeatedFindingRe = new RegExp(
     `Finding ([A-Za-z][A-Za-z0-9._/-]{2,63}) was reported again for @${escapedName} after a different revision: #([0-9]+) ([a-f0-9]{40}|[a-f0-9]{64}) -> #([0-9]+) ([a-f0-9]{40}|[a-f0-9]{64})\\.`,
     "i",
   );
-  const candidate = [...recentMessages]
-    .reverse()
-    .find((message) => message.sender === "coordinator" && message.tag === "stall" && repeatedFindingRe.test(message.text));
+  const candidate = [...stallMessages].reverse().find((message) => repeatedFindingRe.test(message.text));
   if (!candidate) return null;
   const match = repeatedFindingRe.exec(candidate.text);
   if (!match) return null;
@@ -343,11 +371,15 @@ function findLegacyRepeatedFindingGate(
     `(?:@${escapedName}\\s+\\[switched\\s+(\\S+?)\\s*->\\s*(\\S+?)(?::\\s|\\])|\\[switch\\]\\s+Worker\\s+@${escapedName}\\s+switched\\s+from\\s+'([^']+)'\\s+to\\s+'([^']+)')`,
     "i",
   );
-  const releasedByCoordinatorReset = recentMessages.some((message) => {
-    if (message.seq <= candidate.seq || message.sender !== "coordinator") return false;
-    if (message.tag === "done") return true;
+  const lifecycleMessages = db.listBoardMessagesByFilter(swarmId, {
+    sender: "coordinator",
+    tags: ["merged", "system"],
+    sinceSeq: candidate.seq,
+  });
+  const releasedByCoordinatorReset = lifecycleMessages.some((message) => {
     if (message.tag === "merged" && parseMessageSignals(message.text).mentions.includes(author.name)) return true;
     if (message.tag === "system") {
+      if (message.text.includes("项目组已重新打开继续推进")) return true;
       const sw = switchReleaseRe.exec(message.text);
       if (sw) {
         const fromBackend = (sw[1] ?? sw[3] ?? "").trim().toLowerCase();
@@ -395,6 +427,7 @@ function findLegacyRepeatedFindingGate(
     scheduled_seq: null,
     scheduled_request_id: null,
     scheduled_at: null,
+    consumed_at: null,
     triggered_at: candidate.created_at,
     updated_at: candidate.created_at,
   };
@@ -415,15 +448,65 @@ export function getActiveRepeatedFindingGate(
   return findLegacyRepeatedFindingGate(db, swarmId, author, open);
 }
 
+export function hasRepeatedFindingScheduledTriggerConsumed(
+  db: PolySwarmDB,
+  swarmId: string,
+  authorName: string,
+  gate: Pick<RepeatedFindingRepairGateRecord, "scheduled_seq" | "consumed_at">,
+): boolean {
+  if (gate.consumed_at != null) return true;
+  if (gate.scheduled_seq == null) return false;
+  return db.hasStartedWorkerTriggerTurn(swarmId, authorName, gate.scheduled_seq);
+}
+
+export function consumeRepeatedFindingGateForPendingDispatch(
+  db: PolySwarmDB,
+  swarmId: string,
+  worker: Pick<WorkerRecord, "id" | "name" | "role">,
+  triggerSeq: number,
+): { allowed: boolean } {
+  const gate = getActiveRepeatedFindingGate(db, swarmId, worker);
+  if (!gate) return { allowed: true };
+  if (gate.status !== "scheduled" || gate.scheduled_seq !== triggerSeq) {
+    return { allowed: false };
+  }
+  if (hasRepeatedFindingScheduledTriggerConsumed(db, swarmId, worker.name, gate)) {
+    return { allowed: false };
+  }
+  const now = Date.now();
+  setRepeatedFindingRepairGate(db, {
+    ...gate,
+    consumed_at: now,
+    updated_at: now,
+  });
+  return { allowed: true };
+}
+
 export function isTriggerBlockedByRepeatedFindingGate(
   db: PolySwarmDB,
   swarmId: string,
   worker: Pick<WorkerRecord, "id" | "name" | "role">,
   triggerSeq: number,
+  options?: { activeClaimInstanceId?: string },
 ): boolean {
   const gate = getActiveRepeatedFindingGate(db, swarmId, worker);
   if (!gate) return false;
-  return !(gate.status === "scheduled" && gate.scheduled_seq === triggerSeq);
+  if (gate.status !== "scheduled" || gate.scheduled_seq !== triggerSeq) return true;
+  if (!hasRepeatedFindingScheduledTriggerConsumed(db, swarmId, worker.name, gate)) {
+    return false;
+  }
+  if (options?.activeClaimInstanceId) {
+    const pending = db.getPendingDispatch(swarmId, worker.name);
+    if (
+      pending &&
+      pending.status === "claimed" &&
+      pending.trigger_seq === triggerSeq &&
+      pending.owner_instance_id === options.activeClaimInstanceId
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function validateRepairRecoveryAttempt(params: {
