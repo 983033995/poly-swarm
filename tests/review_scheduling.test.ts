@@ -18,6 +18,7 @@ import {
   getRepeatedFindingRepairGate,
   inspectReviewIntentLiveness,
   markActiveReviewIntentRunning,
+  repeatedFindingGateKey,
   reviewSlotKey,
   scheduleFormalReviewInTx,
   setAuthorReviewSlot,
@@ -4368,5 +4369,595 @@ describe("review scheduling & delivery protocol gating", () => {
     );
     assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name)?.previous_oid, c3);
     assert.equal(codexCap.length, callsPaused + 2);
+  });
+
+  it("preserves coordinator recovery when repair is cancelled or orphaned before turn start while blocking post-start and cross-instance double-runs", async () => {
+    const repo = await initRepo();
+    const dbPath = path.join(makeTempDir("poly-rev-claim-boundary-"), "state.db");
+    const first = createTestEngine(dbPath, { maxConcurrency: 1 });
+
+    let releaseHolder: (() => void) | null = null;
+    const holderCap: AdapterRunInput[] = [];
+    installFakeAdapter(first.engine, "claude-code", {
+      execute: async (input) => {
+        holderCap.push(input);
+        if (input.prompt.includes("HOLD_SLOT")) {
+          await new Promise<void>((resolve) => {
+            releaseHolder = resolve;
+          });
+        }
+        return "[update] holder finished";
+      },
+    });
+    const codexCap1: AdapterRunInput[] = [];
+    let releaseC4Turn: (() => void) | null = null;
+    let blockOnC4Turn = false;
+    installFakeAdapter(first.engine, "codex", {
+      execute: async (input) => {
+        codexCap1.push(input);
+        if (blockOnC4Turn && input.prompt.includes("STARTED_MID_CRASH")) {
+          await new Promise<void>((resolve) => {
+            releaseC4Turn = resolve;
+          });
+        }
+        return "[update] dev ok";
+      },
+    });
+    let revFail = true;
+    const revCap1 = installFakeAdapter(first.engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return revFail
+          ? `[review_fail] commit: ${sha}\nFinding-ID: CLAIM-BOUNDARY-01`
+          : `[review_pass] commit: ${sha}\nClean pass.`;
+      },
+    });
+
+    const { swarm, author } = await setupIsolatedSwarm(first.engine, repo);
+    await waitForCondition(() => codexCap1.length === 1 && first.db.getWorker(swarm.id, author.name)?.state === "waiting");
+    await first.engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev-claim",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+    const { worker: holder } = await first.engine.addWorker({
+      swarm_id: swarm.id,
+      name: "holder",
+      backend: "claude-code",
+      model: "claude-sonnet-4",
+      role: "researcher",
+      brief: "Stand by.",
+    });
+    await waitForCondition(() => holderCap.length === 1 && first.db.getWorker(swarm.id, holder.name)?.state === "waiting");
+
+    // 1. Trigger repeat gate on c2.
+    const c1 = await commitInAuthor(author, "claim.ts", "export const step = 1;\n", "c1");
+    await first.engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => revCap1.length === 1 && first.db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    await waitForCondition(() => first.db.getWorker(swarm.id, author.name)?.state === "waiting" && !first.db.getPendingDispatch(swarm.id, author.name));
+
+    const c2 = await commitInAuthor(author, "claim.ts", "export const step = 2;\n", "c2");
+    await first.engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}` });
+    await waitForCondition(() => revCap1.length === 2 && getRepeatedFindingRepairGate(first.db, swarm.id, author.name)?.status === "paused");
+    const c2VerdictSeq = getRepeatedFindingRepairGate(first.db, swarm.id, author.name)!.verdict_seq;
+
+    // 2. Occupy the sole concurrency slot (maxConcurrency: 1) so dev's S1 is claimed but waiting BEFORE createTurn.
+    await first.engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `@${holder.name} HOLD_SLOT 1` });
+    await waitForCondition(() => holderCap.length === 2 && releaseHolder !== null);
+
+    const devCallsBeforeS1 = codexCap1.length;
+    const s1Res = await first.engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} S1_WAITING_SLOT`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c2,
+        verdict_seq: c2VerdictSeq,
+        finding_id: "CLAIM-BOUNDARY-01",
+        violated_rule: "Cancel during slot wait must release recovery path without sneaking S1.",
+        blocked_counterexample: "Cancel deadlocks gate or replays cancelled S1.",
+        preserved_positive_case: "New coordinator brief S2 wakes once after pre-start cancel.",
+        reverification: "Assert S1 turns=0 and S2 turns=1.",
+      },
+    });
+    assert.deepEqual(s1Res.woken, [author.name]);
+    await waitForCondition(
+      () => first.db.getPendingDispatch(swarm.id, author.name)?.status === "claimed",
+    );
+    assert.equal(first.db.hasStartedWorkerTriggerTurn(swarm.id, author.name, s1Res.message.seq), false);
+
+    // Live peer instance on same DB sees claimed slot and cannot steal or double-start S1.
+    const livePeer = createTestEngine(dbPath, { maxConcurrency: 1 });
+    livePeer.engine.scheduleWorkerRun(swarm.id, author.name, s1Res.message.seq);
+    assert.equal(
+      livePeer.db.getPendingDispatch(swarm.id, author.name)?.owner_instance_id,
+      (first.engine as unknown as { instanceId: string }).instanceId,
+    );
+    await livePeer.engine.shutdown();
+    livePeer.db.close();
+
+    // Cancel S1 while still waiting on concurrency slot (before createTurn).
+    const cancelledS1 = first.engine.cancelWorkerTurn(swarm.id, author.name);
+    assert.equal(cancelledS1, true);
+    (releaseHolder as unknown as () => void)();
+    releaseHolder = null;
+    await waitForCondition(() => first.db.getWorker(swarm.id, holder.name)?.state === "waiting" && !first.db.getPendingDispatch(swarm.id, holder.name));
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Explicit cancel MUST NOT sneak-start S1, and manual/replay scheduleWorkerRun(S1) MUST be blocked!
+    assert.equal(codexCap1.length, devCallsBeforeS1);
+    assert.equal(first.db.hasStartedWorkerTriggerTurn(swarm.id, author.name, s1Res.message.seq), false);
+    first.engine.scheduleWorkerRun(swarm.id, author.name, s1Res.message.seq);
+    first.db.enqueuePendingDispatch(swarm.id, author.name, s1Res.message.seq);
+    first.engine.scheduleWorkerRun(swarm.id, author.name, s1Res.message.seq, { alreadyEnqueued: true });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(codexCap1.length, devCallsBeforeS1);
+    assert.equal(first.db.getPendingDispatch(swarm.id, author.name), null);
+
+    // Ordinary ping stays blocked, while coordinator HAS a legal recovery path via a new bound brief S2!
+    const pingAfterCancel = await first.engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} ordinary ping after cancel`,
+    });
+    assert.deepEqual(pingAfterCancel.woken, []);
+    assert.equal(getRepeatedFindingRepairGate(first.db, swarm.id, author.name)?.status, "paused");
+
+    const s2Res = await first.engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} S2_AFTER_CANCEL`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c2,
+        verdict_seq: c2VerdictSeq,
+        finding_id: "CLAIM-BOUNDARY-01",
+        violated_rule: "Legal coordinator recovery S2 after pre-start cancel.",
+        blocked_counterexample: "Cancelled S1 replays.",
+        preserved_positive_case: "New S2 runs once.",
+        reverification: "Assert S2 runs once.",
+      },
+    });
+    assert.deepEqual(s2Res.woken, [author.name]);
+    await waitForCondition(
+      () => codexCap1.length === devCallsBeforeS1 + 1 && first.db.getWorker(swarm.id, author.name)?.state === "waiting",
+    );
+    assert.ok(codexCap1[codexCap1.length - 1]!.prompt.includes("S2_AFTER_CANCEL"));
+    assert.equal(first.db.hasStartedWorkerTriggerTurn(swarm.id, author.name, s2Res.message.seq), true);
+
+    // After S2 HAS STARTED & finished, replaying S2 OR submitting S2_DUP MUST be blocked.
+    first.engine.scheduleWorkerRun(swarm.id, author.name, s2Res.message.seq);
+    const s2Dup = await first.engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} duplicate after S2 ran`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c2,
+        verdict_seq: c2VerdictSeq,
+        finding_id: "CLAIM-BOUNDARY-01",
+        violated_rule: "Rule",
+        blocked_counterexample: "Counter",
+        preserved_positive_case: "Pos",
+        reverification: "Verify",
+      },
+    });
+    assert.deepEqual(s2Dup.woken, []);
+    assert.equal(s2Dup.repair_dispatch?.[0]?.reason, "already_scheduled_for_verdict");
+
+    // 3. Lose instance AFTER claim while awaiting concurrency slot (0 turns started for S3):
+    // Restarted instance must NOT sneak-start S3, must keep recovery safety, and coordinator can recover via S4.
+    const c3 = await commitInAuthor(author, "claim.ts", "export const step = 3;\n", "c3");
+    await first.engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c3}` });
+    await waitForCondition(
+      () =>
+        revCap1.length === 3 &&
+        getRepeatedFindingRepairGate(first.db, swarm.id, author.name)?.status === "paused" &&
+        getRepeatedFindingRepairGate(first.db, swarm.id, author.name)?.source_oid === c3,
+    );
+    const c3Gate = getRepeatedFindingRepairGate(first.db, swarm.id, author.name)!;
+    const s3Msg = first.db.postBoardMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      channel: "main",
+      tag: "brief",
+      text: `@${author.name} S3_CLAIMED_LOST_BEFORE_START`,
+    }).message;
+    setRepeatedFindingRepairGate(first.db, {
+      ...c3Gate,
+      status: "scheduled",
+      scheduled_seq: s3Msg.seq,
+      scheduled_request_id: "req-s3-prestart-loss",
+      scheduled_at: Date.now(),
+      consumed_at: null,
+      updated_at: Date.now(),
+    });
+    first.db.enqueuePendingDispatch(swarm.id, author.name, s3Msg.seq);
+    first.db.claimPendingDispatch(swarm.id, author.name, "inst-dead-slot-wait");
+    await first.engine.shutdown();
+    first.db.close();
+
+    const second = createTestEngine(dbPath, { maxConcurrency: 1 });
+    const codexCap2: AdapterRunInput[] = [];
+    installFakeAdapter(second.engine, "codex", {
+      execute: async (input) => {
+        codexCap2.push(input);
+        if (blockOnC4Turn && input.prompt.includes("STARTED_MID_CRASH")) {
+          await new Promise<void>((resolve) => {
+            releaseC4Turn = resolve;
+          });
+        }
+        return "[update] dev2 ok";
+      },
+    });
+    installFakeAdapter(second.engine, "claude-code");
+    installFakeAdapter(second.engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_fail] commit: ${sha}\nFinding-ID: CLAIM-BOUNDARY-01`;
+      },
+    });
+
+    // Restart must NOT auto-run S3, must emit [recovery] notice, and scheduleWorkerRun(S3) stays blocked.
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(codexCap2.length, 0);
+    assert.equal(second.db.hasStartedWorkerTriggerTurn(swarm.id, author.name, s3Msg.seq), false);
+    assert.equal(getRepeatedFindingRepairGate(second.db, swarm.id, author.name)?.status, "paused");
+    second.engine.scheduleWorkerRun(swarm.id, author.name, s3Msg.seq);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(codexCap2.length, 0);
+
+    // Coordinator submits S4 for the same c3 verdict -> runs ONCE cleanly!
+    const s4Res = await second.engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} S4_RECOVER_AFTER_SLOT_LOSS`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c3,
+        verdict_seq: c3Gate.verdict_seq,
+        finding_id: "CLAIM-BOUNDARY-01",
+        violated_rule: "Recover cleanly when prior instance died before turn start.",
+        blocked_counterexample: "Old claimed S3 replays automatically.",
+        preserved_positive_case: "New S4 runs once.",
+        reverification: "Assert S4 runs once.",
+      },
+    });
+    assert.deepEqual(s4Res.woken, [author.name]);
+    await waitForCondition(
+      () => codexCap2.length === 1 && second.db.getWorker(swarm.id, author.name)?.state === "waiting",
+    );
+    assert.ok(codexCap2[0]!.prompt.includes("S4_RECOVER_AFTER_SLOT_LOSS"));
+
+    // 4. Cross-instance concurrent claim race on c4: second + peerEngine share DB and race to run same pending S5;
+    // at most ONE instance executes S5.
+    const c4 = await commitInAuthor(author, "claim.ts", "export const step = 4;\n", "c4");
+    await second.engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c4}` });
+    await waitForCondition(
+      () =>
+        getRepeatedFindingRepairGate(second.db, swarm.id, author.name)?.status === "paused" &&
+        getRepeatedFindingRepairGate(second.db, swarm.id, author.name)?.source_oid === c4,
+    );
+    const c4Gate = getRepeatedFindingRepairGate(second.db, swarm.id, author.name)!;
+    const s5Msg = second.db.postBoardMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      channel: "main",
+      tag: "brief",
+      text: `@${author.name} S5_CROSS_INSTANCE_RACE`,
+    }).message;
+    setRepeatedFindingRepairGate(second.db, {
+      ...c4Gate,
+      status: "scheduled",
+      scheduled_seq: s5Msg.seq,
+      scheduled_request_id: "req-cross-inst",
+      scheduled_at: Date.now(),
+      consumed_at: null,
+      updated_at: Date.now(),
+    });
+    second.db.enqueuePendingDispatch(swarm.id, author.name, s5Msg.seq);
+
+    const peerRace = createTestEngine(dbPath, { maxConcurrency: 1 });
+    const codexCapPeer = installFakeAdapter(peerRace.engine, "codex");
+    installFakeAdapter(peerRace.engine, "claude-code");
+    installFakeAdapter(peerRace.engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_fail] commit: ${sha}\nFinding-ID: CLAIM-BOUNDARY-01`;
+      },
+    });
+    const callsBeforeCross = codexCap2.length;
+    await Promise.all([
+      Promise.resolve(second.engine.scheduleWorkerRun(swarm.id, author.name, s5Msg.seq, { alreadyEnqueued: true })),
+      Promise.resolve(peerRace.engine.scheduleWorkerRun(swarm.id, author.name, s5Msg.seq, { alreadyEnqueued: true })),
+    ]);
+    await waitForCondition(
+      () =>
+        codexCap2.length - callsBeforeCross + codexCapPeer.length === 1 &&
+        second.db.getWorker(swarm.id, author.name)?.state === "waiting" &&
+        second.db.getPendingDispatch(swarm.id, author.name) === null,
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(codexCap2.length - callsBeforeCross + codexCapPeer.length, 1);
+    await peerRace.engine.shutdown();
+    peerRace.db.close();
+
+    // 5. Crash AFTER turn HAS STARTED (createTurn ran -> turn status='running', consumed_at != null) on c5:
+    // Restart recovers turn to cancelled/uncertain, NEVER replays S6, and blocks re-issuing on same verdict!
+    const c5 = await commitInAuthor(author, "claim.ts", "export const step = 5;\n", "c5");
+    await second.engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c5}` });
+    await waitForCondition(
+      () =>
+        getRepeatedFindingRepairGate(second.db, swarm.id, author.name)?.status === "paused" &&
+        getRepeatedFindingRepairGate(second.db, swarm.id, author.name)?.source_oid === c5,
+    );
+    const c5Gate = getRepeatedFindingRepairGate(second.db, swarm.id, author.name)!;
+    blockOnC4Turn = true;
+    const callsBeforeMidCrash = codexCap2.length;
+    const s6Res = await second.engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} STARTED_MID_CRASH`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c5,
+        verdict_seq: c5Gate.verdict_seq,
+        finding_id: "CLAIM-BOUNDARY-01",
+        violated_rule: "Started turn with unknown outcome must never replay.",
+        blocked_counterexample: "Crash mid-turn resets consumed_at.",
+        preserved_positive_case: "Unstarted slot wait stays recoverable.",
+        reverification: "Assert no replay and same verdict stays scheduled.",
+      },
+    });
+    assert.deepEqual(s6Res.woken, [author.name]);
+    await waitForCondition(
+      () =>
+        codexCap2.length === callsBeforeMidCrash + 1 &&
+        second.db.hasStartedWorkerTriggerTurn(swarm.id, author.name, s6Res.message.seq) &&
+        getRepeatedFindingRepairGate(second.db, swarm.id, author.name)?.consumed_at != null,
+    );
+    const snapshotGate = getRepeatedFindingRepairGate(second.db, swarm.id, author.name)!;
+    const runningTurn = second.db.getLatestWorkerTurn(swarm.id, author.name)!;
+    (releaseC4Turn as unknown as () => void)();
+    await waitForCondition(() => second.db.getWorker(swarm.id, author.name)?.state === "waiting");
+    await second.engine.shutdown();
+    second.db.enqueuePendingDispatch(swarm.id, author.name, s6Res.message.seq);
+    second.db.claimPendingDispatch(swarm.id, author.name, "inst-dead-mid-turn");
+    (second.db as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db
+      .prepare("UPDATE turns SET status = 'running', ended_at = NULL WHERE id = ?")
+      .run(runningTurn.id);
+    setRepeatedFindingRepairGate(second.db, snapshotGate);
+    second.db.close();
+
+    const third = createTestEngine(dbPath, { maxConcurrency: 1 });
+    dbs.push(third.db);
+    engines.push(third.engine);
+    const codexCap3 = installFakeAdapter(third.engine, "codex");
+    installFakeAdapter(third.engine, "claude-code");
+    installFakeAdapter(third.engine, "cursor");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(codexCap3.length, 0);
+    assert.equal(getRepeatedFindingRepairGate(third.db, swarm.id, author.name)?.status, "scheduled");
+    assert.notEqual(getRepeatedFindingRepairGate(third.db, swarm.id, author.name)?.consumed_at ?? null, null);
+    third.engine.scheduleWorkerRun(swarm.id, author.name, s6Res.message.seq);
+    const reissuedAfterCrash = await third.engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} try reissue on started unknown verdict`,
+      repair_recovery: {
+        recipient: author.name,
+        target_sha: c5,
+        verdict_seq: c5Gate.verdict_seq,
+        finding_id: "CLAIM-BOUNDARY-01",
+        violated_rule: "Rule",
+        blocked_counterexample: "Counter",
+        preserved_positive_case: "Pos",
+        reverification: "Verify",
+      },
+    });
+    assert.deepEqual(reissuedAfterCrash.woken, []);
+    assert.equal(reissuedAfterCrash.repair_dispatch?.[0]?.reason, "already_scheduled_for_verdict");
+    assert.equal(codexCap3.length, 0);
+  });
+
+  it("ignores unbacked coordinator merged/system messages in both live detection and legacy fallback while resetting on verified lifecycle end or reopen", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-repeat-lifecycle-truth-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
+    dbs.push(db);
+    engines.push(engine);
+
+    const codexCap = installFakeAdapter(engine, "codex");
+    const claudeCap = installFakeAdapter(engine, "claude-code");
+    let passReview = false;
+    const reviewCap = installFakeAdapter(engine, "cursor", {
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return passReview
+          ? `[review_pass] commit: ${sha}\nClean pass.`
+          : `[review_fail] commit: ${sha}\nFinding-ID: LIFECYCLE-01`;
+      },
+    });
+    const { swarm, author } = await setupIsolatedSwarm(engine, repo);
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+    const { worker: reviewer } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev-lc",
+      backend: "cursor",
+      model: "gemini-2.5-pro",
+      role: "verifier",
+      review_of: author.name,
+      brief: "Stand by.",
+    });
+    const { worker: helper } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "helper",
+      backend: "claude-code",
+      model: "claude-sonnet-4",
+      role: "researcher",
+      brief: "Helper.",
+    });
+    await waitForCondition(() => claudeCap.length === 1 && db.getWorker(swarm.id, helper.name)?.state === "waiting");
+
+    // 1. First failure on c1 triggers no repeat gate.
+    const c1 = await commitInAuthor(author, "lc.ts", "export const v = 1;\n", "c1");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await waitForCondition(() => reviewCap.length === 1 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    await waitForCondition(() => db.getWorker(swarm.id, author.name)?.state === "waiting" && !db.getPendingDispatch(swarm.id, author.name));
+    assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name), null);
+
+    // 2. Post >2000 unrelated messages + unbacked [done], unbacked [merged] @dev, and fake reopen [system] message!
+    db.transaction(() => {
+      for (let i = 0; i < 2010; i += 1) {
+        db.postBoardMessage({
+          swarm_id: swarm.id,
+          sender: helper.name,
+          channel: "main",
+          tag: "update",
+          text: `noise #${i}`,
+          suppress_wake: true,
+        });
+      }
+    });
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "merged",
+      text: `[merged] @${author.name} claimed merged without actual worker_merges`,
+      suppressWake: true,
+    });
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "system",
+      text: `[system] 项目组已重新打开继续推进`,
+      suppressWake: true,
+    });
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "done",
+      text: `[done] @coordinator unrelated summary`,
+      suppressWake: true,
+    });
+
+    // 3. Second failure on c2 with LIFECYCLE-01 MUST STILL detect repeat and pause @dev!
+    const c2 = await commitInAuthor(author, "lc.ts", "export const v = 2;\n", "c2");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}` });
+    await waitForCondition(() => reviewCap.length === 2 && getRepeatedFindingRepairGate(db, swarm.id, author.name)?.status === "paused");
+    const c2Gate = getRepeatedFindingRepairGate(db, swarm.id, author.name)!;
+    assert.equal(c2Gate.previous_oid, c1);
+    assert.equal(c2Gate.source_oid, c2);
+
+    // Post unbacked [merged] and [system] AFTER pause + delete stored KV so legacy fallback runs too!
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "merged",
+      text: `[merged] @${author.name} unbacked post-stall merge notice`,
+      suppressWake: true,
+    });
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "system",
+      text: `[system] 项目组已重新打开继续推进`,
+      suppressWake: true,
+    });
+    db.deleteAppKv(repeatedFindingGateKey(swarm.id, author.name));
+    const legacyGate = getActiveRepeatedFindingGate(db, swarm.id, db.getWorker(swarm.id, author.name)!);
+    assert.equal(legacyGate?.status, "paused");
+    assert.equal(legacyGate?.source_oid, c2);
+
+    const callsPaused = codexCap.length;
+    const blockedPingLegacy = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `@${author.name} ordinary ping under legacy fallback`,
+    });
+    assert.deepEqual(blockedPingLegacy.woken, []);
+    assert.equal(codexCap.length, callsPaused);
+
+    // Same-SHA re-review works while dev stays paused, and helper continues unaffected.
+    await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: "coordinator",
+      tag: "brief",
+      text: `[brief] @${reviewer.name} recheck ${c2}`,
+    });
+    await waitForCondition(() => reviewCap.length === 3 && db.getWorker(swarm.id, reviewer.name)?.state === "waiting");
+    assert.equal(codexCap.length, callsPaused);
+
+    // 4. Verify REAL lifecycle endings reset the chain:
+    // (a) Real review_pass + mergeWorker resets chain so c3 failure is treated as a fresh first fail.
+    passReview = true;
+    const c2Approved = await commitInAuthor(author, "lc.ts", "export const v = 2.5;\n", "c2-approved");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2Approved}` });
+    await waitForCondition(() => reviewCap.length === 4 && db.getOpenDeliverable(author.id)?.state === "approved");
+    const mergeRes = await engine.mergeWorker(swarm.id, author.name);
+    assert.equal(mergeRes.ok, true);
+
+    passReview = false;
+    const c3 = await commitInAuthor(author, "lc.ts", "export const v = 3;\n", "c3");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c3}` });
+    await waitForCondition(() => reviewCap.length === 5 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name), null);
+    await waitForCondition(() => codexCap.length === callsPaused + 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    // (b) Real discardWorker resets chain so c4 failure is also treated as a fresh first fail.
+    await engine.discardWorker(swarm.id, author.name, "Discard c3 to test fresh chain");
+    const c4 = await commitInAuthor(author, "lc.ts", "export const v = 4;\n", "c4");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c4}` });
+    await waitForCondition(() => reviewCap.length === 6 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name), null);
+    await waitForCondition(() => codexCap.length === callsPaused + 2 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    // (c) Re-trigger repeat gate on c5 (c4 -> c5), then real finishSwarm + reopenSwarm resets the chain,
+    // making c6 fresh (auto-wakes) while c7 re-engages the repeat gate cleanly.
+    const c5 = await commitInAuthor(author, "lc.ts", "export const v = 5;\n", "c5");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c5}` });
+    await waitForCondition(
+      () =>
+        reviewCap.length === 7 &&
+        getRepeatedFindingRepairGate(db, swarm.id, author.name)?.status === "paused" &&
+        getRepeatedFindingRepairGate(db, swarm.id, author.name)?.source_oid === c5,
+    );
+    await waitForCondition(() => db.getWorker(swarm.id, author.name)?.state === "waiting" && !db.getPendingDispatch(swarm.id, author.name));
+
+    await engine.finishSwarm(swarm.id, {
+      discardUnmerged: [{ worker_name: author.name, reason: "Verified swarm finish before reopen" }],
+    });
+    await engine.reopenSwarm(swarm.id);
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `@${author.name} reopen chain` });
+    await waitForCondition(() => codexCap.length === callsPaused + 3 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    const c6 = await commitInAuthor(author, "lc.ts", "export const v = 6;\n", "c6");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c6}` });
+    await waitForCondition(() => reviewCap.length === 8 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
+    assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name), null);
+    await waitForCondition(() => codexCap.length === callsPaused + 4 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    const c7 = await commitInAuthor(author, "lc.ts", "export const v = 7;\n", "c7");
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c7}` });
+    await waitForCondition(
+      () =>
+        reviewCap.length === 9 &&
+        getRepeatedFindingRepairGate(db, swarm.id, author.name)?.status === "paused" &&
+        getRepeatedFindingRepairGate(db, swarm.id, author.name)?.source_oid === c7,
+    );
+    assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name)?.previous_oid, c6);
   });
 });

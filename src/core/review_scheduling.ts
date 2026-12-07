@@ -12,7 +12,7 @@ import type {
   WorkerRecord,
   WorkerSeatLifecycleRecord,
 } from "../shared/types.js";
-import { parseMessageSignals, type ParsedMessageSignals, type PolySwarmDB } from "./db.js";
+import type { ParsedMessageSignals, PolySwarmDB } from "./db.js";
 import type { StaffScheduleReceipt } from "./staff_scheduler.js";
 import { extractTopLevelFindingIds } from "./task_brief.js";
 
@@ -367,29 +367,32 @@ function findLegacyRepeatedFindingGate(
     return null;
   }
 
-  const switchReleaseRe = new RegExp(
-    `(?:@${escapedName}\\s+\\[switched\\s+(\\S+?)\\s*->\\s*(\\S+?)(?::\\s|\\])|\\[switch\\]\\s+Worker\\s+@${escapedName}\\s+switched\\s+from\\s+'([^']+)'\\s+to\\s+'([^']+)')`,
-    "i",
-  );
-  const lifecycleMessages = db.listBoardMessagesByFilter(swarmId, {
-    sender: "coordinator",
-    tags: ["merged", "system"],
-    sinceSeq: candidate.seq,
-  });
-  const releasedByCoordinatorReset = lifecycleMessages.some((message) => {
-    if (message.tag === "merged" && parseMessageSignals(message.text).mentions.includes(author.name)) return true;
-    if (message.tag === "system") {
-      if (message.text.includes("项目组已重新打开继续推进")) return true;
-      const sw = switchReleaseRe.exec(message.text);
-      if (sw) {
-        const fromBackend = (sw[1] ?? sw[3] ?? "").trim().toLowerCase();
-        const toBackend = (sw[2] ?? sw[4] ?? "").trim().toLowerCase();
-        if (fromBackend && toBackend && fromBackend !== toBackend) return true;
-      }
+  if (db.getSwarm(swarmId)?.status !== "active") return null;
+  const seat = db.getSeatLifecycle(author.id);
+  if (seat && (seat.seat_state === "retired" || seat.seat_state === "superseded")) {
+    return null;
+  }
+  const deliverables = db.listWorkerDeliverables(author.id);
+  if (
+    deliverables.some(
+      (d) =>
+        d.revision_no > openDeliverable.revision_no &&
+        (d.state === "merged" || d.state === "discarded"),
+    )
+  ) {
+    return null;
+  }
+  const switchedBackendSinceStall = db.listWorkerSwitchEdges(swarmId, 200).some((edge) => {
+    if (edge.from_node !== author.name || (edge.seq ?? 0) <= candidate.seq) return false;
+    if (!edge.meta_json) return false;
+    try {
+      const meta = JSON.parse(edge.meta_json) as { from_backend?: string; to_backend?: string };
+      return Boolean(meta.from_backend && meta.to_backend && meta.from_backend !== meta.to_backend);
+    } catch {
+      return false;
     }
-    return false;
   });
-  if (releasedByCoordinatorReset) return null;
+  if (switchedBackendSinceStall) return null;
 
   const reviews = db
     .listDeliverableReviews(openDeliverable.id)
@@ -459,27 +462,83 @@ export function hasRepeatedFindingScheduledTriggerConsumed(
   return db.hasStartedWorkerTriggerTurn(swarmId, authorName, gate.scheduled_seq);
 }
 
-export function consumeRepeatedFindingGateForPendingDispatch(
+export function validateClaimedRepeatedFindingGateForPendingDispatch(
   db: PolySwarmDB,
   swarmId: string,
   worker: Pick<WorkerRecord, "id" | "name" | "role">,
   triggerSeq: number,
-): { allowed: boolean } {
+  options?: { allowSameClaimRetry?: boolean },
+): { allowed: boolean; gate: RepeatedFindingRepairGateRecord | null } {
   const gate = getActiveRepeatedFindingGate(db, swarmId, worker);
-  if (!gate) return { allowed: true };
+  if (!gate) return { allowed: true, gate: null };
   if (gate.status !== "scheduled" || gate.scheduled_seq !== triggerSeq) {
+    return { allowed: false, gate };
+  }
+  if (
+    !options?.allowSameClaimRetry &&
+    hasRepeatedFindingScheduledTriggerConsumed(db, swarmId, worker.name, gate)
+  ) {
+    return { allowed: false, gate };
+  }
+  return { allowed: true, gate };
+}
+
+export function consumeRepeatedFindingGateOnTurnStartInTx(
+  db: PolySwarmDB,
+  swarmId: string,
+  worker: Pick<WorkerRecord, "id" | "name" | "role">,
+  triggerSeq: number,
+  ownerInstanceId: string,
+  allowSameClaimRetry = false,
+): { allowed: boolean } {
+  const check = validateClaimedRepeatedFindingGateForPendingDispatch(db, swarmId, worker, triggerSeq, {
+    allowSameClaimRetry,
+  });
+  if (!check.allowed || !check.gate) return { allowed: check.allowed };
+  const pending = db.getPendingDispatch(swarmId, worker.name);
+  if (
+    !pending ||
+    pending.status !== "claimed" ||
+    pending.trigger_seq !== triggerSeq ||
+    pending.owner_instance_id !== ownerInstanceId
+  ) {
     return { allowed: false };
+  }
+  if (check.gate.consumed_at == null) {
+    const now = Date.now();
+    setRepeatedFindingRepairGate(db, {
+      ...check.gate,
+      consumed_at: now,
+      updated_at: now,
+    });
+  }
+  return { allowed: true };
+}
+
+export function releaseScheduledRepeatedFindingGateBeforeStartInTx(
+  db: PolySwarmDB,
+  swarmId: string,
+  worker: Pick<WorkerRecord, "id" | "name" | "role">,
+  expectedTriggerSeq?: number,
+): boolean {
+  const gate = getActiveRepeatedFindingGate(db, swarmId, worker);
+  if (!gate || gate.status !== "scheduled") return false;
+  if (expectedTriggerSeq !== undefined && gate.scheduled_seq !== expectedTriggerSeq) {
+    return false;
   }
   if (hasRepeatedFindingScheduledTriggerConsumed(db, swarmId, worker.name, gate)) {
-    return { allowed: false };
+    return false;
   }
-  const now = Date.now();
   setRepeatedFindingRepairGate(db, {
     ...gate,
-    consumed_at: now,
-    updated_at: now,
+    status: "paused",
+    scheduled_seq: null,
+    scheduled_request_id: null,
+    scheduled_at: null,
+    consumed_at: null,
+    updated_at: Date.now(),
   });
-  return { allowed: true };
+  return true;
 }
 
 export function isTriggerBlockedByRepeatedFindingGate(

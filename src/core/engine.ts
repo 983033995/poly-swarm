@@ -143,7 +143,7 @@ import {
   clearAuthorReviewSlotInTx,
   clearFormalReviewBlock,
   clearRepeatedFindingRepairGate,
-  consumeRepeatedFindingGateForPendingDispatch,
+  consumeRepeatedFindingGateOnTurnStartInTx,
   evaluateIsolatedAuthorSubmission,
   evaluatePromotablePendingReviewTarget,
   evaluateTemplateReviewPause,
@@ -165,6 +165,7 @@ import {
   markActiveReviewIntentRunning,
   matchesDeliverableTarget,
   reconcileSwarmReviewSlotsOnStartup,
+  releaseScheduledRepeatedFindingGateBeforeStartInTx,
   resolvePinnedReviewTargetForVerifier,
   sameOid,
   scheduledReviewKey,
@@ -175,6 +176,7 @@ import {
   setRepeatedFindingRepairGate,
   settleVerifierClaimAndPromoteInTx,
   toRepeatedFindingGateSummary,
+  validateClaimedRepeatedFindingGateForPendingDispatch,
   validatePinnedReviewStillCurrent,
   validateRepairRecoveryAttempt,
   type FormalReviewBlockRecord,
@@ -659,6 +661,9 @@ export class PolySwarmEngine extends EventEmitter {
           startupPromotions.push({ swarmId: s.id, ...item });
         }
       }
+      for (const item of recovered.uncertainDispatches) {
+        this.releasePreStartRepeatedGateInTx(item.swarm_id, item.worker_name, item.trigger_seq);
+      }
     });
     if (
       recovered.pendingDispatches.length > 0 ||
@@ -757,6 +762,7 @@ export class PolySwarmEngine extends EventEmitter {
             resolved_seq: null,
           });
           this.db.clearUncertainPendingDispatch(item.swarm_id, item.worker_name, item.trigger_seq);
+          this.releasePreStartRepeatedGateInTx(item.swarm_id, item.worker_name, item.trigger_seq);
         });
       } catch (err) {
         if (!this.isShutdown) {
@@ -1510,6 +1516,12 @@ export class PolySwarmEngine extends EventEmitter {
         swarm_id: swarmId, sender: "coordinator", tag: "system",
         text: "[system] 项目组已重新打开继续推进", suppress_wake: true,
       });
+      for (const w of workersById.values()) {
+        if (w.role === "author" || w.role === "worker") {
+          clearRepeatedFindingRepairGate(this.db, swarmId, w.name);
+        }
+      }
+      setRepeatedFindingChainResetSeq(this.db, swarmId, message.seq);
       return { swarm: this.db.getSwarm(swarmId)!, message };
     });
     if (message) this.emit("board:message", message);
@@ -4106,20 +4118,6 @@ export class PolySwarmEngine extends EventEmitter {
       return null;
     }
 
-    const coordinatorMerges = this.db.listBoardMessagesByFilter(swarmId, {
-      sender: "coordinator",
-      tags: ["merged", "system"],
-      sinceSeq: previous.seq,
-      beforeSeq,
-    });
-    const coordinatorReset = coordinatorMerges.some((message) => {
-      if (message.tag === "merged") {
-        return parseMessageSignals(message.text).mentions.includes(author.name);
-      }
-      return message.tag === "system" && message.text.includes("项目组已重新打开继续推进");
-    });
-    if (coordinatorReset) return null;
-
     const matchedIds: string[] = [];
     let matchedPrevSeq = previous.seq;
     const prevShaFails = candidates.filter((c) => {
@@ -4484,7 +4482,7 @@ export class PolySwarmEngine extends EventEmitter {
           const row = this.db.claimPendingDispatch(swarmId, workerName, this.instanceId);
           if (!row) return null;
           if (!this.db.getAppKv(developmentRunKey(swarmId))) {
-            const { allowed } = consumeRepeatedFindingGateForPendingDispatch(
+            const { allowed } = validateClaimedRepeatedFindingGateForPendingDispatch(
               this.db,
               swarmId,
               worker,
@@ -4592,6 +4590,14 @@ export class PolySwarmEngine extends EventEmitter {
           )
         ) {
           return { promotedVerifierName: null, triggerSeq: null };
+        }
+        if (
+          currentPending &&
+          currentPending.status === "claimed" &&
+          currentPending.trigger_seq === triggerSeq &&
+          currentPending.owner_instance_id === this.instanceId
+        ) {
+          this.releasePreStartRepeatedGateInTx(swarmId, workerName, triggerSeq);
         }
         this.db.completePendingDispatch(swarmId, workerName, triggerSeq, this.instanceId);
         return settleVerifierClaimAndPromoteInTx(
@@ -5753,21 +5759,51 @@ export class PolySwarmEngine extends EventEmitter {
         };
       }
     } else {
-      turn = this.db.createTurn({
-        swarm_id: swarmId,
-        worker_name: worker.name,
-        backend: worker.backend,
-        model: worker.model,
-        effort: worker.effort ?? null,
-        mode,
-        protocol: turnProtocol,
-        trigger_seq: triggerSeq,
-        prompt_preview: prompt,
-        session_id_used: sessionIdToUse,
-        owner_instance_id: this.instanceId,
-        company_id: worker.company_id ?? null,
-        assignment_id: assignment?.id ?? null,
+      const startedTurn = this.db.atomic(() => {
+        if (!this.isSwarmOpen(swarmId)) return null;
+        if (claimEpoch !== undefined && !this.claimStillCurrent(swarmId, claimEpoch)) return null;
+        if (!managedDevelopment) {
+          const { allowed } = consumeRepeatedFindingGateOnTurnStartInTx(
+            this.db,
+            swarmId,
+            worker,
+            triggerSeq,
+            this.instanceId,
+            allowSameClaimRetry,
+          );
+          if (!allowed) return null;
+        }
+        return this.db.createTurn({
+          swarm_id: swarmId,
+          worker_name: worker.name,
+          backend: worker.backend,
+          model: worker.model,
+          effort: worker.effort ?? null,
+          mode,
+          protocol: turnProtocol,
+          trigger_seq: triggerSeq,
+          prompt_preview: prompt,
+          session_id_used: sessionIdToUse,
+          owner_instance_id: this.instanceId,
+          company_id: worker.company_id ?? null,
+          assignment_id: assignment?.id ?? null,
+        });
       });
+      if (!startedTurn) {
+        return {
+          ok: false,
+          outputText: "",
+          errorKind: "cancelled",
+          errorMessage: "Repair recovery gate claim is no longer active or already consumed.",
+          usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: null },
+          durationMs: 0,
+          toolCallsCount: 0,
+          exitCode: 130,
+          turnProtocol,
+          handledStaleTarget: true,
+        };
+      }
+      turn = startedTurn;
     }
 
     const abortConfigAssignment = (): void => {
@@ -6728,11 +6764,23 @@ export class PolySwarmEngine extends EventEmitter {
       }
     } else {
       this.db.transaction(() => {
+        const pendingBeforeCancel = this.db.getPendingDispatch(swarmId, name);
         this.preserveUncertainRecoveryBeforeEnqueueInTx(swarmId, name);
         this.db.clearPendingDispatch(swarmId, name);
+        if (!controller) {
+          this.releasePreStartRepeatedGateInTx(swarmId, name, pendingBeforeCancel?.trigger_seq);
+        }
       });
     }
     return Boolean(controller) || cancelledQueued;
+  }
+
+  private releasePreStartRepeatedGateInTx(swarmId: string, workerName: string, expectedTriggerSeq?: number): void {
+    if (this.db.getAppKv(developmentRunKey(swarmId))) return;
+    const worker = this.db.getWorker(swarmId, workerName);
+    if (worker) {
+      releaseScheduledRepeatedFindingGateBeforeStartInTx(this.db, swarmId, worker, expectedTriggerSeq);
+    }
   }
 
   private handleSeatRemovedReviewSlots(swarmId: string, worker: WorkerRecord): void {
