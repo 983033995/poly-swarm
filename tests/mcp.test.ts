@@ -2437,6 +2437,18 @@ it("wires multi-seat development plans through model MCP, app MCP, and the prote
     );
     assert.equal(deniedInChat.isError, true);
     assert.match(deniedInChat.content[0]?.text ?? "", /工作台/);
+    const appConfirm = (action_token?: string) => registered.app_development_plan!.handler(
+      { ...mutation, ...(action_token ? { action_token } : {}) }, { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.match((await appConfirm()).content[0]?.text ?? "", /Forbidden action token/);
+    assert.match((await appConfirm("0".repeat(48))).content[0]?.text ?? "", /Forbidden action token/);
+    const appSnapshot = await registered.app_get_dashboard!.handler(
+      { conversation_id: "chat-dev-plan", surface: "workbench" }, { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.equal(appSnapshot.structuredContent?.ui_action_token, engine.getUiActionToken());
+    const acceptedByGate = await appConfirm(engine.getUiActionToken());
+    assert.equal(acceptedByGate.isError, true, "a valid token still cannot confirm a missing plan");
+    assert.doesNotMatch(acceptedByGate.content[0]?.text ?? "", /Forbidden action token/);
     const denied = await fetch(`${origin}/api/development-plan`, {
       method: "POST",
       headers: { "content-type": "application/json", origin },

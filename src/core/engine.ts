@@ -998,6 +998,11 @@ export class PolySwarmEngine extends EventEmitter {
     return this.uiActionToken;
   }
 
+  matchesUiActionToken(provided: unknown): boolean {
+    if (typeof provided !== "string" || !/^[a-f0-9]{48}$/.test(provided)) return false;
+    return crypto.timingSafeEqual(Buffer.from(this.uiActionToken), Buffer.from(provided));
+  }
+
   respondApproval(params: {
     swarm_id: string;
     approval_id: string;
@@ -2144,7 +2149,8 @@ export class PolySwarmEngine extends EventEmitter {
       }
       try {
         const readonly = isReadonlyRole(assignment.role);
-        const checkKey = JSON.stringify([staff.backend, readonly, Boolean(company.account_id || company.profile_dir || company.env_file)]);
+        // Account isolation and policy eligibility are company-specific.
+        const checkKey = JSON.stringify([company.id, readonly]);
         const gates = backendChecks.get(checkKey) ?? await this.scheduledBackendFailures(company, policy, health.get(staff.backend), readonly, now, target.cachedOnly);
         backendChecks.set(checkKey, gates);
         if (gates.length) { reject(gates.join(" ")); continue; }

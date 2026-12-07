@@ -114,6 +114,7 @@ const DEVELOPMENT_PLAN_OPERATION = z.discriminatedUnion("op", [
   }),
   z.strictObject({
     op: z.literal("verify"),
+    action_token: z.string().optional(),
     conversation_id: z.string().optional(),
     swarm_id: z.string().optional(),
     run_id: z.string().min(1),
@@ -122,6 +123,7 @@ const DEVELOPMENT_PLAN_OPERATION = z.discriminatedUnion("op", [
   }),
   z.strictObject({
     op: z.literal("confirm"),
+    action_token: z.string().optional(),
     conversation_id: z.string().optional(),
     swarm_id: z.string().optional(),
     run_id: z.string().min(1),
@@ -1825,6 +1827,9 @@ export function createPolySwarmMcpServer(
     },
     async (raw, extra) => {
       try {
+        if ((raw.op === "verify" || raw.op === "confirm") && !engine.matchesUiActionToken(raw.action_token)) {
+          return errJson("Forbidden action token");
+        }
         const receipt = await runDevelopmentPlan(raw, extra);
         return okJson(receipt.summary, receipt as unknown as Record<string, unknown>);
       } catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }

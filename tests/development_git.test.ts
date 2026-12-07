@@ -125,12 +125,26 @@ it("creates only run-owned integration refs, validates exact scopes, and CAS-con
   assert.equal(second.sha, sourceTwo, "a dependency submission fast-forwards the integration candidate");
 
   git(repo, "worktree", "add", "-b", "detached-work", detached, base);
-  const confirmed = await confirmDevelopmentCandidate(repo, "main", base, second.sha, "run-1");
+  let confirmationRecorded = false;
+  const confirmed = await confirmDevelopmentCandidate(repo, "main", base, second.sha, "run-1", {
+    resume: false,
+    beforeMerge: () => {
+      assert.equal(git(repo, "rev-parse", "refs/heads/main"), base);
+      confirmationRecorded = true;
+    },
+  });
+  assert.equal(confirmationRecorded, true);
   assert.deepEqual(confirmed, {
     sha: second.sha, targetRef: "refs/heads/main", integrationRef: developmentCandidateRef("run-1"),
   });
   assert.equal(git(repo, "rev-parse", "HEAD"), second.sha);
   assert.equal(git(detached, "rev-parse", "HEAD"), base, "other worktree remains unchanged");
+  await assert.rejects(confirmDevelopmentCandidate(repo, "main", base, second.sha, "run-1"), /moved after preview/);
+  const replay = await confirmDevelopmentCandidate(repo, "main", base, second.sha, "run-1", {
+    resume: confirmationRecorded,
+    beforeMerge: () => assert.fail("a recorded successful merge must not run Git merge again"),
+  });
+  assert.deepEqual(replay, confirmed);
   await assert.rejects(confirmDevelopmentCandidate(repo, "main", base, first.sha, "run-1"), /candidate changed/);
   await assert.rejects(confirmDevelopmentCandidate(repo, "detached-work", base, second.sha, "run-1"), /must be checked out/);
 });

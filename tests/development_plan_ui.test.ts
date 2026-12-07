@@ -25,6 +25,12 @@ it("only enables candidate verification and confirmation at their respective rev
   const earlyVerification = actionButton(before, "dev-plan-verify");
   assert.ok(!earlyVerification || earlyVerification.includes("disabled"));
   assert.equal(actionButton(before, "dev-plan-confirm"), undefined);
+  const rejected = { ...options.receipt!, integration_reviews: [
+    { ...options.receipt!.integration_reviews![0]!, state: "failed" },
+  ] };
+  const afterRejection = renderDevelopmentPlan({ ...options, receipt: rejected });
+  assert.equal(actionButton(afterRejection, "dev-plan-advance-review"), undefined);
+  assert.equal(actionButton(afterRejection, "dev-plan-confirm"), undefined);
 
   const receipt = { ...options.receipt!, integration_reviews: [
     { ...options.receipt!.integration_reviews![0]!, state: "passed" },

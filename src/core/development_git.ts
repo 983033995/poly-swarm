@@ -269,6 +269,7 @@ export async function confirmDevelopmentCandidate(
   expectedTargetSha: string,
   candidateSha: string,
   runId: string,
+  confirmation?: { resume: boolean; beforeMerge: () => void },
 ): Promise<{ sha: string; targetRef: string; integrationRef: string }> {
   if (!/^refs\/heads\/[A-Za-z0-9._/-]+$/.test(`refs/heads/${targetBranch}`) ||
       targetBranch.split("/").some((part) => !part || part === "." || part === "..")) {
@@ -277,11 +278,7 @@ export async function confirmDevelopmentCandidate(
   const expected = await commitSha(repo, fullSha(expectedTargetSha, "Expected target SHA"));
   const candidate = await commitSha(repo, fullSha(candidateSha, "Confirmed candidate SHA"));
   const integrationRef = developmentCandidateRef(runId);
-  const refs = await git(repo, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/poly-swarm/development-runs"]);
-  const registered = refs.stdout.split(/\r?\n/).flatMap((line) => {
-    const [name, sha] = line.split("\0");
-    return name === integrationRef && sha ? [fullSha(sha, "Run-owned candidate ref")] : [];
-  })[0] ?? null;
+  const registered = await readDevelopmentCandidateRef(repo, integrationRef);
   if (registered !== candidate) throw new Error("The run-owned integration candidate changed; confirm the latest reviewed SHA.");
   await assertAncestor(repo, expected, candidate, "Confirmed candidate");
   const firstParentHistory = (await git(repo, ["rev-list", "--first-parent", candidate])).stdout.split(/\r?\n/);
@@ -296,16 +293,23 @@ export async function confirmDevelopmentCandidate(
   await assertClean(repo, "The target worktree");
   const targetRef = `refs/heads/${targetBranch}`;
   const current = await commitSha(repo, targetRef);
-  if (current !== expected) {
-    throw new Error("Target branch moved after preview; create and review a new integration candidate.");
+  if (current === candidate && confirmation?.resume && await commitSha(repo, "HEAD") === candidate &&
+      await readDevelopmentCandidateRef(repo, integrationRef) === candidate) {
+    return { sha: candidate, targetRef, integrationRef };
   }
+  if (current !== expected || await commitSha(repo, "HEAD") !== expected ||
+      await readDevelopmentCandidateRef(repo, integrationRef) !== candidate) {
+    throw new Error("Target branch or candidate moved after preview; create and review a new integration candidate.");
+  }
+  confirmation?.beforeMerge();
   // Let Git update the checked-out target worktree and ref together. Fast-forward
   // refuses divergence; the postcondition refuses a concurrent target move,
   // even when another commit happens to contain the reviewed candidate.
   await git(repo, ["merge", "--ff-only", "--no-edit", candidate]);
   const after = await commitSha(repo, "HEAD");
-  if (after !== candidate) {
-    throw new Error("Target advanced beyond the reviewed candidate; rebuild integration and rerun checks.");
+  if (after !== candidate || await currentBranch(repo) !== targetBranch ||
+      await commitSha(repo, targetRef) !== candidate || await readDevelopmentCandidateRef(repo, integrationRef) !== candidate) {
+    throw new Error("Target or integration ref changed during the confirmed merge; check the target and rebuild integration.");
   }
   return { sha: candidate, targetRef, integrationRef };
 }

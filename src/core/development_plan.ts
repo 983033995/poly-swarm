@@ -40,7 +40,7 @@ type Run = {
   run_id: string; swarm_id: string; conversation_id: string; repo: string; target_branch: string; target_sha: string;
   plan: DevelopmentPlan; title: string; state: "preparing" | "running" | "blocked" | "ready" | "merged" | "failed";
   tasks: Task[]; candidate_sha?: string; integration_reviews: Review[]; error?: string;
-  preparing_instance?: string;
+  preparing_instance?: string; confirming_sha?: string;
   validation?: { sha: string; evidence: string }; request_fingerprint: string; seats: Record<string, ScheduledStaffProfile>;
 };
 export const developmentRunKey = (swarmId: string) => `development_run:${swarmId}`;
@@ -256,15 +256,22 @@ function settleReview(engine: PolySwarmEngine, run: Run, r: Review, task?: Task)
   // evidence body can contradict it, regardless of Markdown or mentions.
   const hasSecondVerdict = lines.slice(1).some(line => /\[(?:review_pass|review_fail|blocked)\]/i.test(line));
   const found = /^\[review_(pass|fail)\] commit:\s*([0-9a-f]{40}|[0-9a-f]{64})$/i.exec(lines[0] ?? "");
-  if (!reviewTurnIsIndependent(engine, run, r, turn, task) || !found || hasSecondVerdict ||
-      found[2]?.toLowerCase() !== r.sha || !lines.slice(1).join(" ").trim()) {
+  if (!found || found[2]?.toLowerCase() !== r.sha || !reviewTurnIsIndependent(engine, run, r, turn, task)) {
     r.state = "blocked"; r.error = "没有收到与本次提交匹配的只读审核裁决。";
     return;
   }
-  r.state = found[1]!.toUpperCase() === "PASS" ? "passed" : "failed";
-  r.error = r.state === "failed" ? "审核要求修改。详见审核员工的轮次。" : undefined;
-  if (task && r.state === "failed" && r.required && task.tree) {
-    task.refused_trees = [...new Set([...(task.refused_trees ?? []), task.tree])];
+  // Ambiguous or thin evidence can never produce an approval. An exact
+  // independent rejection is still a veto: do not make it replaceable.
+  if (found[1]!.toLowerCase() === "fail") {
+    r.state = "failed";
+    r.error = "审核要求修改。详见审核员工的轮次。";
+    if (task && r.required && task.tree) {
+      task.refused_trees = [...new Set([...(task.refused_trees ?? []), task.tree])];
+    }
+  } else if (hasSecondVerdict || lines.length < 2) {
+    r.state = "blocked"; r.error = "通过裁决缺少证据，或正文重复了裁决标记。";
+  } else {
+    r.state = "passed"; r.error = undefined;
   }
 }
 
@@ -360,6 +367,9 @@ async function processPlan(engine: PolySwarmEngine, run: Run) {
     ? "ready" : hasActiveSeats ? "running"
       : run.tasks.some(t => t.state === "blocked") || reviews.some(r => r.required && (r.state === "failed" || r.state === "blocked"))
         ? "blocked" : "running";
+  run.error = run.integration_reviews.some(r => r.required && r.state === "failed")
+    ? "必需的集成审核已退回。当前候选不能改派放行；请保留审核记录，按反馈在新波次制定修订计划。"
+    : undefined;
   save(engine, run);
 }
 
@@ -391,7 +401,9 @@ async function locked<T>(engine: PolySwarmEngine, id: string, run: (current: Run
 
 export function followDevelopmentTurn(engine: PolySwarmEngine, id: string) {
   const current = lookup(engine, id);
-  if (!current || current.state === "failed" || current.state === "merged") return;
+  if (!current || (current.state !== "running" && current.state !== "preparing")) return;
+  if (current.state === "running" && auditTime(current) && allPassed(current.integration_reviews) &&
+      ![...current.tasks.flatMap(t => t.reviews), ...current.integration_reviews].some(r => r.state === "running" || r.state === "waiting")) return;
   if (advancing.has(id)) { followAgain.add(id); return; }
   void locked(engine, id, async run => {
     if (run.state === "preparing" && !engine.db.listLiveInstanceIds().has(run.preparing_instance ?? "")) {
@@ -555,7 +567,15 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
       if (!validApprovals(run.integration_reviews, req.expected_sha) || !isOpen(engine, run)) {
         throw new Error("集成审核不再与候选匹配，或波次已关闭。");
       }
-      await confirmDevelopmentCandidate(run.repo, run.target_branch, run.target_sha, req.expected_sha, run.run_id);
+      const candidate = req.expected_sha;
+      await confirmDevelopmentCandidate(run.repo, run.target_branch, run.target_sha, candidate, run.run_id, {
+        resume: run.confirming_sha === candidate,
+        beforeMerge: () => {
+          run.confirming_sha = candidate;
+          save(engine, run);
+        },
+      });
+      run.confirming_sha = undefined;
       run.state = "merged";
       for (const r of [...run.tasks.flatMap(t => t.reviews), ...run.integration_reviews]) {
         if (r.state === "waiting") { r.state = "blocked"; r.error = "本项为可选审核，候选已确认合入。"; }

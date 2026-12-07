@@ -5,6 +5,7 @@ import { inferVendorFamily } from "../shared/vendor_family.js";
 import {
   getBuiltinDeliverableWorkflow,
   parseDeliverableDraft,
+  supportsDeliverableStepCapability,
   validateDeliverableWorkflowConfig,
   type BuiltinDeliverableStep,
   type DeliverableWorkflowId,
@@ -188,8 +189,7 @@ export function planDeliverableSeats(input: unknown, eligible: readonly Business
       .filter((seat) => !step.staff_id || seat.id === step.staff_id)
       .filter((seat) => {
         const candidate = seat;
-        const acceptedCapabilities = meta.eligible_capabilities ?? [meta.capability, "fanout" as const];
-        if (!acceptedCapabilities.includes(candidate.capability as typeof acceptedCapabilities[number])) return false;
+        if (!supportsDeliverableStepCapability(meta, candidate.capability)) return false;
         const conflicts = [
           ...(meta.independent_vendor_from ?? []),
           ...configured.filter((other) => metadataStep(draft.template_id, other.id).independent_vendor_from?.includes(step.id)).map((other) => other.id),
@@ -262,14 +262,14 @@ function chooseReplacementSeat(
   const requiredVendors = [...independentIds].map((id) => ({
     id,
     step: run.steps.find((item) => item.id === id),
-  }));
+  })).filter(({ step }) => step?.status !== "skipped");
   if (requiredVendors.some(({ step }) => !step || !step.vendor_family)) {
     throw new BusinessWorkflowConflict("A previous independent-review vendor is unknown; refresh its evidence before reassigning.");
   }
   const conflicts = requiredVendors.map(({ step }) => step!.vendor_family!);
   const candidates = seats
     .filter((seat) => !staffId || seat.id === staffId)
-    .filter((seat) => seat.capability === configured.capability || seat.capability === "fanout")
+    .filter((seat) => supportsDeliverableStepCapability(configured, seat.capability))
     .filter((seat) => conflicts.every((vendor) => vendor !== seat.vendor_family))
     .sort((a, b) => Number(b.capability === configured.capability) - Number(a.capability === configured.capability) ||
       a.id.localeCompare(b.id));

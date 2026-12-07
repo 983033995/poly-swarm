@@ -99,6 +99,14 @@ it("runs readonly research then isolated development on the same team, with prev
         ...(backend === "codex" ? { installed: 0, version: "disabled in config" } : {}) });
     }
     engine.upsertStaffMember({ id: "fixture-writer", name: "Writer", backend: "codex", model: "gpt-6.2-sol", company_id: "codex-fixture", role: "author", capability: "author" });
+    db.upsertCompany({ id: "codex-shared", backend: "codex", name: "Shared routing fixture", account_id: "account-only",
+      default_model: "gpt-6.2-sol", vendor_family: "openai" });
+    engine.upsertStaffMember({ id: "fixture-writer-shared", name: "Writer without an isolated directory", backend: "codex",
+      model: "gpt-6.2-sol", company_id: "codex-shared", role: "author", capability: "author" });
+    const available = await engine.developmentStaff(repo);
+    assert.ok(available.some(seat => seat.staff_id === "fixture-writer"));
+    assert.ok(!available.some(seat => seat.staff_id === "fixture-writer-shared"),
+      "a shared seat cannot inherit a preceding isolated company's cached eligibility");
     engine.upsertStaffMember({ id: "fixture-review", name: "Reviewer", backend: "grok", model: "grok-4.7", company_id: "grok-fixture", role: "verifier", capability: "verifier" });
     engine.upsertStaffMember({ id: "fixture-research", name: "Researcher", backend: "grok", model: "grok-4.7", company_id: "grok-fixture", role: "researcher", capability: "research" });
     const original = await engine.createSwarm({ title: "Existing conversation", repo_root: repo, conversation_id: "fixture-chat" });

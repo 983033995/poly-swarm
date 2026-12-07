@@ -21,6 +21,15 @@ export interface BuiltinDeliverableStep {
   mandatory_checks: string[];
 }
 
+export function supportsDeliverableStepCapability(
+  step: Pick<BuiltinDeliverableStep, "capability" | "eligible_capabilities">,
+  capability: string,
+): boolean {
+  return step.eligible_capabilities
+    ? step.eligible_capabilities.some(eligible => eligible === capability)
+    : capability === step.capability || capability === "fanout";
+}
+
 export interface BuiltinDeliverableWorkflow {
   id: DeliverableWorkflowId;
   label: string;

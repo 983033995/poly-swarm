@@ -47,6 +47,7 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
   readonly actualModels = new Map<string, string>();
   failOptionsOnce = true;
   failChallengeOnce = false;
+  failResearchReportOnce = false;
   emptyMemoOnce = false;
 
   override get(id: BackendId): WorkerAdapter {
@@ -80,6 +81,10 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
             prompt: `[MOCK:{"errorKind":"unknown","errorMessage":"challenge fixture failure"}]`,
           });
         }
+        if (stepId === "research_report" && this.failResearchReportOnce) {
+          this.failResearchReportOnce = false;
+          return fixture.runTurn({ ...input, prompt: '[MOCK:{"errorKind":"unknown","errorMessage":"research report fixture failure"}]' });
+        }
         const structured = stepId === "decision_memo" ? {
           facts_and_sources: "S1: supplied customer interview evidence.",
           assumptions_and_gaps: "Market conversion is unknown.",
@@ -112,12 +117,13 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
 }
 
 describe("business deliverable workflow", () => {
-  it("preflights and runs general research with one strictly read-only bound seat", async () => {
+  it("preflights general research with one read-only seat and reassigns the report when optional review is skipped", async () => {
     const repo = await tempRepo();
     const data = fs.mkdtempSync(path.join(os.tmpdir(), "poly-analysis-research-"));
     const config = loadPolySwarmConfig("/nonexistent-poly-analysis-research-config");
     const registry = new WorkflowFixtureRegistry();
     registry.failOptionsOnce = false;
+    registry.failResearchReportOnce = true;
     const db = new PolySwarmDB(data);
     const engine = new PolySwarmEngine({ db, config, registry });
     try {
@@ -137,7 +143,14 @@ describe("business deliverable workflow", () => {
 
       db.setAppKv(`deliverable_draft:${swarm.id}`, { draft, revision: 0 });
       const started = startBusinessRun(engine, swarm.id, draft, "research-one-seat", 0);
-      await waitUntil(() => getBusinessRun(engine, swarm.id)?.status !== "running", 8_000, "one-seat research completion");
+      await waitUntil(() => getBusinessRun(engine, swarm.id)?.status === "failed", 8_000, "one-seat research report failure");
+      const failed = getBusinessRun(engine, swarm.id)!;
+      assert.equal(failed.steps.find(step => step.id === "independent_research_review")?.status, "skipped");
+      engine.upsertStaffMember({ id: "replacement-researcher", name: "Replacement architect", backend: "grok", model: "grok-4.7",
+        role: "researcher", capability: "architect", company_id: "research-co" });
+      const reassigned = reassignBusinessStep(engine, swarm.id, failed.id, "research_report", "replacement-researcher", failed.revision);
+      returnBusinessStep(engine, swarm.id, reassigned.id, "research_report", "Retry failed report with a qualified seat.", reassigned.revision);
+      await waitUntil(() => getBusinessRun(engine, swarm.id)?.status !== "running", 8_000, "reassigned research completion");
       const result = getBusinessRun(engine, swarm.id)!;
       assert.equal(result.id, started.id);
       assert.equal(result.template_id, "analysis_research");
@@ -145,7 +158,8 @@ describe("business deliverable workflow", () => {
       assert.deepEqual(result.steps.filter((step) => step.status !== "skipped").map((step) => step.id),
         ["research_scope", "evidence_scan", "research_report"]);
       assert.ok(result.steps.filter((step) => step.status !== "skipped")
-        .every((step) => step.status === "completed" && step.staff_id === "single-researcher"));
+        .every((step) => step.status === "completed" &&
+          step.staff_id === (step.id === "research_report" ? "replacement-researcher" : "single-researcher")));
       assert.equal(result.steps.find((step) => step.id === "independent_research_review")?.status, "skipped");
       const report = result.steps.find((step) => step.id === "research_report")!.output!.content;
       for (const section of ["conclusions", "evidence_and_sources", "limitations", "recommended_next_steps"]) assert.ok(report.includes(section));

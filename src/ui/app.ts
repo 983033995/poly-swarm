@@ -2517,7 +2517,7 @@ async function callDevelopmentPlan(
     : { ...payload, action_token: snap.ui_action_token };
   return callBackendTool<DevelopmentPlanReceipt>(
     "app_development_plan",
-    payload,
+    op === "verify" || op === "confirm" ? body : payload,
     { method: "POST", url: "/api/development-plan", body },
   );
 }
@@ -3773,7 +3773,9 @@ function restoreInputStates(saved: SavedInputState[]): void {
   for (const item of saved) {
     const el = document.getElementById(item.id) as HTMLInputElement | HTMLTextAreaElement | null;
     if (!el) continue;
-    el.value = item.value;
+    // Workflow inputs already render the current draft/run state. Restore
+    // their caret only; old DOM text could mask a reload or workspace switch.
+    if (!/^(?:team-dwf|dwf|dev-plan)-/.test(item.id)) el.value = item.value;
     if (el.tagName === "TEXTAREA") {
       el.style.height = "auto";
       el.style.height = `${Math.min(el.scrollHeight, 112)}px`;

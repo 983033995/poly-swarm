@@ -1,7 +1,6 @@
 import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
 import { developmentPlanAction } from "../core/development_plan.js";
 import { BusinessWorkflowConflict } from "../core/business_workflow.js";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { z } from "zod";
@@ -57,16 +56,6 @@ const APPROVAL_RESPOND_BODY = z.object({
   action_token: z.string().optional(),
 });
 
-function timingSafeTokenEqual(expected: string, provided: string): boolean {
-  const left = Buffer.from(expected);
-  const right = Buffer.from(provided);
-  if (left.length !== right.length) {
-    crypto.timingSafeEqual(left, left);
-    return false;
-  }
-  return crypto.timingSafeEqual(left, right);
-}
-
 function originMatchesBoundPort(originHeader: string, boundPort: number): boolean {
   let origin: URL;
   try {
@@ -89,7 +78,7 @@ function assertUiOrigin(req: http.IncomingMessage, server: http.Server): void {
 }
 
 function assertUiActionToken(engine: PolySwarmEngine, provided: string): void {
-  if (!provided || !timingSafeTokenEqual(engine.getUiActionToken(), provided)) {
+  if (!engine.matchesUiActionToken(provided)) {
     throw new HttpError(403, "Forbidden action token");
   }
 }

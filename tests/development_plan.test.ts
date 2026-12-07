@@ -141,8 +141,10 @@ it("runs independent authors and review obligations concurrently and gates an ex
     await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "passed") || undefined, "Expected first individual pass");
     assert.equal((await status()).tasks[2]?.state, "waiting");
     assert.equal(await git(repo, "rev-parse", developmentCandidateRef(run.swarm_id)), base);
-    checkB.release(`[review_fail] commit: ${aSha}\nRevise first change`);
+    checkB.release(`[review_fail] commit: ${aSha}\nDoes not meet the [review_pass] conditions`);
     await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "failed") || undefined, "Expected first submission rejected");
+    await assert.rejects(call("advance", { task_id: "first", review_id: "first-compatibility", replacement_staff_id: "review-a" }),
+      /该版本被退回/);
     await waitFor(async () => {
       try { return await call("advance", { task_id: "first" }); }
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }

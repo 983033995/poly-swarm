@@ -52,6 +52,11 @@ test("switching teams never displays pending defaults from the previous team", (
 
 test("same team keeps independent research and technical preset settings", () => {
   const research = makeData("analysis_research");
+  research.seats.push({ capability: "architect", id: "research-architect", name: "调研架构师", company_name: "Research", backend: "agy" });
+  const researchTask = renderDeliverableWorkflowPanel(options(research, { selectedStepId: "research_report" }));
+  assert.match(researchTask, /开始分析调研/);
+  assert.match(researchTask, /调研架构师/);
+  assert.doesNotMatch(researchTask, /开始业务决策/);
   const researchHtml = renderTeamWorkflowDefaultsPanel({
     teams:[{team:{id:"team-a",name:"One team"}}] as Parameters<typeof renderTeamWorkflowDefaultsPanel>[0]["teams"],
     teamId:"team-a",workflowId:"analysis_research",

@@ -1,5 +1,7 @@
 import {
   BUILTIN_DELIVERABLE_WORKFLOWS,
+  supportsDeliverableStepCapability,
+  type BuiltinDeliverableStep,
   validateDeliverableWorkflowConfig,
   type DeliverableWorkflowConfig,
 } from "../shared/deliverable_workflows.js";
@@ -152,29 +154,21 @@ export function renderWorkflowRouteSummary(route: WorkflowRouteSummary): string 
       esc(workflowPresetLabel(route.next_workflow_id)) + "</p>" : "") +
     "</div></section>";
 }
-export function filterDeliverableSeatsForCapability<T extends DeliverableWorkflowSeat>(
-  seats: readonly T[],
-  capability: string,
-): T[] {
-  return seats.filter((seat) => seat.capability === capability || seat.capability === "fanout");
-}
-
 function assignedSeat(seats: readonly DeliverableWorkflowSeat[], staffId: string | null | undefined) {
   return staffId ? seats.find((seat) => seat.id === staffId) ?? null : null;
 }
 
 function seatsForStep(
   seats: readonly DeliverableWorkflowSeat[],
-  stepId: string,
-  capability: string,
+  spec: BuiltinDeliverableStep,
   steps: readonly DeliverableWorkflowConfig["steps"][number][],
   metadata: readonly { id: string; independent_vendor_from?: string[] }[],
 ): DeliverableWorkflowSeat[] {
   const related = new Set<string>();
   for (const step of metadata) {
-    if (step.id === stepId) {
+    if (step.id === spec.id) {
       for (const other of step.independent_vendor_from ?? []) related.add(other);
-    } else if (step.independent_vendor_from?.includes(stepId)) {
+    } else if (step.independent_vendor_from?.includes(spec.id)) {
       related.add(step.id);
     }
   }
@@ -183,8 +177,8 @@ function seatsForStep(
       .map((step) => assignedSeat(seats, step.staff_id)?.vendor_family)
       .filter((vendor): vendor is string => Boolean(vendor)),
   );
-  return filterDeliverableSeatsForCapability(seats, capability)
-    .filter((seat) => !seat.vendor_family || !assignedVendors.has(seat.vendor_family));
+  return seats.filter(seat => supportsDeliverableStepCapability(spec, seat.capability) &&
+    (!seat.vendor_family || !assignedVendors.has(seat.vendor_family)));
 }
 
 const stepGuides: Record<string, { inputZh: string; inputEn: string; outputZh: string; outputEn: string }> = {
@@ -249,7 +243,7 @@ function renderTaskExecutionView(data: DeliverableWorkflowData, options: Deliver
     const buttons = meta.steps.filter((step) => step.phase === phase.id).map((spec) => {
       const cfg = draft.steps.find((step) => step.id === spec.id);
       const runStep = steps.get(spec.id);
-      const eligibleSeats = seatsForStep(data.seats, spec.id, spec.capability, draft.steps, meta.steps);
+      const eligibleSeats = seatsForStep(data.seats, spec, draft.steps, meta.steps);
       const seat = cfg?.staff_id ? eligibleSeats.find((item) => item.id === cfg.staff_id) : null;
       const status = runStep ? labelFor(runStep.status) : !cfg?.enabled ? tr("已跳过", "Skipped") :
         seat?.name ?? (cfg?.staff_id ? tr("席位不可用", "Seat unavailable") : tr("按岗位匹配", "Matched by role"));
@@ -275,7 +269,7 @@ function renderTaskExecutionView(data: DeliverableWorkflowData, options: Deliver
     const guide = stepGuideFor(draft.template_id, spec.id);
     const input = spec.input ? [spec.input, spec.input] : guide ? [guide.inputZh, guide.inputEn] : null;
     const output = spec.output ? [spec.output, spec.output] : guide ? [guide.outputZh, guide.outputEn] : null;
-    const eligibleSeats = seatsForStep(data.seats, spec.id, spec.capability, draft.steps, meta.steps);
+    const eligibleSeats = seatsForStep(data.seats, spec, draft.steps, meta.steps);
     const currentStaffId = runStep?.staff_id ?? config.staff_id;
     const seat = assignedSeat(eligibleSeats, currentStaffId);
     const outputs = runStep?.output_history?.length ? runStep.output_history : runStep?.output ? [runStep.output] : [];
@@ -304,7 +298,7 @@ function renderTaskExecutionView(data: DeliverableWorkflowData, options: Deliver
         staff_id: step.staff_id,
         acceptance: [],
       })) ?? draft.steps;
-      const validRunSeats = seatsForStep(data.seats, spec.id, spec.capability, runAssignments, meta.steps);
+      const validRunSeats = seatsForStep(data.seats, spec, runAssignments, meta.steps);
       const currentSeat = options.pendingAssignees[spec.id] ?? runStep.staff_id ?? "";
       detail += "<label>" + tr("临时调整本次负责人", "Change this run's assignee") +
         "<select data-dwf-run-assignee=\"" + esc(spec.id) + "\"><option value=\"\">" + tr("按岗位匹配", "Match by role") +
@@ -371,7 +365,8 @@ function renderTaskExecutionView(data: DeliverableWorkflowData, options: Deliver
         "<button type=\"button\" data-action=\"" + (options.showRerun && data.run ? "dwf-rerun" : "dwf-start") +
         "\" class=\"btn btn-primary dwf-primary-action\" " +
         (validation.length || options.busy || options.dirty ? "disabled" : "") + ">" +
-        tr(options.showRerun && data.run ? "启动新一轮" : "开始业务决策", options.showRerun && data.run ? "Start new run" : "Start workflow") + "</button>" : "") :
+        (options.showRerun && data.run ? tr("启动新一轮", "Start new run")
+          : meta.id === "analysis_research" ? tr("开始分析调研", "Start research") : tr("开始业务决策", "Start business decision")) + "</button>" : "") :
       "<span>" + tr("历史任务只读", "Historical task is read-only") + "</span>") +
     "</div>" + context + "</div>";
 }
@@ -451,7 +446,7 @@ export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsVie
   const rail = meta.phases.map((phase) => {
     const buttons = meta.steps.filter((step) => step.phase === phase.id).map((spec) => {
       const config = draft.steps.find((step) => step.id === spec.id);
-      const eligibleSeats = seatsForStep(data.seats, spec.id, spec.capability, draft.steps, meta.steps);
+      const eligibleSeats = seatsForStep(data.seats, spec, draft.steps, meta.steps);
       const seat = config?.staff_id ? eligibleSeats.find((item) => item.id === config.staff_id) : null;
       return "<button type=\"button\" class=\"dwf-step-card\" data-action=\"team-dwf-select-step\" data-step-id=\"" +
         esc(spec.id) + "\" aria-current=\"" + (selectedId === spec.id ? "step" : "false") + "\"><strong>" +
@@ -470,7 +465,7 @@ export function renderTeamWorkflowDefaultsPanel(options: TeamWorkflowDefaultsVie
     const guide = stepGuideFor(draft.template_id, spec.id);
     const input = spec.input ? [spec.input, spec.input] : guide ? [guide.inputZh, guide.inputEn] : null;
     const output = spec.output ? [spec.output, spec.output] : guide ? [guide.outputZh, guide.outputEn] : null;
-    const eligibleSeats = seatsForStep(data.seats, spec.id, spec.capability, draft.steps, meta.steps);
+    const eligibleSeats = seatsForStep(data.seats, spec, draft.steps, meta.steps);
     const selectedSeat = assignedSeat(eligibleSeats, config.staff_id);
     const seats = eligibleSeats.map((seat) => "<option value=\"" + esc(seat.id) + "\" " +
       (config.staff_id === seat.id ? "selected" : "") + ">" + esc(seat.name) + " · " +
