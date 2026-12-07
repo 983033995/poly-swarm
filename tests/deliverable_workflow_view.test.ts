@@ -55,7 +55,6 @@ test("same team keeps independent research and technical preset settings", () =>
   research.seats.push({ capability: "architect", id: "research-architect", name: "调研架构师", company_name: "Research", backend: "agy" });
   const researchTask = renderDeliverableWorkflowPanel(options(research, { selectedStepId: "research_report" }));
   assert.match(researchTask, /开始分析调研/);
-  assert.match(researchTask, /调研架构师/);
   assert.doesNotMatch(researchTask, /开始业务决策/);
   const researchHtml = renderTeamWorkflowDefaultsPanel({
     teams:[{team:{id:"team-a",name:"One team"}}] as Parameters<typeof renderTeamWorkflowDefaultsPanel>[0]["teams"],
@@ -64,6 +63,7 @@ test("same team keeps independent research and technical preset settings", () =>
     loading:false,busy:false,dirty:false,error:null,selectedStepId:"research_report",
   });
   assert.match(researchHtml,/data-team-workflow-preset/);
+  assert.match(researchHtml, /<option value="research-architect"[^>]*>调研架构师/);
   assert.match(researchHtml,/data-team-dwf-preset-enabled[^>]*checked/);
   assert.match(researchHtml,/明确问题与证据范围/);
   assert.match(researchHtml,/形成结论与依据/);
