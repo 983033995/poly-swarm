@@ -4,6 +4,8 @@ import type {
   WorkflowRecord,
   WorkflowStepDef,
 } from "../shared/types.js";
+import { inferVendorFamily } from "../shared/vendor_family.js";
+import { isDisabledAgyAccount } from "./agy_accounts.js";
 import type { PolySwarmEngine } from "./engine.js";
 
 function interpolateTemplate(template: string, results: Record<string, unknown>): string {
@@ -263,8 +265,15 @@ export class WorkflowRunner {
     signal?: AbortSignal,
   ): Promise<unknown> {
     const policy = this.engine.resolvePolicy({ swarmId, repoRoot: cwd });
+    const staff = step.staff_id
+      ? this.engine.resolveReadonlyWorkflowStaff(step.staff_id, swarmId, true, step.expected_company_id)
+      : null;
+    if (staff && step.expected_vendor_family && staff.vendor_family !== step.expected_vendor_family) throw new Error("Selected seat changed model vendor before dispatch.");
+    if (staff && step.backend && staff.backend !== step.backend) {
+      throw new Error(`Employee '${staff.id}' is bound to backend '${staff.backend}', not '${step.backend}'.`);
+    }
     const backend: BackendId =
-      step.backend ??
+      staff?.backend ?? step.backend ??
       (await this.engine.selectBackend({
         capability: step.capability ?? "fanout",
         requireReadonly: true,
@@ -277,7 +286,7 @@ export class WorkflowRunner {
       );
     }
     const polBackend = policy.backends[backend];
-    if (polBackend?.enabled === false) {
+    if (!staff && polBackend?.enabled === false) {
       throw new Error(
         `Backend '${backend}' is disabled in Poly Swarm policy (${polBackend.enabled_source.layer}).`,
       );
@@ -290,8 +299,8 @@ export class WorkflowRunner {
     }
 
     const workerLabel = `wf:${step.id}`;
-    const effectiveModel = step.model ?? polBackend?.defaultModel ?? null;
-    const effectiveEffort = step.effort ?? polBackend?.defaultEffort ?? null;
+    const effectiveModel = staff ? staff.model : step.model ?? polBackend?.defaultModel ?? null;
+    const effectiveEffort = staff ? staff.effort : step.effort ?? polBackend?.defaultEffort ?? null;
     const turn = this.engine.db.createTurn({
       swarm_id: swarmId,
       worker_name: workerLabel,
@@ -303,6 +312,7 @@ export class WorkflowRunner {
       prompt_preview: prompt,
       session_id_used: null,
       owner_instance_id: this.engine.instanceId,
+      company_id: staff?.company_id ?? null,
     });
 
     this.engine.db.insertDispatchEdge({
@@ -337,7 +347,10 @@ export class WorkflowRunner {
     const rawOv = this.engine.config.backends[backend];
     const effectiveOverride = (() => {
       const baseOv = rawOv ? { ...rawOv } : {};
-      if (polBackend) {
+      if (staff) {
+        delete baseOv.defaultModel;
+        delete baseOv.defaultEffort;
+      } else if (polBackend) {
         if (polBackend.defaultModel) baseOv.defaultModel = polBackend.defaultModel;
         else delete baseOv.defaultModel;
         if (polBackend.defaultEffort) baseOv.defaultEffort = polBackend.defaultEffort;
@@ -358,6 +371,8 @@ export class WorkflowRunner {
       idleTimeoutMs: this.engine.config.defaultIdleTimeoutMs,
       hookMetricsDir: this.engine.config.hookMetricsDir,
       override: { ...(effectiveOverride ?? {}), protocol: "headless_cli" },
+      ...(staff?.agy_profile ? { agyProfile: staff.agy_profile } : {}),
+      ...(staff ? { companyProfile: staff.company_profile } : {}),
       signal,
       onEvent: (ev) => {
         seqInTurn += 1;
@@ -372,6 +387,12 @@ export class WorkflowRunner {
           meta: ev.meta ?? null,
         });
       },
+    }).catch((err: unknown) => {
+      this.engine.db.completeTurn(turn.id, {
+        status: "failed", error_kind: "unknown", error_message: err instanceof Error ? err.message : String(err),
+        duration_ms: Date.now() - turn.started_at, tool_calls_count: 0,
+      });
+      throw err;
     });
 
     let parsedSchemaResult: unknown;
@@ -390,6 +411,10 @@ export class WorkflowRunner {
       }
     }
 
+    if (res.ok && staff && res.actualModel && res.actualModel !== effectiveModel &&
+        inferVendorFamily(backend, res.actualModel) !== staff.vendor_family) {
+      schemaFailureMsg = "The reported model does not match the assigned model vendor; independent evidence is unavailable.";
+    }
     const turnFailed = !res.ok || Boolean(schemaFailureMsg);
     this.engine.db.finalizeTurnAccounting({
       turn_id: turn.id,
@@ -399,6 +424,7 @@ export class WorkflowRunner {
         worker_name: workerLabel,
         backend,
         model: effectiveModel,
+        company_id: staff?.company_id ?? null,
         protocol: "headless_cli",
         accuracy: res.usage.accuracy,
         input_tokens: res.usage.input_tokens,
@@ -429,6 +455,14 @@ export class WorkflowRunner {
     });
 
     if (!res.ok) {
+      if (staff?.agy_profile && res.errorKind === "auth_error" && isDisabledAgyAccount(res.errorMessage ?? "")) {
+        this.engine.db.disableAgyCompany(staff.company_id);
+      }
+      if (staff && res.errorKind === "quota_exhausted") {
+        const until = Date.now() + this.engine.config.cooldownMs;
+        if (staff.agy_profile) this.engine.db.setAgyCompanyCooldown(staff.company_id, until);
+        else this.engine.db.setCompanyCooldown(staff.company_id, until, "quota_exhausted");
+      }
       throw new Error(
         `Workflow step '${step.id}' (${backend}) failed [${res.errorKind}]: ${res.errorMessage ?? "unknown error"}`,
       );

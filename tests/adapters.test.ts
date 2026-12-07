@@ -150,6 +150,46 @@ echo '{"models":[{"id":"custom-trae","display_name":"TRAE Custom"}]}'
     }).args.slice(-4), ["--model", "gemini-4-hydrogen", "--effort", "xhigh"]);
   });
 
+  it("grounds an AGY read-only launch in verified workspace paths without opening file contents", async () => {
+    const dir = makeTempDir("poly-agy-workspace-paths-");
+    const outside = makeTempDir("poly-agy-external-");
+    fs.mkdirSync(path.join(dir, "src", "fixture"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "tests"));
+    fs.writeFileSync(path.join(dir, "README.md"), "private content not needed for path hints");
+    fs.writeFileSync(path.join(dir, "src", "fixture", "playout_engine.py"), "# Path is present even without a Git index");
+    fs.writeFileSync(path.join(dir, "tests", "test_media_pipeline.py"), "");
+    fs.writeFileSync(path.join(dir, "api-token.json"), "{}");
+    fs.writeFileSync(path.join(dir, "api_credentials.json"), "{}");
+    fs.mkdirSync(path.join(dir, "src", "secrets"));
+    fs.writeFileSync(path.join(dir, "src", "secrets", "private-data.json"), "{}");
+    fs.writeFileSync(path.join(outside, "note-outside.md"), "");
+    fs.symlinkSync(outside, path.join(dir, "docs"), "dir");
+    const fake = path.join(dir, "agy-fixture");
+    fs.writeFileSync(fake, `#!/usr/bin/env node
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const instructions = args[args.indexOf("-p") + 1];
+assert.equal(args[args.indexOf("--mode") + 1], "plan");
+assert.ok(!args.includes("--dangerously-skip-permissions"));
+assert.match(instructions, /Locate before reading/);
+assert.match(instructions, /"README.md"/);
+assert.match(instructions, /"tests\\/test_media_pipeline.py"/);
+assert.doesNotMatch(instructions, /note-outside|api-token|api_credentials|private-data|private content|playout\\.py/);
+const target = "src/fixture/playout_engine.py";
+assert.ok(instructions.includes(JSON.stringify(target)));
+assert.ok(fs.existsSync(target));
+process.stdout.write(JSON.stringify({event:"result",result:{status:"success",response:"verified known path"}}) + "\\n");
+`, { mode: 0o700 });
+    const adapter = new AgyAdapter();
+    const input = { prompt: "Find the playout implementation.", cwd: dir, mode: "readonly" as const,
+      timeoutMs: 4000, hookMetricsDir: dir, onEvent: () => {}, override: { command: fake } };
+    const result = await adapter.runTurn(input);
+    assert.equal(result.ok, true, result.errorMessage ?? undefined);
+    assert.equal(result.outputText, "verified known path");
+    assert.equal(adapter.buildCommand({ ...input, mode: "write" }).args[1], input.prompt);
+  });
+
   it("distinguishes a denied read-only shell with no answer from a recovered AGY turn", async () => {
     const dir = makeTempDir("poly-agy-denied-");
     const fake = path.join(dir, "agy-fixture");

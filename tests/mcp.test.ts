@@ -217,7 +217,7 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
   const call = async (name: string, args: Record<string, unknown> = {}) =>
     await client!.request("tools/call", { name, arguments: args }) as {
       isError?: boolean; content: { text?: string }[];
-      structuredContent?: { swarm?: { id: string } | null; workbench_url?: string; surface?: string };
+      structuredContent?: { swarm?: { id: string } | null; team?: { id: string } | null; revision?: number; workbench_url?: string; surface?: string };
     };
   const http = (url: string, init?: RequestInit) => fetch(url, { signal: AbortSignal.timeout(5000), ...init });
   const dispatch = (chat: string, worker: string, sleepMs: number) => call("poly_swarm_dispatch", {
@@ -248,7 +248,42 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     const expanded = await call("app_get_dashboard", { swarm_id: aId, surface: "workbench", auto_select: false });
     assert.equal(expanded.structuredContent?.swarm?.id, aId);
     assert.equal(expanded.structuredContent?.surface, "workbench");
+    const teamId = expanded.structuredContent?.team?.id;
+    assert.ok(teamId);
+    const teamDefault = await call("poly_team_workflow_default", { op: "get", team_id: teamId });
+    assert.equal(teamDefault.structuredContent?.revision, 0);
+    const setDefault = await call("poly_team_workflow_default", {
+      op: "save", team_id: teamId, expected_revision: 0, draft: { template_id: "business_decision", objective: "private draft input" },
+    });
+    assert.equal(setDefault.isError, undefined, JSON.stringify(setDefault));
+    const readDefault = await http(aUrl.origin + "/api/team-workflow-default", {
+      method: "POST", headers: {"content-type":"application/json",origin:aUrl.origin},
+      body: JSON.stringify({op:"get",team_id:teamId}),
+    });
+    assert.equal(readDefault.status, 200);
+    const structure = await readDefault.json() as { revision: number; draft: { objective: string } };
+    assert.equal(structure.revision, 1);
+    assert.equal(structure.draft.objective, "");
+    const suggested = await call("poly_workflow_route", {
+      op: "preview", conversation_id: "chat-a", title: "Ambiguous request", request: "看看这个接口",
+      intent: { kind: "unclear", scope: "unclear", confidence: "low", risk: "normal",
+        reason: "The requested changes are unclear.", deliverable: "A diagnosis or a code change" },
+    });
+    assert.equal(suggested.isError, undefined, JSON.stringify(suggested));
+    assert.match(suggested.content[0]?.text ?? "", /needs_clarification/);
     assert.equal((await call("poly_swarm_dispatch", { conversation_id: "chat-b", swarm_id: aId })).isError, true);
+    assert.equal((await call("poly_deliverable_workflow", { op: "get", conversation_id: "chat-b", swarm_id: aId })).isError, true);
+    const draftResult = await call("poly_deliverable_workflow", {
+      op: "save_draft", conversation_id: "chat-a", swarm_id: aId, expected_revision: 0,
+      draft: { template_id: "business_decision", title: "Chat → workbench" },
+    });
+    assert.equal(draftResult.isError, undefined, JSON.stringify(draftResult));
+    const draftFromPanel = await http(aUrl.origin + "/api/deliverable-workflow", {
+      method: "POST", headers: {"content-type":"application/json",origin:aUrl.origin},
+      body: JSON.stringify({op:"get",swarm_id:aId}),
+    });
+    assert.equal(draftFromPanel.status,200);
+    assert.equal((await draftFromPanel.json() as {draft:{title:string}}).draft.title,"Chat → workbench");
     const schedule = { task: "read", strategy: "economy", brief: "Review the local fixture", preview: true };
     assert.equal((await call("poly_swarm_schedule", { conversation_id: "chat-b", swarm_id: aId, schedule })).isError, true);
     assert.equal((await call("poly_swarm_schedule", { conversation_id: "chat-b", swarm_id: bId, schedule })).isError, undefined);
@@ -374,6 +409,9 @@ if (process.argv[2] === "app-server") {
         "poly_board_wait",
         "poly_worker_inspect",
         "poly_workflow",
+        "poly_deliverable_workflow",
+        "poly_workflow_route",
+        "poly_team_workflow_default",
       ]) {
         assert.ok(byName.has(expectedModelTool), `Missing model tool: ${expectedModelTool}`);
       }
