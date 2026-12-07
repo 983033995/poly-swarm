@@ -1199,13 +1199,15 @@ describe("reviewed_change team task contract and projection", () => {
       unresolvedWriteRecovery: { trigger_seq: 4, recovery_seq: 7, recorded_at: 100, resolved_seq: null },
     }))?.evidence?.seq, 7);
 
-    // 4. review_retry_limit
-    assert.equal(deriveTeamTaskProjection(baseFacts({
+    // 4. review_retry_limit (still next_actor: user)
+    const retryLimit = deriveTeamTaskProjection(baseFacts({
       consecutiveFormalFails: 5,
       latestAppliedFailSeq: 33,
-    }))?.reason, "review_retry_limit");
+    }));
+    assert.equal(retryLimit?.reason, "review_retry_limit");
+    assert.equal(retryLimit?.next_actor, "user");
 
-    // 5. review_blocked / same_sha_rereview_blocked / seat_unavailable / git_unverified
+    // 5. repeated_finding (coordinator), review_blocked / same_sha_rereview_blocked / seat_unavailable / git_unverified (user)
     const openSubmitted = {
       id: "del-1", swarm_id: "sw-1", worker_id: "wk-1", revision_no: 1,
       state: "submitted" as const, start_oid: "0".repeat(40), source_oid: sha1,
@@ -1216,12 +1218,12 @@ describe("reviewed_change team task contract and projection", () => {
       repeatedFindingPause: { seq: 41, sha: sha1 },
     }));
     assert.equal(repeatedFinding?.stage, "needs_attention");
-    assert.equal(repeatedFinding?.next_actor, "user");
+    assert.equal(repeatedFinding?.next_actor, "coordinator");
     assert.equal(repeatedFinding?.reason, "repeated_finding");
     assert.equal(repeatedFinding?.evidence?.seq, 41);
     assert.equal(repeatedFinding?.evidence?.sha, sha1);
 
-    assert.equal(deriveTeamTaskProjection(baseFacts({
+    const reviewBlocked = deriveTeamTaskProjection(baseFacts({
       openDeliverable: openSubmitted,
       authorGit: { verified: true, exists: true, branch: "poly-swarm/sw-1/auto-1", headOid: sha1, dirty: false },
       formalReviewBlockActive: {
@@ -1229,7 +1231,9 @@ describe("reviewed_change team task contract and projection", () => {
         deliverable_id: "del-1", source_oid: sha1, review_epoch: 2, board_seq: 12,
         turn_id: "t-1", intent_id: "i-1", had_effective_pass: false, recorded_at: 500,
       },
-    }))?.reason, "review_blocked");
+    }));
+    assert.equal(reviewBlocked?.reason, "review_blocked");
+    assert.equal(reviewBlocked?.next_actor, "user");
     assert.equal(deriveTeamTaskProjection(baseFacts({
       openDeliverable: { ...openSubmitted, state: "approved" },
       authorGit: { verified: true, exists: true, branch: "poly-swarm/sw-1/auto-1", headOid: sha1, dirty: false },

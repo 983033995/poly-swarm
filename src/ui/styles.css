@@ -8948,6 +8948,13 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
 .dev-plan-action-box textarea{width:100%;box-sizing:border-box}
 .dev-plan-integration-reviews h4{margin:0 0 10px}
 .dev-plan-success{margin:0;color:var(--success,#25845d)}
+.repeat-repair-card{display:grid;gap:8px;margin-top:8px;padding:10px 12px;border-radius:var(--radius-inner,10px);border:1px solid var(--err-bd,rgba(239,68,68,.4));background:var(--err-bg,rgba(239,68,68,.08))}
+.repeat-repair-card.is-scheduled{border-color:var(--bd-info,rgba(59,130,246,.4));background:var(--info-bg,rgba(59,130,246,.08))}
+.repeat-repair-meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:var(--tx-2)}
+.repeat-repair-details summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--tx-1)}
+.repeat-repair-form{display:grid;gap:8px;margin-top:8px}
+.repeat-repair-field{display:grid;gap:4px;font-size:12px}
+.repeat-repair-field input,.repeat-repair-field select,.repeat-repair-field textarea{width:100%;box-sizing:border-box;font:inherit}
 @media(max-width:800px){
   .dev-plan-entry>header{align-items:flex-start;flex-direction:column}
   .dev-plan-review-row{grid-template-columns:1fr}

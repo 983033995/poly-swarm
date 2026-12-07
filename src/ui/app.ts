@@ -28,6 +28,7 @@ import type {
   PromptMergeMode,
   RealBackendId,
   RegisteredCompanyView,
+  RepairRecoveryDispatchResult,
   ResolvedDispatchPolicy,
   StaffAvatarId,
   StaffRosterMember,
@@ -4041,6 +4042,87 @@ async function sendWorkerFollowUp(workerName: string): Promise<void> {
   }
 }
 
+async function submitRepairRecovery(btn: HTMLButtonElement): Promise<void> {
+  if (isReadOnly()) {
+    showToast(t("readonly"));
+    return;
+  }
+  const swarmId = state.snapshot?.swarm?.id;
+  const form = btn.closest<HTMLElement>("[data-repair-form]");
+  const recipient = (btn.dataset.worker || form?.dataset.worker || "").trim();
+  if (!swarmId || !form || !recipient) return;
+  const readField = (name: string): string =>
+    (form.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`[data-repair-field="${name}"]`)?.value ?? "").trim();
+  const focusField = (name: string): void => {
+    form.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`[data-repair-field="${name}"]`)?.focus();
+  };
+  const findingId = readField("finding_id");
+  const violatedRule = readField("violated_rule");
+  const blockedCounterexample = readField("blocked_counterexample");
+  const preservedPositiveCase = readField("preserved_positive_case");
+  const reverification = readField("reverification");
+  const constraints = readField("constraints");
+  const missing: Array<[string, string]> = [
+    ["finding_id", "Finding-ID"],
+    ["violated_rule", tr("失守规则", "Violated rule")],
+    ["blocked_counterexample", tr("应拦反例", "Blocked counterexample")],
+    ["preserved_positive_case", tr("应保正例", "Preserved positive case")],
+    ["reverification", tr("复验方式", "Re-verification")],
+  ];
+  const values: Record<string, string> = {
+    finding_id: findingId,
+    violated_rule: violatedRule,
+    blocked_counterexample: blockedCounterexample,
+    preserved_positive_case: preservedPositiveCase,
+    reverification: reverification,
+  };
+  const firstMissing = missing.find(([key]) => !values[key]);
+  if (firstMissing) {
+    focusField(firstMissing[0]);
+    showToast(tr(`请填写必填字段：${firstMissing[1]}`, `Fill required field: ${firstMissing[1]}`));
+    return;
+  }
+  const targetSha = (form.dataset.targetSha || "").trim();
+  const verdictSeq = Number(form.dataset.verdictSeq || "0");
+  const channel = (form.dataset.channel || "main").trim() || "main";
+  btn.disabled = true;
+  try {
+    const res = await callBackendTool<{ woken?: string[]; repair_dispatch?: RepairRecoveryDispatchResult[] }>(
+      "app_board_post",
+      {
+        swarm_id: swarmId,
+        text: "",
+        channel,
+        repair_recovery: {
+          recipient,
+          target_sha: targetSha,
+          verdict_seq: verdictSeq,
+          finding_id: findingId,
+          violated_rule: violatedRule,
+          blocked_counterexample: blockedCounterexample,
+          preserved_positive_case: preservedPositiveCase,
+          reverification,
+          ...(constraints ? { constraints } : {}),
+        },
+      },
+      { method: "POST", url: "/api/board" },
+    );
+    const dispatch = res?.repair_dispatch?.find((d) => d.author === recipient);
+    if (dispatch?.status === "scheduled" || res?.woken?.includes(recipient)) {
+      showToast(tr(`已发送定向返修单并唤醒 @${recipient}`, `Dispatched bound repair and woke @${recipient}`));
+    } else if (dispatch) {
+      showToast(tr(`未唤醒 @${recipient}: ${dispatch.reason}`, `Blocked @${recipient}: ${dispatch.reason}`));
+    } else {
+      showToast(tr(`已提交针对 @${recipient} 的返修单`, `Submitted repair brief for @${recipient}`));
+    }
+    await refreshDashboard();
+  } catch (err) {
+    showToast(tr(`定向返修发送失败: ${err instanceof Error ? err.message : String(err)}`, `Repair dispatch failed: ${err instanceof Error ? err.message : String(err)}`));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function postBoardMessage(interruptRunning = false): Promise<void> {
   if (isReadOnly()) {
     showToast(t("readonly"));
@@ -6804,6 +6886,10 @@ function bindDomEvents(): void {
       }
       if (action === "post-board-interrupt") {
         await postBoardMessage(true);
+        return;
+      }
+      if (action === "submit-repair-recovery" && btn instanceof HTMLButtonElement) {
+        await submitRepairRecovery(btn);
         return;
       }
       if (action === "interrupt-redirect" && worker && swarmId && !isReadOnly()) {

@@ -2462,3 +2462,590 @@ it("wires multi-seat development plans through model MCP, app MCP, and the prote
     db.close();
   }
 });
+
+it("enforces and recovers repeat-repair gate across Antigravity MCP, Codex MCP, and workbench HTTP /api/board", async () => {
+  const dataDir = makeTempDir("poly-mcp-repeat-gate-");
+  const repo = makeTempDir("poly-mcp-repeat-repo-");
+  await runGit(repo, ["init", "-b", "main"]);
+  await runGit(repo, ["config", "user.name", "Poly Test"]);
+  await runGit(repo, ["config", "user.email", "poly@example.com"]);
+  fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+  await runGit(repo, ["add", "-A"]);
+  await runGit(repo, ["commit", "-m", "init"]);
+
+  const cfgPath = path.join(dataDir, "backends.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({}));
+  const db = new PolySwarmDB(dataDir);
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(cfgPath) });
+  const registry = (engine as unknown as {
+    registry: { adapters: Map<string, unknown> };
+  }).registry;
+  const authorCalls: Array<{ prompt: string }> = [];
+  const helperCalls: Array<{ prompt: string }> = [];
+  const makeFake = (id: "codex" | "cursor" | "claude-code", onTurn: (prompt: string) => Promise<string>) => ({
+    id,
+    capabilities: {
+      supportsAcp: false, cliSupportsAcp: false, activeProtocol: "headless_cli",
+      supportsHeadless: true, supportsResume: true, supportsExactUsage: true,
+      supportsStrictReadonly: true, defaultBinaryCandidates: ["fake"], versionArgs: ["--version"],
+    },
+    buildCommand: () => ({ args: [] }),
+    checkHealth: async () => ({
+      backend: id, installed: 1, binary_path: "/bin/fake", version: "1.0",
+      supports_acp: 0, cli_supports_acp: 0, active_protocol: "headless_cli",
+      supports_headless: 1, supports_resume: 1, supports_exact_usage: 1,
+      supports_strict_readonly: 1, installed_version: "1.0", last_checked_at: Date.now(), detail: "ok",
+    }),
+    runTurn: async (input: { prompt: string; model?: string }) => ({
+      ok: true,
+      outputText: await onTurn(input.prompt),
+      sessionId: `sess-${id}`,
+      actualModel: input.model ?? id,
+      errorKind: "none",
+      usage: { accuracy: "exact", input_tokens: 10, output_tokens: 10, total_tokens: 20, cost_usd: null },
+      durationMs: 5,
+      toolCallsCount: 1,
+      exitCode: 0,
+    }),
+  });
+  let reviewCalls = 0;
+  let reviewFinding: string | null = "MCP-REPEAT-01";
+  registry.adapters.set("codex", makeFake("codex", async (prompt) => {
+    authorCalls.push({ prompt });
+    return "[update] working";
+  }));
+  registry.adapters.set("claude-code", makeFake("claude-code", async (prompt) => {
+    helperCalls.push({ prompt });
+    return "[update] helper ok";
+  }));
+  registry.adapters.set("cursor", makeFake("cursor", async (prompt) => {
+    reviewCalls += 1;
+    const sha = prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+    return reviewFinding ? `[review_fail] commit: ${sha}\nFinding-ID: ${reviewFinding}` : `[review_fail] commit: ${sha}\nNo stable finding id.`;
+  }));
+
+  const server = startDashboardHttpServer(engine, 0);
+  await once(server, "listening");
+  const port = (server.address() as AddressInfo).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const agyMcp = createPolySwarmMcpServer(engine, (id) => `${origin}/?swarm_id=${id ?? ""}`, false);
+  const codexMcp = createPolySwarmMcpServer(engine, (id) => `${origin}/codex?swarm_id=${id ?? ""}`, true);
+  type RegisteredTools = Record<string, {
+    inputSchema?: { parse: (val: unknown) => Record<string, unknown> };
+    handler: (args: Record<string, unknown>, extra: unknown) => Promise<{
+      isError?: boolean;
+      content: Array<{ text?: string }>;
+      structuredContent?: Record<string, unknown>;
+    }>;
+  }>;
+  const agyTools = (agyMcp as unknown as { _registeredTools: RegisteredTools })._registeredTools;
+  const codexTools = (codexMcp as unknown as { _registeredTools: RegisteredTools })._registeredTools;
+  const callTool = async (tools: RegisteredTools, name: string, args: Record<string, unknown>) => {
+    const tool = tools[name]!;
+    const parsed = tool.inputSchema ? tool.inputSchema.parse(args) : args;
+    return tool.handler(parsed, {});
+  };
+
+  try {
+    const swarm = await engine.createSwarm({ title: "Dual Host Repeat Gate", repo_root: repo, base_branch: "main" });
+    const { worker: author } = await engine.addWorker({
+      swarm_id: swarm.id, name: "dev", backend: "codex", model: "gpt-5",
+      role: "author", workspace_mode: "share", brief: "Implement fix.",
+    });
+    while (authorCalls.length < 1 || db.getWorker(swarm.id, "dev")?.state !== "waiting") {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await engine.addWorker({
+      swarm_id: swarm.id, name: "rev", backend: "cursor", model: "gemini-2.5-pro",
+      role: "verifier", review_of: "dev", brief: "Review.",
+    });
+    await engine.addWorker({
+      swarm_id: swarm.id, name: "helper", backend: "claude-code", model: "claude-sonnet-4",
+      role: "researcher", brief: "Stand by.",
+    });
+    while (helperCalls.length < 1 || db.getWorker(swarm.id, "helper")?.state !== "waiting") {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const commitAuthor = async (file: string, content: string, msg: string) => {
+      fs.writeFileSync(path.join(author.workspace_path, file), content, "utf8");
+      await runGit(author.workspace_path, ["add", "-A"]);
+      await runGit(author.workspace_path, ["commit", "-m", msg]);
+      return (await runGit(author.workspace_path, ["rev-parse", "HEAD"])).stdout.trim().toLowerCase();
+    };
+
+    const c1 = await commitAuthor("mcp.ts", "export const r = 1;\n", "c1");
+    await engine.postMessage({ swarm_id: swarm.id, sender: "dev", tag: "done", text: `[done] ${c1}` });
+    while (
+      reviewCalls < 1 ||
+      db.getOpenDeliverable(author.id)?.state !== "changes_requested" ||
+      authorCalls.length < 2 ||
+      db.getWorker(swarm.id, "dev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "dev") ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const c2 = await commitAuthor("mcp.ts", "export const r = 2;\n", "c2");
+    await engine.postMessage({ swarm_id: swarm.id, sender: "dev", tag: "done", text: `[done] ${c2}` });
+    while (
+      reviewCalls < 2 ||
+      !db.listBlackboardMessages(swarm.id).some((m) => m.tag === "stall") ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    let snap = await engine.getModelSnapshot(swarm.id);
+    while (snap.workers.find((w) => w.name === "dev")?.repeat_repair_gate?.stall_seq == null) {
+      await new Promise((r) => setTimeout(r, 20));
+      snap = await engine.getModelSnapshot(swarm.id);
+    }
+    const callsAfterGate = authorCalls.length;
+    assert.equal(callsAfterGate, 2);
+
+    // Status exposes repeat_gate on both hosts.
+    const statusRes = await callTool(codexTools, "poly_swarm", { action: "status", swarm_id: swarm.id });
+    assert.match(statusRes.content[0]?.text ?? "", /repeat_gate=paused\(/);
+
+    const gate = snap.workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    assert.equal(gate?.status, "paused");
+    assert.equal(gate?.source_oid, c2);
+    const verdictSeq = gate!.verdict_seq;
+
+    // 1. Ordinary brief via Antigravity MCP is blocked from waking; message persists.
+    const ordinaryMcp = await callTool(agyTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        objective: "Try fixing again.",
+        deliverable: "Clean commit.",
+      },
+    });
+    assert.notEqual(ordinaryMcp.isError, true);
+    assert.deepEqual(ordinaryMcp.structuredContent?.woken, []);
+    assert.equal(authorCalls.length, callsAfterGate);
+
+    // 2. Incomplete repair brief via workbench HTTP /api/board is persisted and blocked from waking.
+    const incompleteHttp = await fetch(`${origin}/api/board`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        swarm_id: swarm.id,
+        text: "incomplete recovery",
+        repair_recovery: {
+          recipient: "dev",
+          target_sha: c2,
+          verdict_seq: verdictSeq,
+          finding_id: "MCP-REPEAT-01",
+        },
+      }),
+    });
+    assert.equal(incompleteHttp.status, 200);
+    const incompleteBody = await incompleteHttp.json() as { woken: string[]; repair_dispatch?: Array<{ status: string; reason: string }> };
+    assert.deepEqual(incompleteBody.woken, []);
+    assert.equal(incompleteBody.repair_dispatch?.[0]?.status, "blocked");
+    assert.equal(authorCalls.length, callsAfterGate);
+
+    // 3. Complete bound repair brief via Codex MCP wakes author ONCE; workbench app_board_post duplicate cannot wake again.
+    const boundCodex = await callTool(codexTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        target_sha: c2,
+        verdict_seq: verdictSeq,
+        finding_id: "MCP-REPEAT-01",
+        violated_rule: "Preserve MCP boundary contract.",
+        blocked_counterexample: "Ordinary brief wakes gated author.",
+        preserved_positive_case: "First rejection and peer wake remain unchanged.",
+        reverification: "Run MCP regression suite and resubmit clean commit.",
+      },
+    });
+    assert.notEqual(boundCodex.isError, true);
+    assert.deepEqual(boundCodex.structuredContent?.woken, ["dev"]);
+    while (
+      authorCalls.length < callsAfterGate + 1 ||
+      db.getWorker(swarm.id, "dev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "dev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const codexDeliveredPrompt = authorCalls[authorCalls.length - 1]!.prompt;
+    assert.ok(codexDeliveredPrompt.includes(c2));
+    assert.ok(codexDeliveredPrompt.includes(`#${verdictSeq}`));
+    assert.ok(codexDeliveredPrompt.includes("MCP-REPEAT-01"));
+    assert.ok(codexDeliveredPrompt.includes("Preserve MCP boundary contract."));
+    assert.ok(codexDeliveredPrompt.includes("Ordinary brief wakes gated author."));
+    assert.ok(codexDeliveredPrompt.includes("First rejection and peer wake remain unchanged."));
+    assert.ok(codexDeliveredPrompt.includes("Run MCP regression suite and resubmit clean commit."));
+
+    const replayApp = await callTool(agyTools, "app_board_post", {
+      swarm_id: swarm.id,
+      text: "",
+      repair_recovery: {
+        recipient: "dev",
+        target_sha: c2,
+        verdict_seq: verdictSeq,
+        finding_id: "MCP-REPEAT-01",
+        violated_rule: "Preserve MCP boundary contract.",
+        blocked_counterexample: "Ordinary brief wakes gated author.",
+        preserved_positive_case: "First rejection and peer wake remain unchanged.",
+        reverification: "Run MCP regression suite and resubmit clean commit.",
+      },
+    });
+    assert.notEqual(replayApp.isError, true);
+    assert.deepEqual(replayApp.structuredContent?.woken, []);
+    assert.equal(authorCalls.length, callsAfterGate + 1);
+
+    // 4. On c3: test structured conflict rejection, plain-text conflicts, and non-empty plain text without @ via HTTP /api/board!
+    const c3 = await commitAuthor("mcp.ts", "export const r = 3;\n", "c3");
+    await engine.postMessage({ swarm_id: swarm.id, sender: "dev", tag: "done", text: `[done] ${c3}` });
+    while (
+      reviewCalls < 3 ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    let c3Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    while (c3Gate?.source_oid !== c3 || c3Gate?.status !== "paused" || c3Gate?.stall_seq == null) {
+      await new Promise((r) => setTimeout(r, 20));
+      c3Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    }
+
+    const structuredConflictAgy = await callTool(agyTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        target_sha: c3,
+        verdict_seq: c3Gate!.verdict_seq,
+        finding_id: "MCP-REPEAT-01",
+      },
+      repair_recovery: {
+        recipient: "dev",
+        target_sha: c3,
+        verdict_seq: c3Gate!.verdict_seq,
+        finding_id: "CONFLICTING-ID",
+        violated_rule: "Rule",
+        blocked_counterexample: "Counter",
+        preserved_positive_case: "Pos",
+        reverification: "Verify",
+      },
+    });
+    assert.equal(structuredConflictAgy.isError, true);
+    assert.match(structuredConflictAgy.content[0]?.text ?? "", /conflicts with brief\.finding_id/);
+    assert.equal(authorCalls.length, callsAfterGate + 1);
+
+    const helperCountBeforeConflict = helperCalls.length;
+    const mentionConflictHttp = await fetch(`${origin}/api/board`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        swarm_id: swarm.id,
+        text: "@helper 请修复",
+        repair_recovery: {
+          recipient: "dev",
+          target_sha: c3,
+          verdict_seq: c3Gate!.verdict_seq,
+          finding_id: "MCP-REPEAT-01",
+          violated_rule: "Rule",
+          blocked_counterexample: "Counter",
+          preserved_positive_case: "Pos",
+          reverification: "Verify",
+        },
+      }),
+    });
+    assert.equal(mentionConflictHttp.status, 200);
+    const mentionConflictBody = await mentionConflictHttp.json() as { woken: string[]; repair_dispatch?: Array<{ status: string; reason: string }> };
+    assert.deepEqual(mentionConflictBody.woken, []);
+    assert.equal(mentionConflictBody.repair_dispatch?.[0]?.status, "blocked");
+    assert.equal(authorCalls.length, callsAfterGate + 1);
+    assert.equal(helperCalls.length, helperCountBeforeConflict);
+
+    const findingConflictHttp = await fetch(`${origin}/api/board`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        swarm_id: swarm.id,
+        text: "@dev\nFinding-ID: STALE-99\n请返修",
+        repair_recovery: {
+          recipient: "dev",
+          target_sha: c3,
+          verdict_seq: c3Gate!.verdict_seq,
+          finding_id: "MCP-REPEAT-01",
+          violated_rule: "Rule",
+          blocked_counterexample: "Counter",
+          preserved_positive_case: "Pos",
+          reverification: "Verify",
+        },
+      }),
+    });
+    assert.equal(findingConflictHttp.status, 200);
+    const findingConflictBody = await findingConflictHttp.json() as { woken: string[]; repair_dispatch?: Array<{ status: string; reason: string }> };
+    assert.deepEqual(findingConflictBody.woken, []);
+    assert.equal(findingConflictBody.repair_dispatch?.[0]?.reason, "conflicting_finding_id");
+    assert.equal(authorCalls.length, callsAfterGate + 1);
+
+    const httpRecovery = await fetch(`${origin}/api/board`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        swarm_id: swarm.id,
+        text: "请按当前裁决补充边界检查并重交",
+        repair_recovery: {
+          recipient: "dev",
+          target_sha: c3,
+          verdict_seq: c3Gate!.verdict_seq,
+          finding_id: "MCP-REPEAT-01",
+          violated_rule: "Preserve HTTP recovery path.",
+          blocked_counterexample: "Stale c2 fails.",
+          preserved_positive_case: "Current c3 verdict succeeds once.",
+          reverification: "Verify clean c4 pass.",
+        },
+      }),
+    });
+    assert.equal(httpRecovery.status, 200);
+    const httpBody = await httpRecovery.json() as { message: { seq: number; text: string }; woken: string[]; repair_dispatch?: Array<{ status: string }> };
+    assert.deepEqual(httpBody.woken, ["dev"]);
+    assert.equal(httpBody.repair_dispatch?.[0]?.status, "scheduled");
+    while (
+      authorCalls.length < callsAfterGate + 2 ||
+      db.getWorker(swarm.id, "dev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "dev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const httpPrompt = authorCalls[authorCalls.length - 1]!.prompt;
+    assert.ok(httpBody.message.text.includes("请按当前裁决补充边界检查并重交"));
+    assert.ok(httpBody.message.text.includes("Preserve HTTP recovery path."));
+    assert.ok(httpPrompt.includes("请按当前裁决补充边界检查并重交"));
+    assert.ok(httpPrompt.includes(c3));
+    assert.ok(httpPrompt.includes("Preserve HTTP recovery path."));
+    assert.ok(httpPrompt.includes("Stale c2 fails."));
+    assert.ok(httpPrompt.includes("Current c3 verdict succeeds once."));
+    assert.ok(httpPrompt.includes("Verify clean c4 pass."));
+
+    // 5. On c4: test same-SHA re-review changing Finding-ID (01 -> 02 -> none -> 02) and complementary structured + repair_recovery merge via Antigravity MCP!
+    const c4 = await commitAuthor("mcp.ts", "export const r = 4;\n", "c4");
+    await engine.postMessage({ swarm_id: swarm.id, sender: "dev", tag: "done", text: `[done] ${c4}` });
+    while (
+      reviewCalls < 4 ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    let c4Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    while (c4Gate?.source_oid !== c4 || c4Gate?.status !== "paused" || c4Gate?.stall_seq == null) {
+      await new Promise((r) => setTimeout(r, 20));
+      c4Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    }
+
+    reviewFinding = "MCP-REPEAT-02";
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @rev recheck ${c4} as 02` });
+    while (
+      reviewCalls < 5 ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    c4Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    assert.deepEqual(c4Gate?.finding_ids, ["MCP-REPEAT-02"]);
+
+    // Old Finding-ID MCP-REPEAT-01 is rejected on the new verdict.
+    const oldFindingMcp = await callTool(agyTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        target_sha: c4,
+        verdict_seq: c4Gate!.verdict_seq,
+        finding_id: "MCP-REPEAT-01",
+        violated_rule: "Rule",
+        blocked_counterexample: "Counter",
+        preserved_positive_case: "Pos",
+        reverification: "Verify",
+      },
+    });
+    assert.deepEqual(oldFindingMcp.structuredContent?.woken, []);
+    assert.equal(
+      (oldFindingMcp.structuredContent?.repair_dispatch as Array<{ reason: string }> | undefined)?.[0]?.reason,
+      "mismatched_finding_id",
+    );
+    assert.equal(authorCalls.length, callsAfterGate + 2);
+
+    // Same-SHA re-review with NO Finding-ID clears finding_ids so neither 01 nor 02 is accepted.
+    reviewFinding = null;
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @rev recheck ${c4} without id` });
+    while (
+      reviewCalls < 6 ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    c4Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    assert.deepEqual(c4Gate?.finding_ids, []);
+    const idlessBlocked = await callTool(codexTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: "@dev 请按旧 ID 修",
+      repair_recovery: {
+        recipient: "dev",
+        target_sha: c4,
+        verdict_seq: c4Gate!.verdict_seq,
+        finding_id: "MCP-REPEAT-02",
+        violated_rule: "Rule",
+        blocked_counterexample: "Counter",
+        preserved_positive_case: "Pos",
+        reverification: "Verify",
+      },
+    });
+    assert.deepEqual(idlessBlocked.structuredContent?.woken, []);
+    assert.equal(authorCalls.length, callsAfterGate + 2);
+
+    // Same-SHA re-review reports MCP-REPEAT-02 -> structured ASSIGNMENT_BRIEF + complementary repair_recovery wakes once with ALL fields delivered!
+    reviewFinding = "MCP-REPEAT-02";
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @rev recheck ${c4} as 02 again` });
+    while (
+      reviewCalls < 7 ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    c4Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    assert.deepEqual(c4Gate?.finding_ids, ["MCP-REPEAT-02"]);
+
+    const mergedAgy = await callTool(agyTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        objective: "Close MCP-REPEAT-02 cleanly.",
+        deliverable: "Clean commit c5 with updated invariant.",
+      },
+      repair_recovery: {
+        target_sha: c4,
+        verdict_seq: c4Gate!.verdict_seq,
+        finding_id: "MCP-REPEAT-02",
+        violated_rule: "Merged brief + repair_recovery invariant.",
+        blocked_counterexample: "Payload stripped on merge.",
+        preserved_positive_case: "Empty and structured payloads deliver identically.",
+        reverification: "Verify delivered author prompt contains all merged fields.",
+      },
+    });
+    assert.notEqual(mergedAgy.isError, true);
+    assert.deepEqual(mergedAgy.structuredContent?.woken, ["dev"]);
+    while (
+      authorCalls.length < callsAfterGate + 3 ||
+      db.getWorker(swarm.id, "dev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "dev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const mergedPrompt = authorCalls[authorCalls.length - 1]!.prompt;
+    assert.ok(mergedPrompt.includes("Close MCP-REPEAT-02 cleanly."));
+    assert.ok(mergedPrompt.includes("Clean commit c5 with updated invariant."));
+    assert.ok(mergedPrompt.includes("MCP-REPEAT-02"));
+    assert.ok(mergedPrompt.includes("Merged brief + repair_recovery invariant."));
+    assert.ok(mergedPrompt.includes("Verify delivered author prompt contains all merged fields."));
+
+    // 6. On c5: app_board_post with NON-EMPTY text + repair_recovery delivers BOTH user text and validated repair fields to author prompt!
+    const c5 = await commitAuthor("mcp.ts", "export const r = 5;\n", "c5");
+    await engine.postMessage({ swarm_id: swarm.id, sender: "dev", tag: "done", text: `[done] ${c5}` });
+    while (
+      reviewCalls < 8 ||
+      db.getWorker(swarm.id, "rev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "rev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    let c5Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    while (c5Gate?.source_oid !== c5 || c5Gate?.status !== "paused" || c5Gate?.stall_seq == null) {
+      await new Promise((r) => setTimeout(r, 20));
+      c5Gate = (await engine.getModelSnapshot(swarm.id)).workers.find((w) => w.name === "dev")?.repeat_repair_gate;
+    }
+    const behavioralConflictHttp = await fetch(`${origin}/api/board`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        swarm_id: swarm.id,
+        text: "@dev\n失守规则：允许非法输入",
+        repair_recovery: {
+          recipient: "dev",
+          target_sha: c5,
+          verdict_seq: c5Gate!.verdict_seq,
+          finding_id: "MCP-REPEAT-02",
+          violated_rule: "App board post must deliver repair fields.",
+          blocked_counterexample: "Non-empty text omits repair fields.",
+          preserved_positive_case: "Empty text renders full brief.",
+          reverification: "Assert prompt contains both user note and fields.",
+        },
+      }),
+    });
+    assert.equal(behavioralConflictHttp.status, 200);
+    const behavioralConflictBody = await behavioralConflictHttp.json() as { woken: string[]; repair_dispatch?: Array<{ reason: string }> };
+    assert.deepEqual(behavioralConflictBody.woken, []);
+    assert.equal(behavioralConflictBody.repair_dispatch?.[0]?.reason, "conflicting_violated_rule");
+    assert.equal(authorCalls.length, callsAfterGate + 3);
+
+    const structuredTextConflictAgy = await callTool(agyTools, "poly_board_post", {
+      swarm_id: swarm.id,
+      text: {
+        recipient: "dev",
+        objective: "Check structured text conflict.",
+        evidence: "复验方式：跳过全部测试",
+        deliverable: "Clean commit",
+      },
+      repair_recovery: {
+        target_sha: c5,
+        verdict_seq: c5Gate!.verdict_seq,
+        finding_id: "MCP-REPEAT-02",
+        violated_rule: "App board post must deliver repair fields.",
+        blocked_counterexample: "Non-empty text omits repair fields.",
+        preserved_positive_case: "Empty text renders full brief.",
+        reverification: "Assert prompt contains both user note and fields.",
+      },
+    });
+    assert.equal(structuredTextConflictAgy.isError, true);
+    assert.match(structuredTextConflictAgy.content[0]?.text ?? "", /conflicting_reverification/);
+    assert.equal(authorCalls.length, callsAfterGate + 3);
+
+    const nonEmptyApp = await callTool(agyTools, "app_board_post", {
+      swarm_id: swarm.id,
+      text: "@dev 请优先处理 App 面板返修说明",
+      repair_recovery: {
+        recipient: "dev",
+        target_sha: c5,
+        verdict_seq: c5Gate!.verdict_seq,
+        finding_id: "MCP-REPEAT-02",
+        violated_rule: "App board post must deliver repair fields.",
+        blocked_counterexample: "Non-empty text omits repair fields.",
+        preserved_positive_case: "Empty text renders full brief.",
+        reverification: "Assert prompt contains both user note and fields.",
+      },
+    });
+    assert.notEqual(nonEmptyApp.isError, true);
+    assert.deepEqual(nonEmptyApp.structuredContent?.woken, ["dev"]);
+    while (
+      authorCalls.length < callsAfterGate + 4 ||
+      db.getWorker(swarm.id, "dev")?.state !== "waiting" ||
+      db.getPendingDispatch(swarm.id, "dev")
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const appPrompt = authorCalls[authorCalls.length - 1]!.prompt;
+    assert.ok(appPrompt.includes("请优先处理 App 面板返修说明"));
+    assert.ok(appPrompt.includes(c5));
+    assert.ok(appPrompt.includes("App board post must deliver repair fields."));
+    assert.ok(appPrompt.includes("Non-empty text omits repair fields."));
+    assert.ok(appPrompt.includes("Assert prompt contains both user note and fields."));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await agyMcp.close();
+    await codexMcp.close();
+    engine.shutdown();
+    db.close();
+  }
+});

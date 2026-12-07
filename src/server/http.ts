@@ -5,6 +5,7 @@ import fs from "node:fs";
 import http from "node:http";
 import { z } from "zod";
 import { isValidBackendId } from "../core/config.js";
+import { REPAIR_RECOVERY_INPUT_SCHEMA } from "../core/task_brief.js";
 import { STAFF_AVATAR_IDS } from "../shared/avatars.js";
 import type { PolySwarmEngine } from "../core/engine.js";
 import {
@@ -596,13 +597,22 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         const body = await readJsonBody(req);
         const swarmId = String(body.swarm_id || "");
         const suppressWake = Boolean(body.suppress_wake);
+        let repairRecovery: z.infer<typeof REPAIR_RECOVERY_INPUT_SCHEMA> | null = null;
+        if (body.repair_recovery !== undefined && body.repair_recovery !== null) {
+          const parsedRepair = REPAIR_RECOVERY_INPUT_SCHEMA.safeParse(body.repair_recovery);
+          if (!parsedRepair.success) {
+            throw new HttpError(400, z.prettifyError(parsedRepair.error));
+          }
+          repairRecovery = parsedRepair.data;
+        }
         const result = await engine.postMessage({
           swarm_id: swarmId,
           sender: "user",
           channel: typeof body.channel === "string" ? body.channel : "main",
-          tag: "update",
+          tag: repairRecovery ? "brief" : "update",
           text: String(body.text || ""),
           suppressWake,
+          repair_recovery: repairRecovery,
         });
         const interrupted =
           Boolean(body.interrupt_running) && !suppressWake

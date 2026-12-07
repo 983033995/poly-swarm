@@ -592,6 +592,38 @@ export interface UsageSummaryRow extends UsageAggregate {
   company_id?: string | null;
 }
 
+export interface RepeatedFindingGateSummary {
+  status: "paused" | "scheduled";
+  source_oid: string;
+  verdict_seq: number;
+  finding_ids: string[];
+  previous_oid: string;
+  previous_seq: number;
+  stall_seq: number | null;
+  scheduled_seq: number | null;
+}
+
+export interface RepairRecoveryInput {
+  recipient?: string;
+  target_sha?: string;
+  verdict_seq?: number;
+  finding_id?: string;
+  violated_rule?: string;
+  blocked_counterexample?: string;
+  preserved_positive_case?: string;
+  reverification?: string;
+  objective?: string;
+  constraints?: string;
+  request_id?: string;
+}
+
+export interface RepairRecoveryDispatchResult {
+  author: string;
+  status: "scheduled" | "blocked";
+  reason: string;
+  missing?: string[];
+}
+
 export interface WorkerSummary extends WorkerRecord {
   display_name?: string | null;
   staff_avatar?: StaffAvatarId | null;
@@ -608,6 +640,7 @@ export interface WorkerSummary extends WorkerRecord {
   merged_count?: number;
   assignment_state?: AssignmentState | null;
   assignment_verdict?: "pass" | "fail" | "done" | null;
+  repeat_repair_gate?: RepeatedFindingGateSummary | null;
 }
 
 export type WorkbenchTab =
@@ -1209,7 +1242,7 @@ export type TeamTaskStage =
   | "reviewed"
   | "merged";
 
-export type TeamTaskNextActor = "author" | "reviewer" | "user" | null;
+export type TeamTaskNextActor = "author" | "reviewer" | "coordinator" | "user" | null;
 
 export type TeamTaskReasonCode =
   | "preparing"

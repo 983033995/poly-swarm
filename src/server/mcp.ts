@@ -26,7 +26,17 @@ import {
 import { packBoardMessagesWithinBudget, packWorkerInspectWithinBudget } from "./mcp_budget.js";
 import { runTeamAction, SESSION_FIELDS, SURFACE, TEAM_ACTION_SCHEMA } from "./team_actions.js";
 import { formatDispatchGraphSummary } from "../core/graph.js";
-import { ASSIGNMENT_BRIEF, TASK_BRIEF_SCHEMA, renderTaskBrief } from "../core/task_brief.js";
+import {
+  ASSIGNMENT_BRIEF,
+  detectPlainTextRepairConflict,
+  hasRepairRecoverySignal,
+  mergeRepairRecoveryInputs,
+  REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA,
+  REPAIR_RECOVERY_INPUT_SCHEMA,
+  renderRepairRecoveryBrief,
+  renderTaskBrief,
+  TASK_BRIEF_SCHEMA,
+} from "../core/task_brief.js";
 import { STAFF_SCHEDULE_SCHEMA } from "../core/staff_scheduler.js";
 import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
 import { WORKFLOW_ROUTE_REQUEST, workflowRouteAction } from "./workflow_route_actions.js";
@@ -1154,7 +1164,7 @@ export function createPolySwarmMcpServer(
             }
             const lines = snap.workers.map(
               (w) =>
-                `- ${formatWorkerReceiptLabel(w)} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}`,
+                `- ${formatWorkerReceiptLabel(w)} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}${w.repeat_repair_gate ? ` repeat_gate=${w.repeat_repair_gate.status}(sha=${w.repeat_repair_gate.source_oid.slice(0, 8)},verdict=#${w.repeat_repair_gate.verdict_seq},findings=${w.repeat_repair_gate.finding_ids.join(",")})` : ""}`,
             );
             return okJson(
               `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)}\n${lines.join("\n") || "(no workers)"}`,
@@ -1428,13 +1438,15 @@ export function createPolySwarmMcpServer(
     {
       title: "Post to Poly Board",
       description:
-        "Post a message to the shared swarm board. For a follow-up brief, identify the open finding and the observable closure condition; distinguish continuing a review from requesting author changes. Mentioning @worker, @all, or @#channel wakes the target worker(s).",
+        "Post a message to the shared swarm board. For a follow-up brief, identify the open finding and the observable closure condition; distinguish continuing a review from requesting author changes. When an author is paused by a repeated formal review finding across distinct SHAs, ordinary mentions/broadcasts record on the board without waking that author; resuming the original author requires a bound repair recovery brief (recipient, target_sha, verdict_seq, finding_id, violated_rule, blocked_counterexample, preserved_positive_case, reverification) and wakes once per effective verdict. Mentioning @worker, @all, or @#channel wakes eligible target worker(s).",
       inputSchema: z.object({
         swarm_id: z.string(),
         text: z.union([
           ASSIGNMENT_BRIEF.extend({ recipient: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/) }),
+          REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA,
           z.string(),
-        ]).describe("For coordinator follow-up assignments prefer {recipient, objective, evidence?, deliverable, constraints?}. Use plain text for other messages."),
+        ]).describe("For coordinator follow-up assignments prefer {recipient, objective, evidence?, deliverable, constraints?}, or for repeated-finding repair recovery pass {recipient, target_sha, verdict_seq, finding_id, violated_rule, blocked_counterexample, preserved_positive_case, reverification}. Use plain text for other messages."),
+        repair_recovery: REPAIR_RECOVERY_INPUT_SCHEMA.optional().describe("Optional bound repair-recovery payload when posting plain text."),
         channel: z.string().optional(),
         tag: MESSAGE_TAG_ENUM.optional(),
         sender: z.string().optional(),
@@ -1446,25 +1458,75 @@ export function createPolySwarmMcpServer(
         if (brief && ((args.tag && args.tag !== "brief") || (args.sender && args.sender !== "coordinator"))) {
           return errJson("A structured board assignment requires a coordinator brief.");
         }
+        let bodyText = "";
+        let repairRecovery = args.repair_recovery ?? null;
         if (brief) {
           if (!engine.db.getWorker(args.swarm_id, brief.recipient)) return errJson("Unknown brief recipient.");
-          const signals = parseMessageSignals(renderTaskBrief(brief));
+          const isRepairObj = hasRepairRecoverySignal(brief as Record<string, unknown>);
+          if (isRepairObj || repairRecovery) {
+            const structuredBrief = brief as {
+              recipient: string;
+              objective?: string;
+              evidence?: string;
+              deliverable?: string;
+              constraints?: string;
+            };
+            const primaryInput = isRepairObj
+              ? (brief as z.infer<typeof REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA>)
+              : {
+                  recipient: structuredBrief.recipient,
+                  objective: structuredBrief.objective,
+                  ...(structuredBrief.constraints ? { constraints: structuredBrief.constraints } : {}),
+                };
+            const merged = mergeRepairRecoveryInputs(primaryInput, repairRecovery);
+            if (!merged.ok) {
+              return errJson(`repair_recovery.${merged.conflictField} conflicts with brief.${merged.conflictField}.`);
+            }
+            repairRecovery = merged.merged;
+            const briefTextParts = [
+              structuredBrief.objective,
+              structuredBrief.evidence,
+              structuredBrief.deliverable,
+              structuredBrief.constraints,
+            ]
+              .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+              .join("\n\n");
+            const textConflict = detectPlainTextRepairConflict(briefTextParts, repairRecovery);
+            if (textConflict) {
+              return errJson(`repair_recovery conflicts with brief text (${textConflict}).`);
+            }
+            bodyText = renderRepairRecoveryBrief({
+              ...repairRecovery,
+              ...(structuredBrief.evidence ? { evidence: structuredBrief.evidence } : {}),
+              ...(structuredBrief.deliverable ? { deliverable: structuredBrief.deliverable } : {}),
+            });
+          } else {
+            bodyText = renderTaskBrief(brief as z.infer<typeof ASSIGNMENT_BRIEF>);
+          }
+          const signals = parseMessageSignals(bodyText);
           if (signals.hasAll || signals.channelMentions.length || signals.mentions.some(n => n !== brief.recipient && n !== "coordinator")) {
             return errJson("A structured brief targets one recipient. Put references to other workers in backticks.");
           }
         }
+        const postText = brief
+          ? `@${brief.recipient} ${bodyText}`
+          : (args.text as string);
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: args.sender ?? "coordinator",
           channel: args.channel ?? "main",
-          tag: (args.tag as MessageTag | undefined) ?? (brief ? "brief" : "update"),
-          text: typeof args.text === "string" ? args.text : `@${args.text.recipient} ${renderTaskBrief(args.text)}`,
+          tag: (args.tag as MessageTag | undefined) ?? (brief || repairRecovery ? "brief" : "update"),
+          text: postText,
+          repair_recovery: repairRecovery,
         });
         const reviewDispatch = res.review_dispatch?.map(({ reviewer, status, reason }) =>
           ` @${reviewer}: formal review ${status} (${reason}).`,
         ).join("") ?? "";
+        const repairDispatch = res.repair_dispatch?.map(({ author, status, reason, missing }) =>
+          ` @${author}: repair recovery ${status} (${reason}${missing?.length ? `: missing ${missing.join(", ")}` : ""}).`,
+        ).join("") ?? "";
         return okJson(
-          `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.${reviewDispatch}`,
+          `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.${reviewDispatch}${repairDispatch}`,
           res as unknown as Record<string, unknown>,
         );
       } catch (err) {
@@ -1917,19 +1979,22 @@ export function createPolySwarmMcpServer(
         channel: z.string().optional(),
         suppress_wake: z.boolean().optional(),
         interrupt_running: z.boolean().optional(),
+        repair_recovery: REPAIR_RECOVERY_INPUT_SCHEMA.optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
         const suppressWake = Boolean(args.suppress_wake);
+        const repairRecovery = args.repair_recovery ?? null;
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: "user",
           channel: args.channel ?? "main",
-          tag: "update",
+          tag: repairRecovery ? "brief" : "update",
           text: args.text,
           suppressWake,
+          repair_recovery: repairRecovery,
         });
         const interrupted =
           Boolean(args.interrupt_running) && !suppressWake
