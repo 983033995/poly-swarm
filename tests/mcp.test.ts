@@ -217,7 +217,7 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
   const call = async (name: string, args: Record<string, unknown> = {}) =>
     await client!.request("tools/call", { name, arguments: args }) as {
       isError?: boolean; content: { text?: string }[];
-      structuredContent?: { swarm?: { id: string } | null; workbench_url?: string; surface?: string };
+      structuredContent?: { swarm?: { id: string } | null; team?: { id: string } | null; revision?: number; workbench_url?: string; surface?: string };
     };
   const http = (url: string, init?: RequestInit) => fetch(url, { signal: AbortSignal.timeout(5000), ...init });
   const dispatch = (chat: string, worker: string, sleepMs: number) => call("poly_swarm_dispatch", {
@@ -248,7 +248,42 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     const expanded = await call("app_get_dashboard", { swarm_id: aId, surface: "workbench", auto_select: false });
     assert.equal(expanded.structuredContent?.swarm?.id, aId);
     assert.equal(expanded.structuredContent?.surface, "workbench");
+    const teamId = expanded.structuredContent?.team?.id;
+    assert.ok(teamId);
+    const teamDefault = await call("poly_team_workflow_default", { op: "get", team_id: teamId });
+    assert.equal(teamDefault.structuredContent?.revision, 0);
+    const setDefault = await call("poly_team_workflow_default", {
+      op: "save", team_id: teamId, expected_revision: 0, draft: { template_id: "business_decision", objective: "private draft input" },
+    });
+    assert.equal(setDefault.isError, undefined, JSON.stringify(setDefault));
+    const readDefault = await http(aUrl.origin + "/api/team-workflow-default", {
+      method: "POST", headers: {"content-type":"application/json",origin:aUrl.origin},
+      body: JSON.stringify({op:"get",team_id:teamId}),
+    });
+    assert.equal(readDefault.status, 200);
+    const structure = await readDefault.json() as { revision: number; draft: { objective: string } };
+    assert.equal(structure.revision, 1);
+    assert.equal(structure.draft.objective, "");
+    const suggested = await call("poly_workflow_route", {
+      op: "preview", conversation_id: "chat-a", title: "Ambiguous request", request: "看看这个接口",
+      intent: { kind: "unclear", scope: "unclear", confidence: "low", risk: "normal",
+        reason: "The requested changes are unclear.", deliverable: "A diagnosis or a code change" },
+    });
+    assert.equal(suggested.isError, undefined, JSON.stringify(suggested));
+    assert.match(suggested.content[0]?.text ?? "", /needs_clarification/);
     assert.equal((await call("poly_swarm_dispatch", { conversation_id: "chat-b", swarm_id: aId })).isError, true);
+    assert.equal((await call("poly_deliverable_workflow", { op: "get", conversation_id: "chat-b", swarm_id: aId })).isError, true);
+    const draftResult = await call("poly_deliverable_workflow", {
+      op: "save_draft", conversation_id: "chat-a", swarm_id: aId, expected_revision: 0,
+      draft: { template_id: "business_decision", title: "Chat → workbench" },
+    });
+    assert.equal(draftResult.isError, undefined, JSON.stringify(draftResult));
+    const draftFromPanel = await http(aUrl.origin + "/api/deliverable-workflow", {
+      method: "POST", headers: {"content-type":"application/json",origin:aUrl.origin},
+      body: JSON.stringify({op:"get",swarm_id:aId}),
+    });
+    assert.equal(draftFromPanel.status,200);
+    assert.equal((await draftFromPanel.json() as {draft:{title:string}}).draft.title,"Chat → workbench");
     const schedule = { task: "read", strategy: "economy", brief: "Review the local fixture", preview: true };
     assert.equal((await call("poly_swarm_schedule", { conversation_id: "chat-b", swarm_id: aId, schedule })).isError, true);
     assert.equal((await call("poly_swarm_schedule", { conversation_id: "chat-b", swarm_id: bId, schedule })).isError, undefined);
@@ -374,6 +409,9 @@ if (process.argv[2] === "app-server") {
         "poly_board_wait",
         "poly_worker_inspect",
         "poly_workflow",
+        "poly_deliverable_workflow",
+        "poly_workflow_route",
+        "poly_team_workflow_default",
       ]) {
         assert.ok(byName.has(expectedModelTool), `Missing model tool: ${expectedModelTool}`);
       }
@@ -2339,6 +2377,87 @@ it("scopes app_team_flow and app_update_dispatch_policy snapshots by repo_root a
     assert.equal(sessPreview.structuredContent?.gate_ok, true);
   } finally {
     await server.close();
+    engine.shutdown();
+    db.close();
+  }
+});
+
+it("wires multi-seat development plans through model MCP, app MCP, and the protected HTTP endpoint", async () => {
+  const dataDir = makeTempDir("poly-mcp-development-plan-");
+  const cfgPath = path.join(dataDir, "backends.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({}));
+  const db = new PolySwarmDB(dataDir);
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(cfgPath) });
+  const server = startDashboardHttpServer(engine, 0);
+  await once(server, "listening");
+  const port = (server.address() as AddressInfo).port;
+  const mcp = createPolySwarmMcpServer(engine, (id) => `http://127.0.0.1:${port}/codex?swarm_id=${id ?? ""}`, true);
+  const registered = (mcp as unknown as {
+    _registeredTools: Record<string, {
+      handler: (args: Record<string, unknown>, extra: unknown) => Promise<{
+        isError?: boolean;
+        content: Array<{ text?: string }>;
+        structuredContent?: Record<string, unknown>;
+      }>;
+    }>;
+  })._registeredTools;
+
+  try {
+    assert.ok(registered.poly_development_plan);
+    assert.ok(registered.app_development_plan);
+    const status = await registered.poly_development_plan!.handler(
+      { op: "status", conversation_id: "chat-dev-plan" },
+      { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.equal(status.isError, undefined, status.content[0]?.text);
+    assert.equal(status.structuredContent?.state, "idle");
+
+    const crossChat = await registered.app_development_plan!.handler(
+      { op: "status", conversation_id: "another-chat" },
+      { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.equal(crossChat.isError, true);
+    assert.match(crossChat.content[0]?.text ?? "", /different conversation/i);
+
+    const origin = `http://127.0.0.1:${port}`;
+    const read = await fetch(`${origin}/api/development-plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({ op: "status", conversation_id: "chat-dev-plan" }),
+    });
+    assert.equal(read.status, 200);
+    assert.equal((await read.json() as { state: string }).state, "idle");
+
+    const mutation = {
+      op: "confirm", conversation_id: "chat-dev-plan", run_id: "missing",
+      expected_sha: "a".repeat(40),
+    };
+    const deniedInChat = await registered.poly_development_plan!.handler(
+      mutation, { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.equal(deniedInChat.isError, true);
+    assert.match(deniedInChat.content[0]?.text ?? "", /工作台/);
+    const appConfirm = (action_token?: string) => registered.app_development_plan!.handler(
+      { ...mutation, ...(action_token ? { action_token } : {}) }, { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.match((await appConfirm()).content[0]?.text ?? "", /Forbidden action token/);
+    assert.match((await appConfirm("0".repeat(48))).content[0]?.text ?? "", /Forbidden action token/);
+    const appSnapshot = await registered.app_get_dashboard!.handler(
+      { conversation_id: "chat-dev-plan", surface: "workbench" }, { _meta: { conversationId: "chat-dev-plan" } },
+    );
+    assert.equal(appSnapshot.structuredContent?.ui_action_token, engine.getUiActionToken());
+    const acceptedByGate = await appConfirm(engine.getUiActionToken());
+    assert.equal(acceptedByGate.isError, true, "a valid token still cannot confirm a missing plan");
+    assert.doesNotMatch(acceptedByGate.content[0]?.text ?? "", /Forbidden action token/);
+    const denied = await fetch(`${origin}/api/development-plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify(mutation),
+    });
+    assert.equal(denied.status, 403);
+    assert.match(await denied.text(), /action token/i);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     engine.shutdown();
     db.close();
   }

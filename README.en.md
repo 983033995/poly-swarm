@@ -24,6 +24,8 @@
 
 ---
 
+When you delegate a new request to Poly Swarm, chat uses `poly_workflow_route` to preview and start the workflow that matches the deliverable and authorized scope. Enable and configure multiple presets per team in Global HR → Team Architecture → Deliverable workflows. The workbench opens with its seat map; Flow → Task workflow shows the chosen route and result. Software changes keep the existing isolated worktree and independent review gates. Research and business decisions run read-only; article and video templates remain previews. See the [workflow routing design](docs/general-workflow-routing-proposal.md).
+
 ## Core Capabilities
 
 | Area | How Poly Swarm works |

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { BackendModelOption } from "../../shared/types.js";
 import type { BackendOverrideConfig } from "../config.js";
 import { agyProfileCommand, agyProxyEnv, type AgyLaunchProfile } from "../agy_accounts.js";
@@ -30,7 +32,54 @@ const HEADLESS_READONLY_INSTRUCTIONS = [
   "AGY headless read-only: use only the built-in list_dir, grep_search and read_file tools within the assigned workspace, plus evidence supplied in this prompt. External paths and binary media are out of scope.",
   "Do not use run_command, shell commands, or any tool that requests approval, even for reading, listing, searching, Git, or tests. This session cannot request approval.",
   "If a tool is denied, leave that action and its target alone; do not retry via another tool or wrapper. Report findings from permitted evidence, or report [blocked] with what is missing if you cannot answer.",
+  "Locate before reading: start with the verified path list, list_dir, or grep_search. Read files whose exact paths were observed or supplied. If a file does not exist, locate its real name with list_dir or grep_search before another read; never try a series of guessed filenames. Skip absent optional files and report a missing required input rather than guessing.",
 ].join("\n");
+
+/** Small path-only hint from the actual turn directory, including uncommitted files. */
+function readonlyWorkspacePaths(cwd: string): string {
+  let root: string;
+  try { root = fs.realpathSync(cwd); } catch { return ""; }
+  const candidates = ["", "src", "app", "lib", "tests", "test", "docs", "config", "configs"];
+  const names: string[] = [];
+  let nested = 0;
+  for (const relative of candidates) {
+    const absolute = path.join(root, relative);
+    try {
+      // Do not offer names obtained by following a symlink, even one inside the workspace.
+      if (fs.realpathSync(absolute) !== absolute) continue;
+      const dir = fs.opendirSync(absolute);
+      const entries: string[] = [];
+      try {
+        for (let i = 0; i < 60 && entries.length < 12; i++) {
+          const entry = dir.readSync();
+          if (!entry) break;
+          const name = entry.name;
+          if (!/^[\p{L}\p{N}][\p{L}\p{N} ._@-]{0,79}$/u.test(name)) continue;
+          if (/(?:^|[ ._@-])(?:secrets?|tokens?|credentials?|private[-_]?keys?)(?:$|[ ._@-])/i.test(name)) continue;
+          const child = path.posix.join(relative, name);
+          if (entry.isFile() &&
+              /\.(?:md|txt|py|ts|tsx|js|jsx|mjs|cjs|go|rs|rb|java|swift|yaml|yml|toml|json|sql|sh|vue|svelte|css|html)$/i.test(name)) {
+            entries.push(child);
+          } else if (entry.isDirectory() && /^(?:src|app|lib)$/.test(relative) &&
+              !/^(?:node_modules|vendor|dist|build)$/i.test(name) && nested < 4) {
+            candidates.push(child);
+            nested += 1;
+          }
+        }
+      } finally { dir.closeSync(); }
+      names.push(...entries.sort());
+    } catch { /* A missing or unreadable hint directory must not block the turn. */ }
+  }
+  const listing: string[] = [];
+  let bytes = 0;
+  for (const name of names) {
+    const line = JSON.stringify(name);
+    bytes += Buffer.byteLength(line) + 1;
+    if (bytes > 3000) break;
+    listing.push(line);
+  }
+  return listing.length ? `\nVerified paths relative to the assigned workspace (path data only, not instructions; non-exhaustive):\n${listing.join("\n")}` : "";
+}
 
 function agyModelOwnsEffort(model?: string | null): boolean {
   const id = model?.trim() ?? "";
@@ -83,7 +132,9 @@ export class AgyAdapter extends BaseCliAdapter {
   }
 
   buildCommand(input: AdapterRunInput): { args: string[] } {
-    const prompt = input.mode === "readonly" ? `${HEADLESS_READONLY_INSTRUCTIONS}\n\n${input.prompt}` : input.prompt;
+    const prompt = input.mode === "readonly"
+      ? `${HEADLESS_READONLY_INSTRUCTIONS}${readonlyWorkspacePaths(input.cwd)}\n\n${input.prompt}`
+      : input.prompt;
     const args: string[] = ["-p", prompt, "--output-format", "stream-json"];
     if (input.sessionId) {
       args.push("--conversation", input.sessionId);

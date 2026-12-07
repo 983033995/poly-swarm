@@ -1,4 +1,6 @@
-import crypto from "node:crypto";
+import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
+import { developmentPlanAction } from "../core/development_plan.js";
+import { BusinessWorkflowConflict } from "../core/business_workflow.js";
 import fs from "node:fs";
 import http from "node:http";
 import { z } from "zod";
@@ -54,16 +56,6 @@ const APPROVAL_RESPOND_BODY = z.object({
   action_token: z.string().optional(),
 });
 
-function timingSafeTokenEqual(expected: string, provided: string): boolean {
-  const left = Buffer.from(expected);
-  const right = Buffer.from(provided);
-  if (left.length !== right.length) {
-    crypto.timingSafeEqual(left, left);
-    return false;
-  }
-  return crypto.timingSafeEqual(left, right);
-}
-
 function originMatchesBoundPort(originHeader: string, boundPort: number): boolean {
   let origin: URL;
   try {
@@ -86,7 +78,7 @@ function assertUiOrigin(req: http.IncomingMessage, server: http.Server): void {
 }
 
 function assertUiActionToken(engine: PolySwarmEngine, provided: string): void {
-  if (!provided || !timingSafeTokenEqual(engine.getUiActionToken(), provided)) {
+  if (!engine.matchesUiActionToken(provided)) {
     throw new HttpError(403, "Forbidden action token");
   }
 }
@@ -258,6 +250,37 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           action: "list",
           conversation_id: url.searchParams.get("conversation_id") ?? undefined,
         }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/team-workflow-default") {
+        assertUiOrigin(req, server);
+        const {action_token, ...raw} = await readJsonBody(req);
+        if (raw.op !== "get") assertUiActionToken(engine, typeof action_token === "string" ? action_token : "");
+        const parsed = TEAM_WORKFLOW_DEFAULT_REQUEST.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        sendJson(res, 200, await teamWorkflowDefaultAction(engine, parsed.data));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/deliverable-workflow") {
+        assertUiOrigin(req, server);
+        const raw = await readJsonBody(req);
+        if (raw.op !== "get") assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
+        const parsed = DELIVERABLE_REQUEST.safeParse(raw);
+        if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
+        sendJson(res, 200, await deliverableAction(engine, parsed.data));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/development-plan") {
+        assertUiOrigin(req, server);
+        const raw = await readJsonBody(req);
+        if (raw.op !== "preview" && raw.op !== "status") {
+          assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
+        }
+        const { action_token: _actionToken, ...request } = raw;
+        sendJson(res, 200, await developmentPlanAction(engine, request));
         return;
       }
 
@@ -737,7 +760,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
       const status =
-        err instanceof HttpError || err instanceof TeamActionError || err instanceof SwarmMediaError
+        err instanceof HttpError || err instanceof TeamActionError || err instanceof SwarmMediaError || err instanceof BusinessWorkflowConflict
           ? err.status
           : 500;
       sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });

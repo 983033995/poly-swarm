@@ -384,6 +384,33 @@ textarea:focus-visible,
   min-width: 0;
 }
 
+.flow-pane > .dwf-panel { width: min(100%, 1120px); align-self: center; }
+.dwf-editor, .dwf-run { display: flex; flex-direction: column; gap: 10px; }
+.dwf-fields, .dwf-config-step { display: flex; flex-direction: column; gap: 8px; }
+.dwf-fields label, .dwf-material label, .dwf-config-step label, .dwf-run-step label,
+.dwf-return-reason { display: flex; flex-direction: column; gap: 4px; }
+.dwf-fields input, .dwf-fields textarea, .dwf-material input, .dwf-material textarea,
+.dwf-config-step textarea, .dwf-config-step select, .dwf-run-step select, .dwf-return-reason textarea {
+  width: 100%;
+  box-sizing: border-box;
+  color: var(--tx-1);
+  background: var(--bg-1);
+  border: 1px solid var(--bd-2);
+  border-radius: 8px;
+  padding: 8px;
+  font: inherit;
+}
+.dwf-materials { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--bd-2); border-radius: 8px; }
+.dwf-material, .dwf-config-step, .dwf-run-step { padding: 10px; border: 1px solid var(--bd-2); border-radius: 9px; }
+.dwf-config-summary, .dwf-step-heading, .dwf-save-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.dwf-config-summary { cursor: pointer; }
+.dwf-step-list, .dwf-run-steps { display: flex; flex-direction: column; gap: 8px; padding: 0; }
+.dwf-run-steps { list-style: none; }
+.dwf-preview-note, .dwf-validation { padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--warn, #d99400) 13%, transparent); }
+.dwf-vendor-gate { color: var(--tx-2); font-size: 12px; }
+.dwf-output pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dwf-save-row { justify-content: flex-start; }
+
 .section-head {
   display: flex;
   align-items: center;
@@ -1529,6 +1556,9 @@ textarea:focus-visible,
 }
 .event-label-error {
   color: var(--err);
+}
+.event-label-not-found {
+  color: var(--warn);
 }
 .event-label-usage {
   color: var(--ok);
@@ -6339,7 +6369,7 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
   max-width: 420px;
   width: 100%;
 }
-.flow-tabs > button { min-width: 0; white-space: nowrap; }
+.flow-tabs > button { min-width: 0; white-space: normal; }
 .flow-goal {
   color: var(--tx-2);
   padding: 8px 12px;
@@ -8079,4 +8109,847 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
   background: var(--err-bg, rgba(239, 68, 68, 0.12));
   font-size: 12px;
   color: var(--tx-1);
+}
+
+/* Deliverable workflow: decision-first layout, with a compact path and one active step. */
+
+.dwf-panel {
+  width: 100%;
+  max-width: 100%;
+  padding: clamp(14px, 2vw, 22px);
+  border-radius: 16px;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.dwf-panel > .section-head {
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.dwf-panel > .section-head h2 {
+  margin: 0;
+  font-size: clamp(17px, 1.65vw, 21px);
+  line-height: 1.35;
+  letter-spacing: 0;
+}
+
+.dwf-panel > .section-head p {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dwf-overview {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin: 0 0 14px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--bd-2);
+  border-radius: 12px;
+  background: linear-gradient(115deg, var(--surface-hi, transparent), transparent 62%), var(--bg-2);
+}
+
+.dwf-overview > * { min-width: 0; margin-block: 0; }
+.dwf-overview > .dwf-boundary { padding-top: 7px; border-top: 1px solid var(--bd-2); }
+
+.dwf-description {
+  color: var(--tx-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.dwf-objective-preview,
+.dwf-objective-empty {
+  color: var(--tx-1);
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.dwf-objective-empty { color: var(--tx-3); font-weight: 450; }
+
+.dwf-overview .dwf-preview-note {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+}
+
+.dwf-boundary {
+  color: var(--tx-3);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.dwf-overview h3,
+.dwf-overview h4 {
+  margin: 0;
+  color: var(--tx-1);
+  font-size: 14px;
+  line-height: 1.4;
+  font-weight: 650;
+}
+
+.dwf-task-meta {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(130px, 180px) minmax(160px, 210px);
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+  color: var(--tx-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dwf-task-meta > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--tx-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.dwf-task-meta input,
+.dwf-task-meta select {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  color: var(--tx-1);
+  background: var(--bg-1);
+  border: 1px solid var(--bd-1);
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.dwf-task-meta > label:first-child input {
+  min-height: 40px;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: .01em;
+}
+
+.dwf-compact-meta,
+.dwf-task-meta .badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 3px 8px;
+  border: 1px solid var(--bd-2);
+  border-radius: 999px;
+  color: var(--tx-2);
+  background: var(--surface-hi, var(--bg-3));
+  overflow-wrap: anywhere;
+}
+
+.dwf-overview select {
+  max-width: min(250px, 38vw);
+  min-height: 34px;
+  padding: 6px 30px 6px 10px;
+  color: var(--tx-1);
+  background-color: var(--bg-1);
+  border: 1px solid var(--bd-1);
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.dwf-step-rail {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 12px;
+  border: 1px solid var(--bd-1);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--bg-1) 72%, transparent);
+  counter-reset: dwf-phase dwf-step;
+}
+
+.dwf-phase {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid var(--bd-2);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--bg-2) 84%, transparent);
+  counter-increment: dwf-phase;
+}
+
+.dwf-phase-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 1px 2px 7px;
+  color: var(--tx-1);
+  border-bottom: 1px solid var(--bd-2);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0;
+}
+
+.dwf-phase-title::before {
+  content: counter(dwf-phase, decimal-leading-zero);
+  display: inline-grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--accent);
+  background: var(--accent-soft, var(--bg-3));
+  border: 1px solid var(--accent-line, var(--bd-1));
+  border-radius: 6px;
+  font: 700 10px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.dwf-phase-title small {
+  margin-inline-start: auto;
+  padding: 3px 6px;
+  color: var(--tx-2);
+  background: var(--surface-hi, var(--bg-1));
+  border: 1px solid var(--bd-2);
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.dwf-phase-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dwf-step-card {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  align-items: start;
+  gap: 3px 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 58px;
+  padding: 9px 8px;
+  color: var(--tx-2);
+  text-align: left;
+  background: color-mix(in srgb, var(--bg-1) 78%, transparent);
+  border: 1px solid var(--bd-2);
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color .16s ease, border-color .16s ease, color .16s ease;
+  counter-increment: dwf-step;
+}
+
+.dwf-step-card:hover {
+  color: var(--tx-1);
+  border-color: var(--bd-1);
+  background: var(--surface-hi, var(--bg-2));
+}
+
+.dwf-step-card[aria-current="step"] {
+  color: var(--tx-1);
+  border-color: var(--accent-line, var(--bd-1));
+  background: color-mix(in srgb, var(--accent-soft, var(--bg-3)) 70%, var(--bg-2));
+  box-shadow: inset 3px 0 0 var(--accent), 0 2px 8px rgba(0, 0, 0, .12);
+}
+
+.dwf-step-card:focus-visible,
+.dwf-context-view summary:focus-visible,
+.dwf-config-view :is(button, select, input, textarea):focus-visible,
+.dwf-toolbar :is(button, input):focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+
+.dwf-step-card::before {
+  content: counter(dwf-step, decimal-leading-zero);
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  display: inline-grid;
+  width: 21px;
+  height: 21px;
+  place-items: center;
+  margin-top: 1px;
+  color: var(--tx-3);
+  background: var(--bg-3);
+  border: 1px solid var(--bd-2);
+  border-radius: 6px;
+  font: 650 9px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.dwf-step-card strong {
+  grid-column: 2;
+  grid-row: 1;
+  display: block;
+  min-width: 0;
+  color: var(--tx-1);
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.dwf-step-card small {
+  grid-column: 2;
+  grid-row: 2;
+  display: block;
+  min-width: 0;
+  color: var(--tx-3);
+  font-size: 10px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.dwf-step-card[aria-current="step"]::before {
+  color: var(--accent);
+  border-color: var(--accent-line, var(--bd-1));
+  background: var(--bg-2);
+}
+
+.dwf-step-card[aria-current="step"] small { color: var(--tx-2); }
+
+.dwf-config-view {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--bd-1);
+  border-radius: 13px;
+  background: linear-gradient(115deg, var(--surface-hi, transparent), transparent 55%), var(--bg-2);
+}
+
+.dwf-config-view > * { min-width: 0; margin-block: 0; }
+
+.dwf-config-view > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--bd-2);
+}
+
+.dwf-config-view > header > span {
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  color: var(--tx-2);
+  background: var(--surface-hi, var(--bg-1));
+  border: 1px solid var(--bd-2);
+  border-radius: 999px;
+  font-size: 10px;
+}
+
+.dwf-config-view h3,
+.dwf-config-view h4 {
+  margin: 0 0 4px;
+  color: var(--tx-1);
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.dwf-config-view p {
+  margin: 3px 0 8px;
+  color: var(--tx-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.dwf-config-view label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  color: var(--tx-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.dwf-config-view :is(input, textarea, select),
+.dwf-toolbar input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  color: var(--tx-1);
+  background: var(--bg-1);
+  border: 1px solid var(--bd-1);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.dwf-config-view textarea { min-height: 84px; resize: vertical; }
+
+.dwf-context-view {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin-top: 0;
+  border-top: 1px solid var(--bd-2);
+}
+
+.dwf-context-view > summary {
+  width: fit-content;
+  padding: 9px 0 2px;
+  color: var(--tx-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dwf-context-view[open] { padding-top: 3px; }
+.dwf-toolbar {
+  position: sticky;
+  z-index: 2;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 10px 0 0;
+  background: linear-gradient(180deg, transparent, var(--bg-2) 22%);
+}
+
+.dwf-toolbar > :first-child,
+.dwf-toolbar > :last-child {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.dwf-primary-action,
+.dwf-secondary-action {
+  min-height: 36px;
+  padding: 8px 13px;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.dwf-primary-action {
+  color: #fff8ef;
+  background: var(--accent-grad);
+  border: 1px solid var(--accent-line, var(--accent));
+  box-shadow: 0 3px 10px rgba(200, 100, 50, .18);
+}
+
+.dwf-secondary-action {
+  color: var(--tx-1);
+  background: var(--surface-hi, var(--bg-2));
+  border: 1px solid var(--bd-1);
+}
+
+.dwf-toolbar :is(button, input):disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.dwf-output pre { max-height: 220px; }
+
+.dwf-validation,
+.dwf-preview-note {
+  color: var(--tx-1);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dwf-panel :is(input, textarea, select, button) { max-width: 100%; }
+
+@media (max-width: 900px) {
+  .dwf-step-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dwf-task-meta { grid-template-columns: minmax(180px, 1fr) minmax(130px, .7fr); }
+  .dwf-task-meta > label:first-child { grid-column: 1 / -1; }
+}
+
+@media (max-width: 560px) {
+  .dwf-panel { padding: 12px; border-radius: 13px; }
+  .dwf-step-rail {
+    grid-template-columns: minmax(0, 1fr);
+    overflow: visible;
+    padding: 8px;
+  }
+  .dwf-phase { min-width: 0; padding: 8px; }
+  .dwf-task-meta { grid-template-columns: minmax(0, 1fr); }
+  .dwf-task-meta > label:first-child { grid-column: auto; }
+  .dwf-overview { padding: 11px; }
+  .dwf-phase-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dwf-config-view { gap: 10px; padding: 12px; }
+  .dwf-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+    padding-top: 9px;
+  }
+  .dwf-toolbar > :first-child,
+  .dwf-toolbar > :last-child { width: 100%; }
+  .dwf-toolbar .dwf-primary-action { flex: 1 1 auto; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dwf-step-card { transition: none; }
+}
+
+/* Team defaults live in the existing Team Architecture area. */
+.dwf-architecture-page > .campus-dock-float { position: static; }
+.dwf-architecture-page > .team-flow-header { width: min(100%, 1120px); margin-inline: auto; }
+.dwf-structure-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 7px; }
+.dwf-team-defaults {
+  width: min(100%, 1120px);
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: clamp(14px, 2vw, 22px);
+  display: grid;
+  grid-template-columns: minmax(0, .94fr) minmax(360px, 1.06fr);
+  grid-template-areas:
+    "head head"
+    "notice notice"
+    "template template"
+    "rail detail"
+    "acceptance acceptance"
+    "toolbar toolbar";
+  align-items: start;
+  gap: 12px 16px;
+  box-sizing: border-box;
+  border: 1px solid var(--bd-2);
+  border-radius: var(--radius-card);
+  background: var(--bg-2);
+  box-shadow: var(--shadow-card);
+}
+
+.dwf-team-defaults > .dwf-team-defaults-head,
+.dwf-team-defaults > header {
+  grid-area: head;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-width: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--bd-2);
+}
+
+.dwf-team-defaults-head > div { min-width: 0; }
+.dwf-team-defaults-head h2,
+.dwf-team-defaults > header h2 {
+  margin: 0;
+  color: var(--tx-1);
+  font-size: 18px;
+  line-height: 1.4;
+}
+
+.dwf-team-defaults-head p {
+  margin: 3px 0 0;
+  color: var(--tx-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dwf-team-defaults-head label,
+.dwf-team-defaults > header label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: min(100%, 280px);
+  color: var(--tx-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.dwf-team-defaults-head select,
+.dwf-team-defaults > header select,
+.dwf-template-strip select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  box-sizing: border-box;
+  padding: 7px 30px 7px 10px;
+  color: var(--tx-1);
+  background: var(--bg-1);
+  border: 1px solid var(--bd-1);
+  border-radius: 9px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.dwf-team-defaults > .status-risk { grid-area: notice; margin: 0; }
+
+.dwf-template-strip {
+  grid-area: template;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--bd-2);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-1) 62%, transparent);
+}
+
+.dwf-template-strip > strong {
+  min-width: 0;
+  color: var(--tx-1);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.dwf-template-strip > label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: min(100%, 390px);
+  color: var(--tx-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.dwf-step-rail {
+  grid-area: rail;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.dwf-phase {
+  gap: 6px;
+  padding: 8px;
+}
+
+.dwf-phase-title {
+  min-height: 30px;
+  font-size: 11px;
+}
+
+.dwf-phase-title small { font-size: 9px; }
+
+.dwf-phase-steps { gap: 5px; }
+
+.dwf-step-card {
+  min-height: 54px;
+  padding: 8px 7px;
+}
+
+.dwf-step-card strong { font-size: 12px; }
+.dwf-step-card small { font-size: 10px; }
+
+.dwf-config-view {
+  grid-area: detail;
+  gap: 8px;
+  padding: 14px;
+}
+
+.dwf-config-view > header { margin-bottom: 0; }
+.dwf-config-view > p { margin: 0; }
+.dwf-config-view > label { max-width: 100%; }
+.dwf-config-view > label select,
+.dwf-config-view > label textarea { width: 100%; max-width: 100%; }
+.dwf-config-view details {
+  padding: 7px 0;
+  border-top: 1px solid var(--bd-2);
+  border-bottom: 1px solid var(--bd-2);
+}
+.dwf-config-view details summary {
+  color: var(--tx-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.dwf-config-view details ul {
+  margin: 8px 0 0;
+  padding-inline-start: 18px;
+  color: var(--tx-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.dwf-config-view .dwf-vendor-gate {
+  padding: 7px 9px;
+  color: var(--info);
+  background: var(--info-bg);
+  border: 1px solid var(--bd-info);
+  border-radius: 8px;
+}
+
+.dwf-team-defaults > .dwf-toolbar {
+  grid-area: toolbar;
+  position: static;
+  justify-content: flex-end;
+  margin: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--bd-2);
+  background: transparent;
+}
+
+.dwf-team-defaults > .dwf-toolbar > button { min-width: 170px; }
+
+.dwf-team-empty {
+  grid-column: 1 / -1;
+  padding: 14px;
+  color: var(--tx-2);
+  border: 1px dashed var(--bd-1);
+  border-radius: 10px;
+}
+
+.dwf-team-defaults > p:not(.status-risk) {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--tx-2);
+  font-size: 12px;
+}
+
+.dwf-preset-enabled {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  max-width: none;
+  color: var(--tx-2);
+  font-size: 12px;
+}
+.dwf-preset-enabled input { accent-color: var(--accent); }
+.dwf-preset-description {
+  grid-area: notice;
+  margin: 0;
+  color: var(--tx-2);
+  font-size: 12px;
+}
+.dwf-technical-preset {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--bd-2);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-1) 62%, transparent);
+}
+.dwf-technical-preset > * { margin: 0; }
+.dwf-technical-preset h3 { color: var(--tx-1); font-size: 15px; }
+.dwf-technical-preset p { color: var(--tx-2); font-size: 12px; }
+
+.dwf-route-summary {
+  display: grid;
+  grid-template-columns: minmax(150px, .35fr) minmax(0, 1fr);
+  gap: 10px 16px;
+  padding: 14px;
+  border: 1px solid var(--bd-2);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--bg-1) 68%, transparent);
+}
+.dwf-route-summary h3 { margin: 4px 0 8px; color: var(--tx-1); font-size: 16px; }
+.dwf-route-summary p { margin: 5px 0; color: var(--tx-2); font-size: 12px; line-height: 1.55; }
+.dwf-route-kicker { color: var(--tx-3); font-size: 10px; font-weight: 700; letter-spacing: .08em; }
+@media (max-width: 560px) {
+  .dwf-route-summary { grid-template-columns: minmax(0, 1fr); }
+  .dwf-preset-enabled { flex: 1 1 100%; }
+}
+
+@media (max-width: 900px) {
+  .dwf-team-defaults {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "head"
+      "notice"
+      "template"
+      "rail"
+      "detail"
+      "acceptance"
+      "toolbar";
+    gap: 10px;
+  }
+  .dwf-team-defaults .dwf-step-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dwf-team-defaults .dwf-config-view { max-height: none; }
+}
+
+@media (max-width: 560px) {
+  .dwf-team-defaults { padding: 12px; }
+  .dwf-team-defaults-head { align-items: stretch; flex-direction: column; }
+  .dwf-team-defaults-head label { width: 100%; }
+  .dwf-template-strip { align-items: stretch; flex-direction: column; }
+  .dwf-template-strip > label { width: 100%; flex-direction: column; align-items: stretch; gap: 4px; }
+  .dwf-team-defaults .dwf-step-rail { grid-template-columns: minmax(0, 1fr); }
+  .dwf-team-defaults .dwf-phase-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dwf-team-defaults .dwf-toolbar { justify-content: stretch; }
+  .dwf-team-defaults > .dwf-toolbar > button { width: 100%; }
+}
+
+
+.dwf-overall-acceptance { grid-area: acceptance; min-width: 0; color: var(--tx-2); font-size: 12px; }
+.dwf-overall-acceptance summary { cursor: pointer; padding: 6px 0; }
+.dwf-overall-acceptance label { display: grid; gap: 5px; max-width: 48rem; }
+.dwf-overall-acceptance textarea {
+  padding: 8px 10px; border: 1px solid var(--bd-1); border-radius: 8px;
+  background: var(--bg-1); color: var(--tx-1); font: inherit; resize: vertical;
+}
+.dev-plan-workflow{display:grid;gap:12px}
+.dev-plan-entry{margin-top:12px}
+.dev-plan-entry>header{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.dev-plan-entry h3,.dev-plan-route-context p{margin:0}
+.dev-plan-entry .muted{margin:.45rem 0 0;max-width:76ch}
+.dev-plan-route-context{padding:12px 14px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-muted);display:grid;gap:6px}
+.dev-plan-mode-toolbar{display:flex;justify-content:flex-end}
+.dev-plan-panel{display:grid;gap:14px}
+.dev-plan-panel .section-head{align-items:flex-start}
+.dev-plan-route-context strong{color:var(--text-primary)}
+.dev-plan-editor,.dev-plan-run{display:grid;gap:14px}
+.dev-plan-section-head,.dev-plan-row-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.dev-plan-section-head{margin-top:6px}
+.dev-plan-section-head h3,.dev-plan-section-head h4,.dev-plan-row-head h3,.dev-plan-row-head h4{margin:0}
+.dev-plan-task-list,.dev-plan-receipt-list,.dev-plan-reviews{display:grid;gap:10px}
+.dev-plan-task-edit,.dev-plan-receipt-task,.dev-plan-integration-reviews,.dev-plan-action-box{padding:14px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-muted)}
+.dev-plan-task-edit{display:grid;gap:12px}
+.dev-plan-review-row{display:grid;grid-template-columns:minmax(180px,1.25fr) minmax(180px,1fr) auto auto;align-items:end;gap:10px;padding:10px;border:1px solid var(--border-subtle);border-radius:10px}
+.dev-plan-review-row label,.dev-plan-review-reassign label,.dev-plan-action-box label{display:grid;gap:6px}
+.dev-plan-review-row .dev-plan-check{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.dev-plan-review-row .dev-plan-check input{width:auto}
+.dev-plan-validation{margin:0;padding:10px 12px 10px 30px;border-radius:10px;color:var(--danger,#c43d4b);background:color-mix(in srgb,var(--danger,#c43d4b) 8%,transparent)}
+.dev-plan-preview-result,.dev-plan-success{padding:12px;border-radius:10px;background:color-mix(in srgb,var(--success,#25845d) 10%,transparent)}
+.dev-plan-preview-result ul{margin:.5rem 0;padding-left:20px}
+.dev-plan-preview-result small{display:block;margin-top:8px}
+.dev-plan-receipt-task{display:grid;gap:8px}
+.dev-plan-receipt-task .muted{margin:0;overflow-wrap:anywhere}
+.dev-plan-review-status{display:grid;gap:6px;padding:10px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--surface-base,transparent)}
+.dev-plan-review-meta{display:grid;gap:3px;min-width:0}
+.dev-plan-review-meta small{overflow-wrap:anywhere}
+.dev-plan-review-reassign{display:flex;align-items:end;gap:8px;flex-wrap:wrap}
+.dev-plan-review-reassign label{min-width:min(240px,100%)}
+.dev-plan-action-box{display:grid;gap:10px}
+.dev-plan-action-box p{margin:0;overflow-wrap:anywhere}
+.dev-plan-action-box textarea{width:100%;box-sizing:border-box}
+.dev-plan-integration-reviews h4{margin:0 0 10px}
+.dev-plan-success{margin:0;color:var(--success,#25845d)}
+@media(max-width:800px){
+  .dev-plan-entry>header{align-items:flex-start;flex-direction:column}
+  .dev-plan-review-row{grid-template-columns:1fr}
+  .dev-plan-section-head{align-items:flex-start}
 }
