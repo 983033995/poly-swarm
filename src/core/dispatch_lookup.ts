@@ -5,6 +5,7 @@ import { z } from "zod";
 const supported = /\.(?:py|[cm]?[jt]sx?|go|rs|rb|java|kt|cs|swift|c|cc|cpp|h|hpp|sh|vue|svelte)$/i;
 const skipped = /(?:^|[._-])(?:secrets?|tokens?|credentials?|private[-_]?keys?)(?:$|[._-])/i;
 const excluded = new Set(["node_modules", "vendor", "dist", "build", "target", "__pycache__"]);
+const skipEntry = (name: string) => name.startsWith(".") || skipped.test(name) || excluded.has(name);
 export const DISPATCH_LOOKUPS = z.array(z.object({
   directory: z.string().max(180).regex(/^(?:\.|[\p{L}\p{N}_-][\p{L}\p{N}_. -]*(?:\/[\p{L}\p{N}_-][\p{L}\p{N}_. -]*)*)$/u),
   symbol: z.string().max(100).regex(/^[A-Za-z_$][\w$]*$/),
@@ -14,8 +15,9 @@ export const DISPATCH_LOOKUPS = z.array(z.object({
 export function dispatchLookupEvidence(cwd: string, queries: z.infer<typeof DISPATCH_LOOKUPS>): string {
   const root = fs.realpathSync(cwd);
   return DISPATCH_LOOKUPS.parse(queries).map(({ directory, symbol }) => {
-    const start = path.join(root, directory);
     const label = `${symbol} in ${directory}`;
+    if (directory !== "." && directory.split("/").some(skipEntry)) return `${label}: not scanned (directory excluded)`;
+    const start = path.join(root, directory);
     const hits: string[] = [];
     let entries = 0, bytes = 0, partial = false;
     // Symbol grammar permits only $ as a regexp metacharacter.
@@ -26,7 +28,7 @@ export function dispatchLookupEvidence(cwd: string, queries: z.infer<typeof DISP
       try {
         for (let e = handle.readSync(); e; e = handle.readSync()) {
           if (++entries > 500 || hits.length >= 8 || bytes >= 3_000_000) { partial = true; break; }
-          if (e.name.startsWith(".") || skipped.test(e.name) || excluded.has(e.name)) continue;
+          if (skipEntry(e.name)) continue;
           const file = path.join(dir, e.name);
           if (e.isSymbolicLink()) { partial = true; continue; }
           try {

@@ -16,6 +16,12 @@ it("locates literal symbols and does not claim exhaustiveness across skipped lin
       { directory: "src", symbol: "Controller" },
       { directory: "src", symbol: "NeverExpose" },
     ]), 'Controller in src: "src/record.ts":2\nNeverExpose in src: no match in scanned source files');
+    const excluded = path.join(src, "credentials", "nested");
+    fs.mkdirSync(excluded, { recursive: true });
+    fs.writeFileSync(path.join(excluded, "record.ts"), "class InternalController {}");
+    assert.equal(dispatchLookupEvidence(root, [
+      { directory: "src/credentials/nested", symbol: "InternalController" },
+    ]), "InternalController in src/credentials/nested: not scanned (directory excluded)");
     fs.symlinkSync(os.tmpdir(), path.join(src, "other"));
     assert.equal(dispatchLookupEvidence(root, [{ directory: "src", symbol: "Unknown" }]), "Unknown in src: no match observed; scan incomplete");
     assert.throws(() => dispatchLookupEvidence(root, [{ directory: "../other", symbol: "Controller" }]));
