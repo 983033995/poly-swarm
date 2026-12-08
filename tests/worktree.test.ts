@@ -1205,6 +1205,10 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const before = await wm.snapshotStatus(repo);
+    assert.equal(before.isGitRepo, true);
+    assert.equal(before.branchVerified, true);
+    assert.equal(before.branch, "main");
+    assert.ok(before.headSha);
 
     fs.writeFileSync(path.join(repo, "README.md"), "concurrent human edit\n", "utf8");
     fs.writeFileSync(path.join(repo, "scratch.tmp"), "keep me\n", "utf8");
@@ -1217,6 +1221,43 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     assert.ok(report.observedChanges?.includes("scratch.tmp"));
     assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "concurrent human edit\n");
     assert.equal(fs.readFileSync(path.join(repo, "scratch.tmp"), "utf8"), "keep me\n");
+  });
+
+  it("reports head_changed on same-SHA branch drift and fails closed when a Git workspace stops being readable", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const before = await wm.snapshotStatus(repo);
+    assert.equal(before.isGitRepo, true);
+    assert.equal(before.branch, "main");
+    assert.equal(before.branchVerified, true);
+
+    // Same-SHA branch switch must still be treated as head_changed without reverting edits.
+    await runGit(repo, ["checkout", "-b", "other-branch"]);
+    fs.writeFileSync(path.join(repo, "user-note.txt"), "keep user note\n", "utf8");
+    const branchReport = await wm.detectAndRollbackUnauthorizedWrites(repo, before, { dryRun: true });
+    assert.equal(branchReport.skippedReason, "head_changed");
+    assert.equal(branchReport.beforeHeadSha, branchReport.afterHeadSha);
+    assert.deepEqual(branchReport.reverted, []);
+    assert.equal(fs.readFileSync(path.join(repo, "user-note.txt"), "utf8"), "keep user note\n");
+
+    // Non-Git directories keep returning an empty report.
+    const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), "poly-wt-nongit-"));
+    tmpDirs.push(nonGit);
+    const nonGitBefore = await wm.snapshotStatus(nonGit);
+    assert.equal(nonGitBefore.isGitRepo, false);
+    assert.equal(nonGitBefore.branchVerified, false);
+    const nonGitReport = await wm.detectAndRollbackUnauthorizedWrites(nonGit, nonGitBefore, { dryRun: true });
+    assert.deepEqual(nonGitReport, { reverted: [], unreverted: [] });
+
+    // If a Git workspace loses its .git metadata mid-turn, audit fails closed instead of silently passing.
+    const brokenRepo = await initTempRepo();
+    const gitBefore = await wm.snapshotStatus(brokenRepo);
+    assert.equal(gitBefore.isGitRepo, true);
+    fs.rmSync(path.join(brokenRepo, ".git"), { recursive: true, force: true });
+    await assert.rejects(
+      () => wm.detectAndRollbackUnauthorizedWrites(brokenRepo, gitBefore, { dryRun: true }),
+      /no longer a readable Git repository/i,
+    );
   });
 
   it("cleans real pnpm store files, package dotfiles, jose generate_secret assets, and shared repo node_modules symlinks while keeping outside symlinks and JSON secrets protected", async () => {

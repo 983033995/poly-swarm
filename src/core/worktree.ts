@@ -38,6 +38,8 @@ export interface RollbackReport {
 export class WorkspaceSnapshot extends Map<string, FileSnapshotEntry> {
   headSha: string | null = null;
   branch: string | null = null;
+  isGitRepo = false;
+  branchVerified = false;
 }
 
 export interface PreparedWorkspace {
@@ -586,13 +588,15 @@ export class WorkspaceManager {
     if (!(await this.isGitRepo(dir))) {
       return snap;
     }
-    const [headRes, branch, statusRes] = await Promise.all([
+    snap.isGitRepo = true;
+    const [headRes, branchRes, statusRes] = await Promise.all([
       runGit(dir, ["rev-parse", "HEAD"]).catch(() => null),
-      this.getCurrentBranch(dir),
+      this.getCurrentBranchResult(dir),
       runGit(dir, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"]),
     ]);
     snap.headSha = headRes?.stdout.trim() || null;
-    snap.branch = branch;
+    snap.branch = branchRes.branch;
+    snap.branchVerified = branchRes.verified;
     const { stdout } = statusRes;
     if (!stdout) return snap;
 
@@ -625,9 +629,18 @@ export class WorkspaceManager {
     options?: { dryRun?: boolean },
   ): Promise<RollbackReport> {
     if (!(await this.isGitRepo(dir))) {
+      if (before.isGitRepo) {
+        throw new Error("Workspace is no longer a readable Git repository during readonly audit.");
+      }
       return { reverted: [], unreverted: [] };
     }
     const after = await this.snapshotStatus(dir);
+    if (!after.isGitRepo) {
+      throw new Error("Workspace is no longer a readable Git repository during readonly audit.");
+    }
+    if ((before.headSha && !after.headSha) || (before.branchVerified && !after.branchVerified)) {
+      throw new Error("Unable to verify Git HEAD or branch during readonly audit.");
+    }
     const changed: string[] = [];
 
     for (const [relPath, afterInfo] of after.entries()) {

@@ -3177,7 +3177,6 @@ export class PolySwarmEngine extends EventEmitter {
         : null;
 
     const promotedRuns: Array<{ workerName: string; triggerSeq: number }> = [];
-    const isTemplateTask = this.isReviewedChangeTask(input.swarm_id);
     const { message, signals, woken } = this.db.transaction(() => {
       if (
         senderIsVerifier &&
@@ -3505,9 +3504,7 @@ export class PolySwarmEngine extends EventEmitter {
               if (!sameOpenOid) {
                 clearRepeatedFindingRepairGate(this.db, input.swarm_id, senderWorker.name);
               }
-              if (isTemplateTask) {
-                clearFormalReviewBlock(this.db, input.swarm_id, senderWorker.name);
-              }
+              clearFormalReviewBlock(this.db, input.swarm_id, senderWorker.name);
             } catch (err) {
               console.error(`[poly-swarm] submitDeliverableRevision failed for @${senderWorker.name}:`, err);
             }
@@ -3596,7 +3593,7 @@ export class PolySwarmEngine extends EventEmitter {
             turnId: input.turn_id ?? null,
             assignmentId: input.assignment_id ?? null,
           });
-          if (recResult.appliedToState && isTemplateTask) {
+          if (recResult.appliedToState) {
             clearFormalReviewBlock(this.db, input.swarm_id, targetAuthor.name);
           }
           if (recResult.appliedToState && effectiveTag === "review_pass") {
@@ -3686,10 +3683,11 @@ export class PolySwarmEngine extends EventEmitter {
           }
         }
       } else if (
-        isTemplateTask &&
         senderIsVerifier &&
         senderWorker &&
         reviewTargetAuthor &&
+        this.isSeatActive(reviewTargetAuthor, seatMap) &&
+        isIsolatedWriteSeat(reviewTargetAuthor) &&
         effectiveTag === "blocked" &&
         (input.turn_id != null ||
           input.assignment_id != null ||
@@ -3724,10 +3722,9 @@ export class PolySwarmEngine extends EventEmitter {
               blockTurn.swarm_id === input.swarm_id &&
               blockTurn.worker_name === senderWorker.name &&
               blockTurn.mode === "readonly" &&
-              (slotForBlock?.active_intent?.turn_id
-                ? slotForBlock.active_intent.turn_id === blockTurn.id
-                : blockTurn.trigger_seq === slotForBlock?.active_intent?.trigger_seq) &&
-              (!slotForBlock?.active_intent?.assignment_id ||
+              slotForBlock?.active_intent?.turn_id &&
+              slotForBlock.active_intent.turn_id === blockTurn.id &&
+              (!slotForBlock.active_intent.assignment_id ||
                 !blockTurn.assignment_id ||
                 blockTurn.assignment_id === slotForBlock.active_intent.assignment_id),
           );
@@ -3753,6 +3750,19 @@ export class PolySwarmEngine extends EventEmitter {
           turnMatchesIntent &&
           asgMatchesIntent
         ) {
+          const existingBlock = getFormalReviewBlock(this.db, input.swarm_id, reviewTargetAuthor.name);
+          const preservedTurnId =
+            input.turn_id ??
+            (existingBlock &&
+            existingBlock.intent_id === slotForBlock.active_intent.intent_id &&
+            existingBlock.turn_id != null
+              ? existingBlock.turn_id
+              : null);
+          const existingReviews = this.db.listDeliverableReviews(openForBlock.id);
+          const maxExistingReviewAt = existingReviews.reduce(
+            (max, r) => (r.created_at > max ? r.created_at : max),
+            0,
+          );
           setFormalReviewBlock(this.db, {
             version: 1,
             swarm_id: input.swarm_id,
@@ -3763,11 +3773,11 @@ export class PolySwarmEngine extends EventEmitter {
             source_oid: openForBlock.source_oid,
             review_epoch: openForBlock.review_epoch,
             board_seq: msg.seq,
-            turn_id: input.turn_id ?? null,
+            turn_id: preservedTurnId,
             intent_id: slotForBlock.active_intent.intent_id,
             had_effective_pass: hasEffectivePassForOpenDeliverable(this.db, reviewTargetAuthor.id, openForBlock.source_oid),
             reason: truncateUtf8Bytes(effectiveText.replace(/\s+/g, " ").trim(), 240, "..."),
-            recorded_at: Date.now(),
+            recorded_at: Math.max(Date.now(), maxExistingReviewAt, existingBlock?.recorded_at ?? 0),
           });
         }
       }
@@ -4980,12 +4990,13 @@ export class PolySwarmEngine extends EventEmitter {
       intent_id: string;
       trigger_seq: number;
     } | null = null;
-    if (worker.role === "verifier" && worker.review_of && this.isReviewedChangeTask(worker.swarm_id)) {
+    if (worker.role === "verifier" && worker.review_of) {
       const boundAuthor = this.db.getWorker(worker.swarm_id, worker.review_of);
       const authorSlot = boundAuthor ? getAuthorReviewSlot(this.db, worker.swarm_id, boundAuthor.name) : null;
       const boundOpen = boundAuthor ? this.db.getOpenDeliverable(boundAuthor.id) : null;
       if (
         boundAuthor &&
+        isIsolatedWriteSeat(boundAuthor) &&
         authorSlot?.active_intent &&
         authorSlot.active_intent.reviewer_name === worker.name &&
         (triggerSeq === undefined || authorSlot.active_intent.trigger_seq === triggerSeq) &&
@@ -5165,7 +5176,7 @@ export class PolySwarmEngine extends EventEmitter {
       }
 
       let fallbackError: string | null = null;
-      if ((canFallbackOnQuota || canFallbackOnConfig) && !worker.agy_account_id && !worker.company_id &&
+      if (!res.noAutoFallback && (canFallbackOnQuota || canFallbackOnConfig) && !worker.agy_account_id && !worker.company_id &&
           worker.auto_fallback === 1 && attempt + 1 < maxAttempts) {
         const policy = this.resolvePolicy({ swarmId });
         const identityId = worker.identity_id || worker.role;
@@ -5287,7 +5298,7 @@ export class PolySwarmEngine extends EventEmitter {
     promptOverride?: string,
     claimEpoch?: number,
     allowSameClaimRetry = false,
-  ): Promise<AdapterRunResult & { turnProtocol: "headless_cli" | "acp"; handledStaleTarget?: boolean }> {
+  ): Promise<AdapterRunResult & { turnProtocol: "headless_cli" | "acp"; handledStaleTarget?: boolean; noAutoFallback?: boolean }> {
     const swarm = this.db.getSwarm(swarmId)!;
     const policy = this.resolvePolicy({ swarmId, repoRoot: swarm.repo_root });
     const mode: "readonly" | "write" =
@@ -5373,6 +5384,11 @@ export class PolySwarmEngine extends EventEmitter {
         }
       }
     }
+
+    const isFormalReviewTurn = Boolean(
+      mode === "readonly" &&
+        (managedDevelopment || pinnedReview !== null || scheduled?.phase === "review"),
+    );
 
     const scheduledRevision = scheduled?.phase === "review" ? this.scheduledReviewRevision(worker) : null;
     const unavailableReview = (errorMessage: string): AdapterRunResult & { turnProtocol: "headless_cli" } => ({
@@ -5507,33 +5523,31 @@ export class PolySwarmEngine extends EventEmitter {
           }
           if (freshAuthor.state === "working") {
             const reason = `Author '@${freshAuthor.name}' resumed working before formal review execution.`;
-            if (this.isReviewedChangeTask(swarmId)) {
-              const existingReviews = this.db.listDeliverableReviews(freshOpen.id);
-              const maxExistingReviewSeq = existingReviews.reduce(
-                (max, r) => (r.board_seq != null && r.board_seq > max ? r.board_seq : max),
-                0,
-              );
-              const maxExistingReviewAt = existingReviews.reduce(
-                (max, r) => (r.created_at > max ? r.created_at : max),
-                0,
-              );
-              setFormalReviewBlock(this.db, {
-                version: 1,
-                swarm_id: swarmId,
-                author_id: freshAuthor.id,
-                author_name: freshAuthor.name,
-                reviewer_name: worker.name,
-                deliverable_id: freshOpen.id,
-                source_oid: freshOpen.source_oid,
-                review_epoch: freshOpen.review_epoch,
-                board_seq: Math.max(triggerSeq, maxExistingReviewSeq),
-                turn_id: null,
-                intent_id: intent.intent_id,
-                had_effective_pass: hasEffectivePassForOpenDeliverable(this.db, freshAuthor.id, freshOpen.source_oid),
-                reason,
-                recorded_at: Math.max(Date.now(), maxExistingReviewAt),
-              });
-            }
+            const existingReviews = this.db.listDeliverableReviews(freshOpen.id);
+            const maxExistingReviewSeq = existingReviews.reduce(
+              (max, r) => (r.board_seq != null && r.board_seq > max ? r.board_seq : max),
+              0,
+            );
+            const maxExistingReviewAt = existingReviews.reduce(
+              (max, r) => (r.created_at > max ? r.created_at : max),
+              0,
+            );
+            setFormalReviewBlock(this.db, {
+              version: 1,
+              swarm_id: swarmId,
+              author_id: freshAuthor.id,
+              author_name: freshAuthor.name,
+              reviewer_name: worker.name,
+              deliverable_id: freshOpen.id,
+              source_oid: freshOpen.source_oid,
+              review_epoch: freshOpen.review_epoch,
+              board_seq: Math.max(triggerSeq, maxExistingReviewSeq),
+              turn_id: null,
+              intent_id: intent.intent_id,
+              had_effective_pass: hasEffectivePassForOpenDeliverable(this.db, freshAuthor.id, freshOpen.source_oid),
+              reason,
+              recorded_at: Math.max(Date.now(), maxExistingReviewAt),
+            });
             return { kind: "author_busy", reason };
           }
           const asg = this.db.openWorkerAssignment({
@@ -6094,9 +6108,9 @@ export class PolySwarmEngine extends EventEmitter {
     };
 
     let staleTargetAbortReason: string | null = null;
+    let noAutoFallback = false;
+    let preTurnAuditError: string | null = null;
     try {
-      beforeSnapshot =
-        mode === "readonly" ? await this.workspace.snapshotStatus(worker.workspace_path) : null;
       if (pinnedReview) {
         const pinnedAuthor = this.db.getWorker(swarmId, pinnedReview.authorName);
         const asyncAuthorStatus = pinnedAuthor
@@ -6112,6 +6126,30 @@ export class PolySwarmEngine extends EventEmitter {
         );
         if (!stillValid.ok) {
           staleTargetAbortReason = stillValid.reason;
+        }
+      }
+      if (!staleTargetAbortReason && mode === "readonly") {
+        try {
+          const snap = await this.workspace.snapshotStatus(worker.workspace_path);
+          if (isFormalReviewTurn && (!snap.isGitRepo || !snap.headSha || !snap.branchVerified)) {
+            throw new Error("Shared review workspace Git state could not be verified before turn start.");
+          }
+          beforeSnapshot = snap;
+        } catch (auditErr) {
+          const message = auditErr instanceof Error ? auditErr.message : String(auditErr);
+          preTurnAuditError = `Readonly audit failed: ${message}`;
+          noAutoFallback = true;
+          seqInTurn += 1;
+          this.db.insertEvent({
+            turn_id: turn.id,
+            swarm_id: swarmId,
+            worker_name: worker.name,
+            seq_in_turn: seqInTurn,
+            kind: "error",
+            title: "Readonly Audit Failed",
+            content: preTurnAuditError,
+          });
+          console.error(`[poly-swarm] pre-turn readonly audit failed for ${worker.name}:`, auditErr);
         }
       }
       if (staleTargetAbortReason) {
@@ -6131,6 +6169,24 @@ export class PolySwarmEngine extends EventEmitter {
           durationMs: 0,
           toolCallsCount: 0,
           exitCode: 130,
+        };
+      } else if (preTurnAuditError) {
+        res = {
+          ok: false,
+          outputText: "",
+          actualModel: null,
+          errorKind: "config_error",
+          errorMessage: preTurnAuditError,
+          usage: {
+            accuracy: "estimated",
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            cost_usd: null,
+          },
+          durationMs: 0,
+          toolCallsCount: 0,
+          exitCode: 1,
         };
       } else {
         try {
@@ -6182,6 +6238,7 @@ export class PolySwarmEngine extends EventEmitter {
         } catch (auditErr) {
           const message = auditErr instanceof Error ? auditErr.message : String(auditErr);
           const errorMessage = `Readonly audit failed: ${message}`;
+          noAutoFallback = true;
           res = {
             ...res,
             ok: false,
@@ -6200,10 +6257,21 @@ export class PolySwarmEngine extends EventEmitter {
           });
           console.error(`[poly-swarm] readonly audit failed for ${worker.name}:`, auditErr);
         }
-        if (managedDevelopment && rollback && (concurrentInternalWriter ||
-            rollback.skippedReason === "head_changed" || (rollback.observedChanges?.length ?? 0) > 0)) {
-          res = { ...res, ok: false, errorKind: "config_error",
-            errorMessage: "The shared review checkout changed during this turn. Repeat the review on the same pinned submission." };
+        if (
+          isFormalReviewTurn &&
+          rollback &&
+          (concurrentInternalWriter ||
+            rollback.skippedReason === "head_changed" ||
+            (rollback.observedChanges?.length ?? 0) > 0)
+        ) {
+          noAutoFallback = true;
+          res = {
+            ...res,
+            ok: false,
+            errorKind: "config_error",
+            errorMessage:
+              "The shared review checkout changed during this turn. Repeat the review on the same pinned submission.",
+          };
         }
         if (!rollback) {
           // Audit threw. The turn is already a config_error and must not publish.
@@ -6579,15 +6647,15 @@ export class PolySwarmEngine extends EventEmitter {
       (!res.ok || verdict === null) &&
       !staleAssignmentAbort &&
       pinnedReview &&
-      this.isReviewedChangeTask(swarmId) &&
       this.isSwarmOpen(swarmId)
     ) {
       this.db.transaction(() => {
-        if (!this.isSwarmOpen(swarmId) || !this.isReviewedChangeTask(swarmId)) return;
+        if (!this.isSwarmOpen(swarmId)) return;
         const pinnedAuthor = this.db.getWorker(swarmId, pinnedReview.authorName);
         const freshWorker = this.db.getWorker(swarmId, worker.name);
         if (
           !pinnedAuthor ||
+          !isIsolatedWriteSeat(pinnedAuthor) ||
           !this.isSeatActive(pinnedAuthor) ||
           !freshWorker ||
           !this.isSeatActive(freshWorker)
@@ -6613,7 +6681,7 @@ export class PolySwarmEngine extends EventEmitter {
           intent.reviewer_name !== worker.name ||
           (pinnedReview.intentId && intent.intent_id !== pinnedReview.intentId) ||
           !matchesDeliverableTarget(intent, openForBlock) ||
-          (intent.turn_id ? intent.turn_id !== turn.id : turn.trigger_seq !== intent.trigger_seq) ||
+          intent.turn_id !== turn.id ||
           (intent.assignment_id && assignment && intent.assignment_id !== assignment.id)
         ) {
           return;
@@ -6632,6 +6700,11 @@ export class PolySwarmEngine extends EventEmitter {
           }
         }
         if (existingBlock && existingBlock.turn_id === turn.id) return;
+        const existingReviews = this.db.listDeliverableReviews(openForBlock.id);
+        const maxExistingReviewAt = existingReviews.reduce(
+          (max, r) => (r.created_at > max ? r.created_at : max),
+          0,
+        );
         setFormalReviewBlock(this.db, {
           version: 1,
           swarm_id: swarmId,
@@ -6648,7 +6721,7 @@ export class PolySwarmEngine extends EventEmitter {
           reason: !res.ok
             ? (res.errorMessage ?? res.errorKind)
             : "Formal review turn completed without a review_pass or review_fail verdict.",
-          recorded_at: Date.now(),
+          recorded_at: Math.max(Date.now(), maxExistingReviewAt),
         });
       });
     }
@@ -6670,7 +6743,12 @@ export class PolySwarmEngine extends EventEmitter {
       });
     }
     this.emit("turn:completed", { swarmId, workerName: worker.name, turnId: turn.id, ok: res.ok });
-    return { ...res, turnProtocol, ...(staleAssignmentAbort ? { handledStaleTarget: true } : {}) };
+    return {
+      ...res,
+      turnProtocol,
+      ...(staleAssignmentAbort ? { handledStaleTarget: true } : {}),
+      ...(noAutoFallback ? { noAutoFallback: true } : {}),
+    };
   }
 
   async switchWorkerBackend(params: {
@@ -6935,7 +7013,7 @@ export class PolySwarmEngine extends EventEmitter {
   }
 
   private assertTemplateReviewNotPaused(swarmId: string, author: WorkerRecord): void {
-    if (!this.isReviewedChangeTask(swarmId)) return;
+    if (!isIsolatedWriteSeat(author)) return;
     const open = this.db.getOpenDeliverable(author.id);
     if (!open || !open.source_oid) return;
     const workers = this.db.listWorkers(swarmId);
@@ -7209,9 +7287,7 @@ export class PolySwarmEngine extends EventEmitter {
         origin: "engine",
         evidence_quality: "verified",
       });
-      if (this.isReviewedChangeTask(swarm.id)) {
-        clearFormalReviewBlock(this.db, swarm.id, worker.name);
-      }
+      clearFormalReviewBlock(this.db, swarm.id, worker.name);
       clearRepeatedFindingRepairGate(this.db, swarm.id, worker.name);
     } catch (err) {
       console.error(`[poly-swarm] recordDeliverableMerge failed for @${worker.name}:`, err);
