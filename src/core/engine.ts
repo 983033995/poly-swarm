@@ -5624,17 +5624,19 @@ export class PolySwarmEngine extends EventEmitter {
       toolCallsCount: 0,
       exitCode: 130,
     });
-    const invokeTurn = () => {
-      const staleClaim = claimEpoch !== undefined && !this.claimStillCurrent(swarmId, claimEpoch);
-      if (controller.signal.aborted || staleClaim) {
-        return Promise.resolve(cancelledTurn());
-      }
+    const invokeTurn = async () => {
+      const canStart = () =>
+        !controller.signal.aborted && (claimEpoch === undefined || this.claimStillCurrent(swarmId, claimEpoch));
+      if (!canStart()) return cancelledTurn();
       let agyProfile: AgyLaunchProfile | undefined;
       if (worker.agy_account_id) {
         try {
           if (worker.backend !== "agy") throw new Error("The bound AGY account requires the AGY backend.");
-          this.requireAgyCompany(companyIdFor(worker.agy_account_id));
-          agyProfile = this.agyAccounts.prepare(worker.agy_account_id);
+          const companyId = companyIdFor(worker.agy_account_id);
+          this.requireAgyCompany(companyId);
+          agyProfile = await this.agyAccounts.prepareForLaunch(worker.agy_account_id, effectiveOverride?.env, controller.signal);
+          if (!canStart()) return cancelledTurn();
+          this.requireAgyCompany(companyId);
         } catch (err) {
           return Promise.resolve<AdapterRunResult>({
             ok: false, outputText: "", errorKind: "config_error",
@@ -8415,7 +8417,7 @@ export class PolySwarmEngine extends EventEmitter {
     const request = (async () => {
       const adapter = this.registry.get("agy");
       if (!adapter.listAvailableModels) throw new Error("当前 Antigravity CLI 不支持读取模型目录。");
-      const profile = this.agyAccounts.prepare(accountId);
+      const profile = await this.agyAccounts.prepareForLaunch(accountId, this.config.backends.agy?.env);
       const models = await adapter.listAvailableModels(this.config.backends.agy, profile);
       this.agyCompanyModelCache.set(id, { expiresAt: Date.now() + 5 * 60_000, models });
       return models;

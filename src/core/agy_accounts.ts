@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +10,8 @@ import { buildAugmentedPath } from "./config.js";
 const ACCOUNT_ID = /^[a-f0-9]{24}$/;
 const DEFAULT_STORE = path.join(os.homedir(), ".gemini/antigravity/plugin_data/antigravity-account-switch/real-accounts");
 const SANDBOX = "/usr/bin/sandbox-exec";
+const DEFAULT_AUTH_HELPER = path.join(os.homedir(), ".gemini/config/plugins/antigravity-account-switch/agy-auth-runtime.mjs");
+const runFile = promisify(execFile);
 
 export interface AgyLaunchProfile {
   home: string;
@@ -85,6 +89,7 @@ export class AgyAccounts {
   constructor(
     private readonly dataDir: string,
     private readonly sourceDir = process.env.POLY_SWARM_AGY_ACCOUNTS_DIR || DEFAULT_STORE,
+    private readonly authHelper = process.env.POLY_SWARM_AGY_AUTH_HELPER,
   ) {}
 
   private readAccount(id: string) {
@@ -92,13 +97,14 @@ export class AgyAccounts {
     try {
       privatePath(this.sourceDir, true);
       const raw = readPrivate(path.join(this.sourceDir, id + ".json")) as {
-        id?: unknown; email?: unknown; verifiedAt?: unknown; credential?: Record<string, unknown>;
+        id?: unknown; email?: unknown; verifiedAt?: unknown; credentialRevision?: unknown; credential?: Record<string, unknown>;
       };
       if (raw.id !== id || typeof raw.email !== "string" ||
           createHash("sha256").update(raw.email.toLowerCase()).digest("hex").slice(0, 24) !== id ||
           typeof raw.verifiedAt !== "string" || !Number.isFinite(Date.parse(raw.verifiedAt)) ||
           typeof raw.credential?.refresh_token !== "string" || !raw.credential.refresh_token) throw new Error();
-      return { email: raw.email, credential: raw.credential, verifiedAt: raw.verifiedAt };
+      return { email: raw.email, credential: raw.credential,
+        version: typeof raw.credentialRevision === "string" ? raw.credentialRevision : raw.verifiedAt };
     } catch {
       throw new Error("The bound AGY account is unavailable. Restore it in Antigravity Account Switch.");
     }
@@ -123,7 +129,35 @@ export class AgyAccounts {
     this.readAccount(id);
   }
 
-  prepare(id: string): AgyLaunchProfile {
+  async prepareForLaunch(id: string, proxy?: Record<string, string>, signal?: AbortSignal): Promise<AgyLaunchProfile> {
+    this.assertAvailable(id);
+    // Explicit custom account stores remain self-contained unless the owner also opts in a helper.
+    const override = this.authHelper;
+    const helper = override === "off" ? null : override || (this.sourceDir === DEFAULT_STORE ? DEFAULT_AUTH_HELPER : null);
+    const managed = !!(helper && (override || fs.existsSync(helper)));
+    if (helper && managed) {
+      const stat = fs.lstatSync(helper);
+      if (!path.isAbsolute(helper) || !stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022)) {
+        throw new Error("Unsafe Account Switch authentication helper.");
+      }
+      try {
+        await runFile(process.execPath, [helper, "refresh", id], {
+          timeout: 60_000, signal, maxBuffer: 8192,
+          env: { PATH: buildAugmentedPath(), HOME: os.homedir(), PLUGIN_DATA: path.dirname(this.sourceDir),
+            NODE_USE_ENV_PROXY: "1", ...agyProxyEnv(proxy) },
+        });
+      } catch (error) {
+        const code = (error as { stderr?: string })?.stderr?.trim();
+        if (code === "reauthorization_required") {
+          throw new Error("Account Switch could not renew this AGY account. Authorize this account again in Account Switch.");
+        }
+        throw new Error("Account Switch authentication preparation failed. Check the account and network before retrying.");
+      }
+    }
+    return this.prepare(id, managed);
+  }
+
+  prepare(id: string, requireFreshProjection = false): AgyLaunchProfile {
     try {
       if (process.platform !== "darwin" || !fs.existsSync(SANDBOX) || this.dataDir === ":memory:") {
         throw new Error("Isolated AGY login requires macOS sandbox-exec and a persistent Poly Swarm data directory.");
@@ -141,16 +175,17 @@ export class AgyAccounts {
       const seedFile = path.join(cli, ".poly-swarm-account-version");
       let seeded = false;
       try {
-        const native = readPrivate(tokenFile) as { id_token_email?: unknown };
+        const native = readPrivate(tokenFile) as { id_token_email?: unknown; token?: { expiry?: string } };
         if (native.id_token_email !== account.email) throw new Error("AGY profile identity does not match its bound account.");
-        seeded = readPrivate(seedFile) === account.verifiedAt;
+        seeded = readPrivate(seedFile) === account.version && (!requireFreshProjection ||
+          Date.parse(native.token?.expiry ?? "") > Date.now());
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }
       if (!seeded) {
         writePrivate(tokenFile, { token: account.credential, auth_method: "consumer", id_token_email: account.email,
           ...(account.credential.id_token ? { id_token: account.credential.id_token } : {}) });
-        writePrivate(seedFile, account.verifiedAt);
+        writePrivate(seedFile, account.version);
       }
 
       const host = fs.realpathSync(os.homedir());

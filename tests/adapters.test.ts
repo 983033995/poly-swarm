@@ -190,6 +190,38 @@ process.stdout.write(JSON.stringify({event:"result",result:{status:"success",res
     assert.equal(adapter.buildCommand({ ...input, mode: "write" }).args[1], input.prompt);
   });
 
+  it("bounds AGY read-only misses while allowing successful reads and relocation", async () => {
+    const dir = makeTempDir("poly-agy-read-guard-");
+    const fake = path.join(dir, "agy-fixture");
+    fs.writeFileSync(fake, `#!/usr/bin/env node
+const send = (step)=>process.stdout.write(JSON.stringify({event:"step_update",step_update:step})+"\\n");
+const miss = ()=>send({step_type:"tool",state:"error",tool_name:"read_file",tool_info:{error:{message:"file does not exist"}}});
+const [steps, finish] = process.argv.slice(-2);
+for (const tool of steps.split(",")) {
+  if (tool === "miss") miss();
+  else send({step_type:"tool",state:"done",tool_name:tool,tool_info:{result:"located or read source"}});
+}
+if (finish === "hold") setInterval(() => {}, 100);
+else process.stdout.write(JSON.stringify({event:"result",result:{status:"success",response:"verified actual path"}})+"\\n");
+`, { mode: 0o700 });
+    const adapter = new AgyAdapter();
+    const run = (steps: string, hold = false) => adapter.runTurn({ prompt: "Find the file.", cwd: dir, mode: "readonly",
+      timeoutMs: 4000, hookMetricsDir: dir, onEvent: () => {},
+      override: { command: fake, extraArgs: [steps, hold ? "hold" : "reply"] } });
+    const fourMisses = "miss,read_file,miss,grep_search,miss,list_dir,miss";
+    for (const steps of ["miss,read_file,miss", "miss,grep_search,miss", fourMisses]) {
+      const result = await run(steps);
+      assert.equal(result.ok, true, steps + ": " + result.errorMessage);
+      assert.equal(result.outputText, "verified actual path");
+    }
+    for (const steps of ["miss,miss", fourMisses + ",read_file,miss"]) {
+      const result = await run(steps, true);
+      assert.equal(result.ok, false, steps);
+      assert.equal(result.errorKind, "file_lookup_exhausted");
+      assert.equal(result.outputText, "");
+    }
+  });
+
   it("distinguishes a denied read-only shell with no answer from a recovered AGY turn", async () => {
     const dir = makeTempDir("poly-agy-denied-");
     const fake = path.join(dir, "agy-fixture");
