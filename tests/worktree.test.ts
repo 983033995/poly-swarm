@@ -610,6 +610,34 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     );
   });
 
+  it("reuses an existing seat under a linked worktree but rejects a foreign repository", async () => {
+    const repo = await initTempRepo();
+    const outer = fs.mkdtempSync(path.join(os.tmpdir(), "poly-wt-linked-"));
+    tmpDirs.push(outer);
+    await runGit(repo, ["worktree", "add", "-b", "feature", outer, "main"]);
+    const wm = new WorkspaceManager();
+    const swarmId = "sw-linked";
+    const work = await wm.prepareWorkspace(outer, swarmId, "dev", "share");
+    const reopen = { repoRoot: outer, swarmId, mode: "share", baseBranch: "feature" } as const;
+    assert.deepEqual(await wm.ensureWorktreeExistsForReopen({ ...reopen, workerName: "dev" }), work);
+
+    const foreignBranch = `poly-swarm/${swarmId}/foreign`;
+    const foreignPath = path.join(path.dirname(work.workspacePath), "foreign");
+    await runGit(repo, ["clone", "--local", repo, foreignPath]);
+    await runGit(foreignPath, ["checkout", "-b", foreignBranch]);
+    await assert.rejects(
+      () => wm.ensureWorktreeExistsForReopen({ ...reopen, workerName: "foreign" }),
+      /belongs to a different repository/,
+    );
+    const gc = await wm.safeGcWorktree({
+      repoRoot: outer, workspacePath: foreignPath, mode: "share", targetRef: "feature",
+      expectedBranch: foreignBranch, expectedHeadOid: await headOid(foreignPath),
+    });
+    assert.equal(gc.status, "pending_manual");
+    assert.match(gc.reason ?? "", /common-dir mismatch/);
+    assert.ok(fs.existsSync(path.join(foreignPath, "README.md")));
+  });
+
   it("reports already-ancestor instead of a fake merge when the target fast-forwards concurrently", async () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
