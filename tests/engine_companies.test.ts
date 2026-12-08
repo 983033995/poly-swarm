@@ -1138,6 +1138,21 @@ describe("reviewed_change team task contract and projection", () => {
       staffScheduleFingerprint(plainReq),
       staffScheduleFingerprint({ ...plainReq, template: undefined, acceptance: undefined }),
     );
+    assert.equal(
+      staffScheduleFingerprint(plainReq),
+      staffScheduleFingerprint({ ...plainReq, staff: undefined, worker_inputs: undefined }),
+      "legacy request fingerprints remain byte-compatible when the new optional fields are omitted",
+    );
+    const assigned = STAFF_SCHEDULE_SCHEMA.parse({
+      ...valid, staff: { author: "fixture-author" },
+      worker_inputs: { author: { required_files: ["src/main.ts"] } },
+    });
+    const changedGrant = STAFF_SCHEDULE_SCHEMA.parse({
+      ...valid, staff: { author: "fixture-author" },
+      worker_inputs: { author: { required_files: ["src/other.ts"] } },
+    });
+    assert.notEqual(staffScheduleFingerprint(assigned), staffScheduleFingerprint(changedGrant),
+      "request idempotency binds the exact private material and selected employee");
     const reordered = STAFF_SCHEDULE_SCHEMA.parse({
       task: "write",
       brief: "Implement feature",

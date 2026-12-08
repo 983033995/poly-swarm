@@ -185,6 +185,7 @@ export class ClaudeCodeAdapter extends BaseCliAdapter {
             kind: "tool_call",
             title: toolName,
             content: (typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput)).slice(0, 2000),
+            meta: { callId: strVal(block.id) ?? undefined },
           });
           continue;
         }
@@ -194,6 +195,11 @@ export class ClaudeCodeAdapter extends BaseCliAdapter {
             kind: "tool_result",
             title: strVal(block.tool_use_id) ?? "tool_result",
             content: (out || JSON.stringify(block)).slice(0, 2000),
+            meta: {
+              callId: strVal(block.tool_use_id) ?? undefined,
+              isError: block.is_error === true,
+              status: block.is_error === true ? "failed" : "completed",
+            },
           });
         }
       }

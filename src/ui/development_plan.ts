@@ -1,14 +1,24 @@
 import type { StaffRosterMember } from "../shared/types.js";
 import { getLanguage } from "./i18n.js";
 import { esc } from "./markdown.js";
+import { renderStepMaterialEditor, stepMaterialInputs, type StepMaterialDraft } from "./step_materials.js";
 
 const tr = (zh: string, en: string) => getLanguage() === "en" ? en : zh;
+const evidenceEditor = (id: string, draft: StepMaterialDraft | undefined, disabled: boolean) =>
+  renderStepMaterialEditor(id, draft ?? {}, getLanguage() === "en")
+    .replaceAll("data-evidence-step", "data-dev-plan-material-step")
+    .replaceAll("data-evidence-field", "data-dev-plan-material-field")
+    .replace("<details", `<details ${disabled ? "inert" : ""}`);
 export interface DevelopmentReviewPlan {
   id: string; staff_id: string; scope: string; required: boolean;
+  inputs_json?: string;
+  materials?: StepMaterialDraft;
 }
 export interface DevelopmentTaskPlan {
   id: string; title: string; objective: string; paths: string[]; depends_on: string[];
   author_staff_id: string; reviews: DevelopmentReviewPlan[];
+  inputs_json?: string;
+  materials?: StepMaterialDraft;
 }
 export interface DevelopmentPlanDraft {
   title: string; goal: string; acceptance: string[];
@@ -16,10 +26,12 @@ export interface DevelopmentPlanDraft {
 }
 export interface DevelopmentReviewReceipt extends DevelopmentReviewPlan {
   state: string; sha?: string | null; seat_name?: string | null; error?: string | null;
+  input_summary?: { requires: string[]; host_material_count: number; required_file_count: number };
 }
 export interface DevelopmentTaskReceipt {
   id: string; title: string; author_staff_id: string; author_name?: string | null;
   state: string; sha?: string | null; error?: string | null; depends_on?: string[];
+  author_input_summary?: { requires: string[]; host_material_count: number; required_file_count: number };
   reviews: DevelopmentReviewReceipt[];
 }
 export interface DevelopmentPlanReceipt {
@@ -80,6 +92,8 @@ function reviewEditor(
     <label>${tr("审核范围","Review scope")}<input id="dev-plan-review-scope-${esc(r.id)}" data-dev-plan-field="review-scope" data-index="${esc(`${kind}:${index}:${r.id}`)}" value="${esc(r.scope)}" maxlength="240" ${disabled?"disabled":""}></label>
     <label class="dev-plan-check"><input type="checkbox" data-dev-plan-field="review-required" data-index="${esc(`${kind}:${index}:${r.id}`)}" ${r.required?"checked":""} ${disabled?"disabled":""}> ${tr("必需审核","Required review")}</label>
     <button type="button" class="btn btn-sm-pad" data-action="dev-plan-remove-review" data-kind="${esc(kind)}" data-index="${esc(index)}" data-review="${esc(r.id)}" ${disabled?"disabled":""}>${tr("移除","Remove")}</button>
+    ${evidenceEditor(`review:${r.id}`,r.materials,disabled)}
+    <details class="dev-plan-material-advanced"><summary>${tr("其他约束（高级 JSON，可选）","Other constraints (advanced JSON, optional)")}</summary><textarea data-dev-plan-field="review-inputs" data-index="${esc(`${kind}:${index}:${r.id}`)}" rows="3" spellcheck="false" placeholder='{}' ${disabled?"disabled":""}>${esc(r.inputs_json??"")}</textarea></details>
   </div>`;
 }
 
@@ -95,6 +109,22 @@ const uiPathsOverlap = (left: string, right: string): boolean => {
     : right.endsWith("/") ? a === b || a.startsWith(`${b}/`) : a === b;
 };
 
+export function developmentPlanSeatInputs(id: string, materials: StepMaterialDraft | undefined, advancedText?: string): Record<string, unknown> | undefined {
+  const basic = stepMaterialInputs({[id]: materials ?? {}}, [id])[id] as Record<string, unknown> | undefined;
+  if (!advancedText?.trim()) return basic;
+  const advanced = JSON.parse(advancedText) as Record<string, unknown>;
+  if (!advanced || Array.isArray(advanced) || typeof advanced !== "object") throw new Error("inputs must be an object");
+  const merged: Record<string, unknown> = {...(basic ?? {}), ...advanced};
+  for (const key of ["required_files", "requires", "lookups", "sources", "on_request"] as const) {
+    const left = basic?.[key]; const right = advanced[key];
+    if (left || right) merged[key] = [...(Array.isArray(left) ? left : []), ...(Array.isArray(right) ? right : [])];
+  }
+  if (basic?.operation_scope || advanced.operation_scope) {
+    merged.operation_scope = {...(basic?.operation_scope as object ?? {}), ...(advanced.operation_scope as object ?? {})};
+  }
+  return merged;
+}
+
 function developmentPlanBlockers(draft: DevelopmentPlanDraft): string[] {
   const blockers: string[] = [];
   const tasks = draft.tasks;
@@ -106,6 +136,14 @@ function developmentPlanBlockers(draft: DevelopmentPlanDraft): string[] {
 
   const ids = new Set(tasks.map((task) => task.id));
   for (const [index, task] of tasks.entries()) {
+    try {
+      developmentPlanSeatInputs(`task:${task.id}`,task.materials,task.inputs_json);
+      for (const review of task.reviews) developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json);
+    } catch { blockers.push(tr(`第 ${index + 1} 项的材料输入不完整或 JSON 无效。`, `Task ${index + 1} has incomplete material inputs or invalid JSON.`)); }
+    const inputsText = [task.inputs_json, ...task.reviews.map(review => review.inputs_json)].filter((value): value is string => Boolean(value?.trim()));
+    if (inputsText.some(value => { try { JSON.parse(value); return false; } catch { return true; } })) {
+      blockers.push(tr(`第 ${index + 1} 项的材料输入不是有效 JSON。`, `Task ${index + 1} contains invalid JSON inputs.`));
+    }
     if (!task.title.trim() || !task.objective.trim() || !task.author_staff_id || !task.reviews.some((review) => review.required && review.staff_id)) {
       blockers.push(tr(`第 ${index + 1} 项需有标题、目标、执行人和至少一名必需审核员。`, `Task ${index + 1} needs a title, objective, assignee, and required reviewer.`));
     }
@@ -159,6 +197,7 @@ function developmentPlanBlockers(draft: DevelopmentPlanDraft): string[] {
   if (new Set(integrationIds).size !== integrationIds.length) blockers.push(tr("集成版本不可重复配置同一审核员。", "The integration candidate cannot assign the same reviewer twice."));
   if (integrationIds.some((staffId) => authors.has(staffId))) blockers.push(tr("执行员工不能担任集成版本审核员。", "An execution author cannot review the integration candidate."));
   for (const [index, review] of draft.integration_reviews.entries()) {
+    try { developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json); } catch { blockers.push(tr(`第 ${index + 1} 位集成审核员的材料输入不完整或 JSON 无效。`, `Integration reviewer ${index + 1} has incomplete material inputs or invalid JSON.`)); }
     if (review.required && (!review.staff_id || !review.scope.trim())) {
       blockers.push(tr(`第 ${index + 1} 位集成审核员需要席位和审核范围。`, `Integration reviewer ${index + 1} needs a seat and scope.`));
     }
@@ -272,6 +311,8 @@ export function renderDevelopmentPlan(options: DevelopmentPlanOptions): string {
             <label>${tr("前置任务", "Depends on")}<select multiple data-dev-plan-field="task-deps" data-index="${esc(task.id)}" ${disabled ? "disabled" : ""}>${tasks.filter((entry) => entry.id !== task.id).map((entry) => `<option value="${esc(entry.id)}" ${task.depends_on.includes(entry.id) ? "selected" : ""}>${esc(entry.title || entry.id)}</option>`).join("")}</select><small class="muted">${tr("选择依赖后，本项会等待前置交付完成；没有依赖的任务可并行。", "Dependencies wait for upstream delivery; tasks without dependencies can run in parallel.")}</small></label>
             <label>${tr("执行员工", "Executor")}${staffSelect(staff, "author", task.author_staff_id, "task-author", task.id, disabled, options.authorPriorityIds)}</label>
           </div>
+          ${evidenceEditor(`task:${task.id}`,task.materials,disabled)}
+          <details class="dev-plan-material-advanced"><summary>${tr("其他约束（高级 JSON，可选）","Other constraints (advanced JSON, optional)")}</summary><textarea data-dev-plan-field="task-inputs" data-index="${esc(task.id)}" rows="3" spellcheck="false" placeholder='{}' ${disabled?"disabled":""}>${esc(task.inputs_json??"")}</textarea></details>
           <div class="dev-plan-section-head"><h4>${tr("本项审核员", "Reviewers for this task")}</h4><button type="button" class="btn btn-sm-pad" data-action="dev-plan-add-review" data-kind="task" data-task="${esc(task.id)}" ${disabled || task.reviews.length >= 4 ? "disabled" : ""}>${tr("添加审核员", "Add reviewer")}</button></div>
           ${task.reviews.map((review) => reviewEditor(review, staff, "task", task.id, disabled, options.reviewerPriorityIds, [task.author_staff_id, ...otherReviewIds.filter((id) => id !== review.staff_id)])).join("") || `<p class="status-risk">${tr("请至少添加一位必需审核员。", "Add at least one required reviewer.")}</p>`}
         </article>`;
@@ -287,8 +328,11 @@ export function renderDevelopmentPlan(options: DevelopmentPlanOptions): string {
           const internalName = review.seat_name || review.staff_id;
           return member ? `${member.name}${internalName && internalName !== member.name ? ` · @${internalName}` : ""}` : internalName;
         });
-        return `<li>${esc(task.title)} · ${esc(authorLabel)} · ${reviewers.map(esc).join("、")}</li>`;
-      }).join("")}</ul>` : ""}<small class="muted">${tr("此预览绑定当前计划、基线和席位；任何编辑都需要重新预览。", "This preview is bound to the plan, base revision, and seats. Any edit requires a new preview.")}</small></div>` : ""}
+        const summary = (input: DevelopmentTaskReceipt["author_input_summary"] | DevelopmentReviewReceipt["input_summary"]) => input
+          ? ` · ${tr("本人操作", "Own operations")}: ${esc(input.requires.join(", ") || tr("无", "none"))} · ${tr("宿主材料", "Host materials")}: ${input.host_material_count} · ${tr("必读文件", "Required files")}: ${input.required_file_count}`
+          : "";
+        return `<li>${esc(task.title)} · ${esc(authorLabel)}${summary(task.author_input_summary)}<ul>${task.reviews.map((review) => { const member=staff.find((entry)=>entry.id===review.staff_id); const internalName=review.seat_name||review.staff_id; return `<li>${esc(member ? `${member.name}${internalName&&internalName!==member.name?` · @${internalName}`:""}` : internalName)}${summary(review.input_summary)}</li>`; }).join("")}</ul></li>`;
+      }).join("")}</ul>` : ""}${receipt?.integration_reviews?.length ? `<p>${tr("集成审核席", "Integration reviewers")}: ${receipt.integration_reviews.map((review) => { const member=staff.find((entry)=>entry.id===review.staff_id); const input=review.input_summary; return `${esc(member?.name??review.seat_name??review.staff_id)}${input ? ` · ${tr("本人操作", "Own operations")}: ${esc(input.requires.join(", ")||tr("无","none"))} · ${tr("宿主材料", "Host materials")}: ${input.host_material_count} · ${tr("必读文件", "Required files")}: ${input.required_file_count}` : ""}`; }).join("；")}</p>` : ""}<small class="muted">${tr("此预览绑定当前计划、基线和席位；任何编辑都需要重新预览。", "This preview is bound to the plan, base revision, and seats. Any edit requires a new preview.")}</small></div>` : ""}
       <div class="dwf-save-row"><button type="button" class="btn" data-action="dev-plan-preview" ${disabled || blockers.length ? "disabled" : ""}>${tr("校验并预览分工", "Validate and preview")}</button><button type="button" class="btn btn-primary" data-action="dev-plan-start" ${disabled || blockers.length > 0 || options.dirty || !options.previewId ? "disabled" : ""}>${tr("启动已预览的多人计划", "Start previewed multi-seat plan")}</button></div>
       <p class="muted">${options.dirty ? tr("计划已有修改；启动按钮会在重新预览后启用。", "The plan changed. Preview it again before starting.") : tr("启动会严格复用上方预览的计划和固定请求 ID。", "Starting reuses this exact preview and its stable request ID.")}</p>
     </div>` : ""}

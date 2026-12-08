@@ -435,7 +435,7 @@ describe("personal team task", () => {
     const actors = { author: 1, reviewer: 1, coordinator: 1, user: 1 } satisfies Record<Exclude<TeamTaskNextActor, null>, 1>;
     const reasons = {
       preparing: 1, preparation_failed: 1, preparation_interrupted: 1, write_outcome_unknown: 1,
-      review_retry_limit: 1, repeated_finding: 1, review_blocked: 1, same_sha_rereview_blocked: 1, seat_unavailable: 1,
+      review_retry_limit: 1, repeated_finding: 1, task_evidence_missing: 1, review_blocked: 1, same_sha_rereview_blocked: 1, seat_unavailable: 1,
       git_unverified: 1, dirty_worktree: 1, wrong_branch: 1, stale_submission: 1, no_submitted_commit: 1,
       review_queued: 1, review_running: 1, review_passed: 1, changes_requested: 1, author_running: 1,
       author_queued: 1, review_not_scheduled: 1, author_retry_required: 1, closed_without_delivery: 1,

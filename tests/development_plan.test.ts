@@ -67,7 +67,11 @@ it("runs independent authors and review obligations concurrently and gates an ex
     await git(repo, "config", "user.name", "Poly Fixture");
     await git(repo, "config", "user.email", "fixture@example.invalid");
     await fs.writeFile(path.join(repo, ".gitignore"), ".fixture-data/\n.poly-swarm/\n");
-    await git(repo, "add", ".gitignore");
+    const authorExcerpt = "AUTHOR-PRIVATE-" + Math.random().toString(36).slice(2);
+    const reviewerExcerpt = "REVIEWER-PRIVATE-" + Math.random().toString(36).slice(2);
+    const integrationExcerpt = "INTEGRATION-PRIVATE-" + Math.random().toString(36).slice(2);
+    await fs.writeFile(path.join(repo, "material.txt"), "Fixture source\n");
+    await git(repo, "add", ".gitignore", "material.txt");
     await git(repo, "commit", "-m", "fixture");
     const base = await head(repo);
     for (const [backend, id, model, vendor, role] of [
@@ -82,25 +86,52 @@ it("runs independent authors and review obligations concurrently and gates an ex
       db.upsertBackendHealth(await registry.get(backend).checkHealth());
       engine.upsertStaffMember({ id, company_id: id, name: id, backend, model, role, capability: role });
     }
-    const review = (id: string, staff: string) => ({ id, staff_id: staff, scope: "review the declared diff", required: true });
+    const source = (text: string) => ({ repo: "plan-fixture", commit: base, path: "material.txt", first_line: 1, text });
+    const review = (id: string, staff: string, inputs?: Record<string, unknown>) => ({ id, staff_id: staff, scope: "review the declared diff", required: true, ...(inputs ? { inputs } : {}) });
     const plan = {
       title: "Parallel delivery", goal: "Deliver isolated changes", acceptance: ["All three files present"],
       tasks: [
-        { id: "first", title: "First", objective: "first task", paths: ["first.txt"], author_staff_id: "author-a", depends_on: [], reviews: [review("first-functional", "review-a"), review("first-compatibility", "review-b")] },
+        { id: "first", title: "First", objective: "first task", paths: ["first.txt"], author_staff_id: "author-a", depends_on: [],
+          inputs: { required_files: ["material.txt"], sources: [source(authorExcerpt)] },
+          reviews: [review("first-functional", "review-a", { sources: [source(reviewerExcerpt)] }), review("first-compatibility", "review-b")] },
         { id: "second", title: "Second", objective: "second task", paths: ["second.txt"], author_staff_id: "author-b", depends_on: [], reviews: [review("second-review", "review-a")] },
         { id: "dependent", title: "Dependent", objective: "third task", paths: ["third.txt"], author_staff_id: "author-a", depends_on: ["first"], reviews: [review("third-review", "review-b")] },
       ],
-      integration_reviews: [review("integration-review", "review-a")],
+      integration_reviews: [review("integration-review", "review-a", { sources: [source(integrationExcerpt)] })],
     };
     const call = (op: string, extras: Record<string, unknown> = {}) => developmentPlanAction(engine, {
       op, conversation_id: "fixture-conversation", repo_root: repo, ...extras,
     });
+    const missingFilePlan = structuredClone(plan);
+    missingFilePlan.tasks[0]!.inputs = { required_files: ["absent-at-pinned-head.txt"], sources: missingFilePlan.tasks[0]!.inputs!.sources };
+    await assert.rejects(call("preview", { plan: missingFilePlan }), /Required worker file unavailable/);
+    const missingCapabilityPlan = structuredClone(plan);
+    missingCapabilityPlan.tasks[0]!.reviews[0]!.inputs = { requires: ["text_search"] };
+    await assert.rejects(call("preview", { plan: missingCapabilityPlan }), /不能保证所需操作.*text_search/);
+    const missingGrantPlan = structuredClone(plan);
+    missingGrantPlan.integration_reviews[0]!.inputs = { on_request: [{ id: "missing-version", commit: "0".repeat(40), directory: "." }] };
+    await assert.rejects(call("preview", { plan: missingGrantPlan }), /requires an existing commit and directory/);
+    assert.equal(registry.calls.length, 0, "failed material preflight starts no worker");
     const preview = await call("preview", { plan });
     assert.ok("preview_id" in preview);
+    const previewPayload = preview as unknown as { preview_id: string; tasks: Array<{author_input_summary?: unknown;reviews:Array<{input_summary?:unknown}>}>; integration_reviews:Array<{input_summary?:unknown}> };
+    assert.equal(JSON.stringify(previewPayload).includes(authorExcerpt), false, "private source text is not returned in the plan preview");
+    assert.equal(JSON.stringify(previewPayload).includes(reviewerExcerpt), false);
+    assert.equal(JSON.stringify(previewPayload).includes(integrationExcerpt), false);
+    assert.deepEqual(previewPayload.tasks[0]?.author_input_summary, { requires: [], host_material_count: 1, required_file_count: 1 });
+    assert.deepEqual(previewPayload.tasks[0]?.reviews[0]?.input_summary, { requires: [], host_material_count: 1, required_file_count: 0 });
+    assert.deepEqual(previewPayload.integration_reviews[0]?.input_summary, { requires: [], host_material_count: 1, required_file_count: 0 });
     assert.equal(registry.calls.length, 0);
-    const start = { plan, preview_id: preview.preview_id, request_id: "fixed-request" };
+    const start = { plan, preview_id: previewPayload.preview_id, request_id: "fixed-request" };
+    const editedPlan = structuredClone(plan);
+    editedPlan.tasks[0]!.inputs = { ...editedPlan.tasks[0]!.inputs, required_files: ["material.txt"], sources: [source(authorExcerpt + " changed after preview")] };
+    await assert.rejects(call("start", { ...start, plan: editedPlan }), /人员、计划或基线已变化/);
+    assert.equal(registry.calls.length, 0, "edited private material cannot bypass preview binding");
     const run = await call("start", start);
     assert.ok("swarm_id" in run);
+    assert.equal(JSON.stringify(run).includes(authorExcerpt), false, "private source text is not returned in the run snapshot");
+    assert.equal(JSON.stringify(run).includes(reviewerExcerpt), false);
+    assert.equal(JSON.stringify(run).includes(integrationExcerpt), false);
     assert.equal(run.state, "running", JSON.stringify(run));
     const replay = await call("start", start);
     assert.ok("swarm_id" in replay);
@@ -124,6 +155,9 @@ it("runs independent authors and review obligations concurrently and gates an ex
     const [a, b] = await Promise.all([take("执行子任务：First"), take("执行子任务：Second")]);
     assert.equal(a.input.mode, "write");
     assert.notEqual(a.input.cwd, b.input.cwd);
+    assert.ok(a.input.prompt.includes(authorExcerpt));
+    assert.ok(!a.input.prompt.includes(reviewerExcerpt) && !a.input.prompt.includes(integrationExcerpt), "author gets only its own private excerpt");
+    assert.ok(!b.input.prompt.includes(authorExcerpt) && !b.input.prompt.includes(reviewerExcerpt) && !b.input.prompt.includes(integrationExcerpt), "sibling author receives no private excerpt");
     assert.equal(await head(a.input.cwd), base);
     assert.equal(await head(b.input.cwd), base);
     assert.equal(registry.calls.length, 2, "dependency is idle while two disjoint tasks run");
@@ -133,6 +167,9 @@ it("runs independent authors and review obligations concurrently and gates an ex
     const aSha = await commit(a.input, "first.txt", "first revision");
     a.release("[done] first");
     const [checkA, checkB] = await Promise.all([take(`核对固定提交 ${aSha}`), take(`核对固定提交 ${aSha}`, 1)]);
+    assert.ok(checkA.input.prompt.includes(reviewerExcerpt));
+    assert.ok(!checkA.input.prompt.includes(authorExcerpt) && !checkA.input.prompt.includes(integrationExcerpt), "reviewer gets only its own private excerpt");
+    assert.ok(!checkB.input.prompt.includes(authorExcerpt) && !checkB.input.prompt.includes(reviewerExcerpt) && !checkB.input.prompt.includes(integrationExcerpt), "other reviewer receives no private excerpt");
     assert.equal(checkA.input.mode, "readonly");
     assert.equal(checkB.input.mode, "readonly");
     assert.notEqual(checkA.id, checkB.id);
@@ -186,6 +223,8 @@ it("runs independent authors and review obligations concurrently and gates an ex
     (await take(`核对固定提交 ${dSha}`)).release(`[review_pass] commit: ${dSha}\nVerified dependent diff`);
     const candidate = await waitFor(async () => (await status()).candidate_sha, "Expected combined candidate");
     const integration = await take(`核对固定提交 ${candidate}`);
+    assert.ok(integration.input.prompt.includes(integrationExcerpt));
+    assert.ok(!integration.input.prompt.includes(authorExcerpt) && !integration.input.prompt.includes(reviewerExcerpt), "integration reviewer gets only its own private excerpt");
     await assert.rejects(call("confirm", { expected_sha: candidate }), /必需审核|正在更新/);
     await assert.rejects(call("verify", { expected_sha: base, evidence: "wrong base" }), /候选 SHA|正在更新/);
     integration.release(`[review_pass] commit: ${candidate}\n- @coordinator: evidence status is [blocked] because the reproduction is incomplete`);

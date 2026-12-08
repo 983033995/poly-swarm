@@ -1,3 +1,5 @@
+import type { WorkerInputs } from "../core/worker_inputs.js";
+import type { WorkerAccessSummary } from "./worker_access.js";
 import type { StaffAvatarId } from "./avatars.js";
 export type { StaffAvatarId };
 
@@ -118,6 +120,7 @@ export interface TerminalTakeoverInfo {
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
 export type ErrorKind =
+  | "evidence_missing"
   | "none"
   | "quota_exhausted"
   | "auth_error"
@@ -525,6 +528,7 @@ export interface SwarmPlan {
 }
 
 export interface WorkflowStepDef {
+  worker_inputs?: WorkerInputs;
   expected_company_id?: string;
   expected_vendor_family?: string;
   id: string;
@@ -625,6 +629,7 @@ export interface RepairRecoveryDispatchResult {
 }
 
 export interface WorkerSummary extends WorkerRecord {
+  work_access?: WorkerAccessSummary;
   display_name?: string | null;
   staff_avatar?: StaffAvatarId | null;
   channels: string[];
@@ -779,6 +784,7 @@ export interface ResolvedDispatchPolicy {
 }
 
 export interface WorkerPolicySnapshot {
+  work_access?: WorkerAccessSummary;
   identity_id: string;
   base_role: WorkerRole;
   capability: CapabilityTag;
@@ -1266,6 +1272,7 @@ export type TeamTaskReasonCode =
   | "author_running"
   | "author_queued"
   | "review_not_scheduled"
+  | "task_evidence_missing"
   | "author_retry_required"
   | "closed_without_delivery"
   | "merge_verified";

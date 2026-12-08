@@ -13,7 +13,7 @@ export function requiresExplicitRecoveryRetry(
   latestTurn: RecoveryTurn | null,
 ): boolean {
   if (worker.state !== "error" || !latestTurn || latestTurn.status !== "failed") return false;
-  if (latestTurn.error_kind !== "auth_error" && latestTurn.error_kind !== "quota_exhausted") return false;
+  if (latestTurn.error_kind !== "auth_error" && latestTurn.error_kind !== "quota_exhausted" && latestTurn.error_kind !== "evidence_missing") return false;
   if (latestTurn.backend !== worker.backend) return false;
 
   const assignedCompanyId = worker.company_id ??

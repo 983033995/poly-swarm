@@ -249,6 +249,85 @@ describe("review scheduling & delivery protocol gating", () => {
     assert.doesNotMatch(brief_message.text, /ORIGINAL-REF-EVIDENCE|@all/);
   });
 
+  it("blocks a confident read-only completion when its required search is absent or unscoped", async () => {
+    const repo = await initRepo();
+    const { db, engine } = createTestEngine(path.join(makeTempDir("poly-proof-db-"), "state.db"));
+    engines.push(engine); dbs.push(db);
+    const cases = [
+      {
+        name: "only-read",
+        events: [
+          { kind: "tool_call" as const, title: "read_file", content: "{\"path\":\"app.ts\"}", meta: { callId: "r1" } },
+          { kind: "tool_result" as const, title: "read_file", content: "source", meta: { callId: "r1", status: "completed" } },
+        ],
+        expected: "blocked",
+      },
+      {
+        name: "quoted-grep",
+        events: [
+          { kind: "tool_call" as const, title: "command_execution", content: "echo 'rg -F -e NEEDLE-7f13 app.ts'", meta: { callId: "q1" } },
+          { kind: "tool_result" as const, title: "command_execution", content: "", meta: { callId: "q1", exitCode: 0 } },
+        ],
+        expected: "blocked",
+      },
+      {
+        name: "wrong-scope",
+        events: [
+          { kind: "tool_call" as const, title: "command_execution", content: "rg -F -e NEEDLE-7f13 other.ts", meta: { callId: "w1" } },
+          { kind: "tool_result" as const, title: "command_execution", content: "", meta: { callId: "w1", exitCode: 0 } },
+        ],
+        expected: "blocked",
+      },
+      {
+        name: "actual-search",
+        events: [
+          { kind: "tool_call" as const, title: "command_execution", content: "rg -F -e NEEDLE-7f13 app.ts", meta: { callId: "s1" } },
+          { kind: "tool_result" as const, title: "command_execution", content: "app.ts:1:NEEDLE-7f13", meta: { callId: "s1", exitCode: 0 } },
+        ],
+        expected: "done",
+      },
+    ];
+    installFakeAdapter(engine, "codex", {
+      supportsStrictReadonly: true,
+      execute: async (input) => {
+        const testCase = cases.find((item) => input.prompt.includes("proof-case:" + item.name));
+        assert.ok(testCase);
+        for (const event of testCase.events) input.onEvent(event);
+        return "[done] I checked app.ts and the required search.";
+      },
+    });
+    for (const testCase of cases) {
+      const swarm = await engine.createSwarm({ title: "operation proof " + testCase.name, repo_root: repo });
+      const added = await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "evidence-reader",
+        backend: "codex",
+        role: "researcher",
+        workspace_mode: "inherit",
+        auto_fallback: false,
+        brief: "proof-case:" + testCase.name + " Inspect app.ts; personally search literal NEEDLE-7f13 in app.ts, then report findings.",
+        inputs: {
+          requires: ["text_search"],
+          operation_scope: { text_search: { literal: "NEEDLE-7f13", path: "app.ts" } },
+        },
+      });
+      await waitForCondition(() => {
+        const latest = db.getLatestWorkerTurn(swarm.id, "evidence-reader");
+        return Boolean(latest && latest.status !== "running" &&
+          db.listBlackboardMessages(swarm.id).some((m) => m.sender === "evidence-reader"));
+      });
+      const posted = db.listBlackboardMessages(swarm.id).find((m) => m.sender === "evidence-reader");
+      assert.equal(posted?.tag, testCase.expected, testCase.name);
+      const turn = db.getLatestWorkerTurn(swarm.id, "evidence-reader")!;
+      const proofTrace = db.listTurnEvents(turn.id).find((event) => event.title === "Required Operation Evidence");
+      assert.ok(proofTrace, "a compact evidence summary is persisted for inspection");
+      const summary = JSON.parse(proofTrace!.content) as { missing: string[]; evidenced: string[] };
+      if (testCase.expected === "done") assert.deepEqual(summary.missing, []);
+      else assert.deepEqual(summary.missing, ["text_search"]);
+      assert.ok(added.worker);
+    }
+  });
+
   it("extracts only explicit top-level stable finding IDs", () => {
     assert.deepEqual(
       [...extractStableReviewFindingIds([

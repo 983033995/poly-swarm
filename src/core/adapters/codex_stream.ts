@@ -117,13 +117,27 @@ export function handleCodexStyleJsonLine(
       if (type === "item.started") {
         tracker.toolCallsCount += 1;
         const label = strVal(item.command) ?? strVal(item.tool) ?? itemType;
-        emit({ kind: "tool_call", title: itemType, content: label.slice(0, 2000) });
+        emit({
+          kind: "tool_call",
+          title: itemType,
+          content: label.slice(0, 2000),
+          meta: { callId: strVal(item.id) ?? strVal(item.call_id) ?? undefined },
+        });
       } else {
         const out =
           strVal(item.aggregated_output) ??
           strVal(item.output) ??
           JSON.stringify(item.changes ?? item.result ?? item);
-        emit({ kind: "tool_result", title: itemType, content: out.slice(0, 2000) });
+        emit({
+          kind: "tool_result",
+          title: itemType,
+          content: out.slice(0, 2000),
+          meta: {
+            callId: strVal(item.id) ?? strVal(item.call_id) ?? undefined,
+            status: strVal(item.status) ?? (itemType === "file_change" ? "completed" : undefined),
+            exitCode: typeof item.exit_code === "number" ? item.exit_code : undefined,
+          },
+        });
       }
       return;
     }

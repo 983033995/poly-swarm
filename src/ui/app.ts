@@ -1,3 +1,4 @@
+import { stepMaterialInputs, type StepMaterialDraft } from "./step_materials.js";
 import {
   App,
   applyHostStyleVariables,
@@ -58,7 +59,7 @@ import {
   type TeamWorkflowDefaultsData,
 } from "./views_deliverable_workflow.js";
 import {
-  newDevelopmentPlan, renderDevelopmentPlan,
+  developmentPlanSeatInputs, newDevelopmentPlan, renderDevelopmentPlan,
   type DevelopmentPlanDraft, type DevelopmentPlanReceipt, type DevelopmentReviewPlan,
 } from "./development_plan.js";
 import {
@@ -240,6 +241,7 @@ interface UiState {
   deliverableWorkflowSelectedStep: string | null;
   deliverableWorkflowError: string | null;
   deliverableWorkflowAssignees: Record<string, string>;
+  stepMaterialDrafts: Record<string,StepMaterialDraft>;
   deliverableWorkflowReturnReason: string;
   developmentPlanDraft: DevelopmentPlanDraft | null;
   developmentPlanReceipt: DevelopmentPlanReceipt | null;
@@ -385,6 +387,7 @@ const state: UiState = {
   deliverableWorkflowSelectedStep: null,
   deliverableWorkflowError: null,
   deliverableWorkflowAssignees: {},
+  stepMaterialDrafts: {},
   deliverableWorkflowReturnReason: "",
   developmentPlanDraft: null,
   developmentPlanReceipt: null,
@@ -2380,6 +2383,14 @@ function updateDeliverableDraftInput(target: HTMLElement): boolean {
     : null;
   if (value === null) return false;
   const node = target as HTMLInputElement;
+  if (node.dataset.evidenceStep && node.dataset.evidenceField) {
+    const step = node.dataset.evidenceStep, field = node.dataset.evidenceField;
+    if (isReadOnly() || state.historyBrowsingMode || state.deliverableWorkflowBusy ||
+        !state.deliverableWorkflow?.draft.steps.some(s => s.id === step && s.enabled) ||
+        !["files","personalSearch","literal","repo","commit","path","firstLine","text"].includes(field)) return false;
+    state.stepMaterialDrafts[step] = {...state.stepMaterialDrafts[step], [field]:field === "personalSearch" ? node.checked : value};
+    return false;
+  }
   if (node.dataset.dwfField) {
     const key = node.dataset.dwfField;
     if (key === "title" || key === "objective" || key === "audience") {
@@ -2418,7 +2429,13 @@ function updateDeliverableDraftInput(target: HTMLElement): boolean {
   if (node.dataset.dwfStepStaff) {
     mutateDeliverableDraft((draft) => {
       const step = draft.steps.find((entry) => entry.id === node.dataset.dwfStepStaff);
-      if (step) step.staff_id = value || null;
+      if (step && step.staff_id !== (value || null)) {
+        step.staff_id = value || null;
+        if (state.stepMaterialDrafts[step.id]) {
+          delete state.stepMaterialDrafts[step.id];
+          state.deliverableWorkflowError = tr("负责人已更换，请为新席位重新选择私有材料。", "The assignee changed. Select private materials for the new assignee.");
+        }
+      }
     });
     return true;
   }
@@ -2461,7 +2478,11 @@ async function loadDeliverableWorkflow(): Promise<void> {
   try {
     const data = await callDeliverableWorkflow("get");
     if (state.snapshot?.swarm?.id !== swarmId || requestGeneration !== deliverableWorkflowRequestGeneration) return;
-    if (!state.deliverableWorkflowDirty) state.deliverableWorkflow = data;
+    if (!state.deliverableWorkflowDirty) {
+      if (state.deliverableWorkflow && (state.deliverableWorkflow.revision !== data.revision ||
+        state.deliverableWorkflow.draft.template_id !== data.draft.template_id)) state.stepMaterialDrafts = {};
+      state.deliverableWorkflow = data;
+    }
     else if (state.deliverableWorkflow) {
       state.deliverableWorkflow = { ...state.deliverableWorkflow, templates: data.templates, run: data.run, seats: data.seats };
     }
@@ -2576,11 +2597,15 @@ function developmentPlanPayload(draft: DevelopmentPlanDraft): Record<string, unk
       paths: task.paths.map((item) => item.trim()).filter(Boolean),
       depends_on: [...task.depends_on],
       author_staff_id: task.author_staff_id,
+      ...(developmentPlanSeatInputs(`task:${task.id}`,task.materials,task.inputs_json)
+        ? { inputs: developmentPlanSeatInputs(`task:${task.id}`,task.materials,task.inputs_json) } : {}),
       reviews: task.reviews.map((review) => ({
         id: review.id,
         staff_id: review.staff_id,
         ...(review.scope.trim() ? { scope: review.scope.trim() } : {}),
         required: review.required,
+        ...(developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json)
+          ? { inputs: developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json) } : {}),
       })),
     })),
     integration_reviews: draft.integration_reviews.map((review) => ({
@@ -2588,6 +2613,8 @@ function developmentPlanPayload(draft: DevelopmentPlanDraft): Record<string, unk
       staff_id: review.staff_id,
       ...(review.scope.trim() ? { scope: review.scope.trim() } : {}),
       required: review.required,
+      ...(developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json)
+        ? { inputs: developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json) } : {}),
     })),
   };
 }
@@ -2612,8 +2639,9 @@ function updateDevelopmentPlanDraftInput(input: HTMLInputElement | HTMLTextAreaE
     else if (field === "task-objective") task.objective = String(value);
     else if (field === "task-paths") task.paths = String(value).split("\n").map((line) => line.trim()).filter(Boolean);
     else if (field === "task-author") task.author_staff_id = String(value);
+    else if (field === "task-inputs") task.inputs_json = String(value);
     else if (field === "task-deps") task.depends_on = value as string[];
-  } else if (field === "review-staff" || field === "review-scope" || field === "review-required") {
+  } else if (field === "review-staff" || field === "review-scope" || field === "review-required" || field === "review-inputs") {
     const [kind, taskId, reviewId] = (input.dataset.index ?? "").split(":");
     const reviews = kind === "integration"
       ? next.integration_reviews
@@ -2622,7 +2650,34 @@ function updateDevelopmentPlanDraftInput(input: HTMLInputElement | HTMLTextAreaE
     if (!review) return;
     if (field === "review-staff") review.staff_id = String(value);
     else if (field === "review-scope") review.scope = String(value);
+    else if (field === "review-inputs") review.inputs_json = String(value);
     else review.required = Boolean(value);
+  } else return;
+  state.developmentPlanDraft = next;
+  state.developmentPlanDirty = true;
+  state.developmentPlanPreviewId = null;
+  state.developmentPlanReceipt = null;
+  state.developmentPlanRequestId = crypto.randomUUID();
+  state.developmentPlanError = null;
+  render();
+}
+
+function updateDevelopmentPlanMaterialInput(input: HTMLInputElement | HTMLTextAreaElement): void {
+  const draft = state.developmentPlanDraft;
+  const step = input.dataset.devPlanMaterialStep;
+  const field = input.dataset.devPlanMaterialField as keyof StepMaterialDraft | undefined;
+  if (!draft || !step || !field || isReadOnly() || state.historyBrowsingMode || state.developmentPlanBusy) return;
+  const next = structuredClone(draft);
+  const value = input instanceof HTMLInputElement && input.type === "checkbox" ? input.checked : input.value;
+  if (step.startsWith("task:")) {
+    const task = next.tasks.find(entry => entry.id === step.slice("task:".length));
+    if (!task) return;
+    task.materials = {...task.materials, [field]: value};
+  } else if (step.startsWith("review:")) {
+    const id = step.slice("review:".length);
+    const review = [...next.integration_reviews, ...next.tasks.flatMap(task => task.reviews)].find(entry => entry.id === id);
+    if (!review) return;
+    review.materials = {...review.materials, [field]: value};
   } else return;
   state.developmentPlanDraft = next;
   state.developmentPlanDirty = true;
@@ -2767,6 +2822,7 @@ async function mutateDeliverableWorkflow(
     const payload: Record<string, unknown> = {
       expected_revision: data.revision,
       ...(op === "save_draft" ? { draft: data.draft } : {}),
+      ...(op === "start" && Object.keys(state.stepMaterialDrafts).length ? {step_inputs: stepMaterialInputs(state.stepMaterialDrafts, data.draft.steps.filter(s => s.enabled).map(s => s.id))} : {}),
       ...(op === "start" ? { request_id: deliverableStartRequestId(swarmId ?? "", data.revision, force_new_request === true) } : {}),
       ...(op === "reassign" || op === "return" ? { run_revision: data.run?.revision } : {}),
       ...(op === "return" ? { reason: state.deliverableWorkflowReturnReason.trim() } : {}),
@@ -2781,6 +2837,7 @@ async function mutateDeliverableWorkflow(
       state.deliverableWorkflow = { ...result, draft: state.deliverableWorkflow?.draft ?? result.draft };
       state.deliverableWorkflowDirty = true;
     }
+    if (op === "start") state.stepMaterialDrafts = {};
     if (op === "return") state.deliverableWorkflowReturnReason = "";
     state.deliverableWorkflowError = null;
   } catch (err) {
@@ -3121,6 +3178,7 @@ function renderTaskWorkflow(): string {
     readOnly: isReadOnly() || state.historyBrowsingMode,
     error: state.deliverableWorkflowError,
     pendingAssignees: state.deliverableWorkflowAssignees,
+    privateMaterials: state.stepMaterialDrafts,
     pendingReturnReason: state.deliverableWorkflowReturnReason,
     showRerun: Boolean(state.deliverableWorkflow?.run && state.deliverableWorkflow.run.status !== "running"),
     selectedStepId: state.deliverableWorkflowSelectedStep,
@@ -3809,6 +3867,7 @@ function render(boardJumpSeq?: number): void {
     state.deliverableWorkflowDirty = false;
     state.deliverableWorkflowError = null;
     state.deliverableWorkflowAssignees = {};
+    state.stepMaterialDrafts = {};
     state.deliverableWorkflowReturnReason = "";
     state.deliverableWorkflowContextOpen = false;
     state.deliverableWorkflowSelectedStep = null;
@@ -4813,7 +4872,7 @@ function bindDomEvents(): void {
     input.addEventListener("input", update);
     input.addEventListener("change", update);
   });
-  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-dwf-field], [data-dwf-material-label], [data-dwf-material-content], [data-dwf-acceptance], [data-dwf-step-acceptance], [data-dwf-step-enabled], [data-dwf-step-staff], [data-dwf-run-assignee], [data-dwf-return-reason]").forEach((input) => {
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-evidence-field], [data-dwf-field], [data-dwf-material-label], [data-dwf-material-content], [data-dwf-acceptance], [data-dwf-step-acceptance], [data-dwf-step-enabled], [data-dwf-step-staff], [data-dwf-run-assignee], [data-dwf-return-reason]").forEach((input) => {
     const handle = () => {
       const draftChanged = updateDeliverableDraftInput(input);
       if (input.matches("[data-dwf-return-reason]")) return;
@@ -4832,6 +4891,16 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-dev-plan-field]").forEach((input) => {
     if (input.dataset.devPlanReplacementReview) return;
     const handle = () => updateDevelopmentPlanDraftInput(input);
+    input.addEventListener("input", handle);
+    input.addEventListener("change", handle);
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-dev-plan-material-field]").forEach((input) => {
+    const handle = () => updateDevelopmentPlanMaterialInput(input);
+    input.addEventListener("input", handle);
+    input.addEventListener("change", handle);
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-dev-plan-material-field]").forEach((input) => {
+    const handle = () => updateDevelopmentPlanMaterialInput(input);
     input.addEventListener("input", handle);
     input.addEventListener("change", handle);
   });
@@ -5436,6 +5505,7 @@ function bindDomEvents(): void {
         if (!confirmed) return;
         deliverableWorkflowRequestGeneration += 1;
         state.deliverableWorkflowDirty = false;
+        state.stepMaterialDrafts = {};
         state.deliverableWorkflowError = null;
         await loadDeliverableWorkflow();
         return;

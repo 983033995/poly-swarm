@@ -4,14 +4,26 @@ import { promisify } from "node:util";
 import { execFile, execFileSync } from "node:child_process";
 import { z } from "zod";
 
+import { MATERIAL_GRANTS } from "./worker_materials.js";
+
 const execGitFile = promisify(execFile);
 const relativeFile = z.string().min(1).max(512).refine(p =>
   !/[\\:\x00-\x1f]/.test(p) && p.split("/").every(s => s && s !== "." && s !== ".." && s !== ".git"),
   "Expected a workspace-relative file path");
 export const WORKER_INPUTS = z.strictObject({
+  on_request: MATERIAL_GRANTS.optional().describe("Private read-only material grants for this seat, supplied only when requested. A local directory grant is limited to the specified commit; a source grant contains a preselected external excerpt."),
   required_files: z.array(relativeFile).max(24).optional().describe("Files that must exist in the assigned checkout before launch."),
   requires: z.array(z.enum(["git_read", "workspace_shell", "workspace_write", "directory_list", "text_search"])).max(5).optional()
     .describe("Operations the employee must personally perform; omit git_read when frozen excerpts suffice."),
+  operation_scope: z.strictObject({
+    text_search: z.strictObject({
+      literal: z.string().min(1).max(200),
+      path: relativeFile.optional(),
+    }).optional(),
+    git_read: z.strictObject({
+      commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    }).optional(),
+  }).optional().describe("Optional target constraints for operation proof. Targets only count when the actual successful command/tool parameters include them."),
   lookups: z.array(z.strictObject({
     commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
     directory: z.union([z.literal("."), relativeFile]),
@@ -24,6 +36,19 @@ export const WORKER_INPUTS = z.strictObject({
     first_line: z.number().int().min(1).max(10000000),
     text: z.string().min(1).max(16000).refine(s => s.trim().length > 0 && !s.includes("\0")),
   })).max(12).optional().describe("Selected text at immutable commits, supplied by the coordinator; no external directory is mounted."),
+}).superRefine((v, ctx) => {
+  if (v.operation_scope?.text_search && !v.requires?.includes("text_search")) {
+    ctx.addIssue({ code: "custom", path: ["operation_scope", "text_search"], message: "A text_search scope requires text_search." });
+  }
+  if (v.operation_scope?.git_read && !v.requires?.includes("git_read")) {
+    ctx.addIssue({ code: "custom", path: ["operation_scope", "git_read"], message: "A git_read scope requires git_read." });
+  }
+  if (v.operation_scope?.text_search && !v.requires?.includes("text_search")) {
+    ctx.addIssue({ code: "custom", path: ["operation_scope", "text_search"], message: "A text_search scope requires text_search." });
+  }
+  if (v.operation_scope?.git_read && !v.requires?.includes("git_read")) {
+    ctx.addIssue({ code: "custom", path: ["operation_scope", "git_read"], message: "A git_read scope requires git_read." });
+  }
 }).refine(v => (v.sources ?? []).reduce((n, s) => n + Buffer.byteLength(s.text), 0) <= 24000,
   "Source excerpts exceed 24 KB; narrow the selected ranges");
 export type WorkerInputs = z.infer<typeof WORKER_INPUTS>;

@@ -1,3 +1,4 @@
+import { accessDescription } from "../shared/worker_access.js";
 import {
   registerAppResource,
   registerAppTool,
@@ -728,12 +729,13 @@ export function createPolySwarmMcpServer(
             .map((worker) => `- ${formatWorkerReceiptLabel(worker)} · ${worker.backend} · ${worker.role}`)
             .join("\n")}`
           : baseSummary;
+        const access = snapshot.workers.filter(w => dispatchedWorkers.includes(w.name) && w.work_access).map(w => `@${w.name} · ${accessDescription(w.work_access!)}`);
         const tip = workbenchUrl
           ? codex ? `\n[打开本次工作台](${workbenchUrl})` : `\nLocal workbench: ${workbenchUrl}`
           : snapshot.swarm && !snapshot.ui_focus.workbench_alive
             ? `\nTip: call poly_swarm_open({"swarm_id":"${snapshot.swarm.id}"}) to focus the side workbench on this session, and optionally poly_swarm(action="plan") to record goal/threads.`
             : "";
-        return okJson(`${receipt}${tip}`, {
+        return okJson(`${receipt}${access.length ? "\n" + access.join("\n") : ""}${tip}`, {
           ...(snapshot as unknown as Record<string, unknown>),
           ...(dispatchedWorkers.length > 0 ? { dispatched_workers: dispatchedWorkers } : {}),
           ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
@@ -1681,6 +1683,8 @@ export function createPolySwarmMcpServer(
             steps: z.array(
               z.object({
                 id: z.string(),
+                worker_inputs: WORKER_INPUTS.optional(),
+                staff_id: z.string().optional(),
                 backend: BACKEND_ENUM.optional(),
                 capability: CAPABILITY_ENUM.optional(),
                 model: z.string().optional(),

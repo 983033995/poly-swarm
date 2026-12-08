@@ -1,3 +1,4 @@
+import { accessDescription } from "../shared/worker_access.js";
 import { buildConversationBlocks, coalesceEvents, extractTurnPrompt, formatToolPayload, isMissingReadFileResult, summarizeToolStep, type CoalescedEvent, type ConversationBlock } from "./trace_model.js";
 
 import type {
@@ -1045,7 +1046,8 @@ export const CHAT_EVENT_PAGE_SIZE = 500;
 
 const tr = words;
 
-function turnStatusMeta(status: string): { label: string; cls: string } {
+function turnStatusMeta(status: string, errorKind?: string): { label: string; cls: string } {
+  if (errorKind === "evidence_missing") return {label: tr("待补证","Evidence needed"), cls:"badge-warn"};
   if (status === "completed") return { label: "本轮已结束", cls: "badge-ok" };
   if (status === "running") return { label: "执行中", cls: "badge-info" };
   if (status === "cancelled") return { label: "已取消", cls: "badge-warn" };
@@ -1333,7 +1335,7 @@ function renderChatView(
         ? `<div class="muted">${turn.status === "running" ? "正在等待模型响应..." : "(本轮无可见文本输出)"}</div>`
         : "";
 
-      const st = turnStatusMeta(turn.status);
+      const st = turnStatusMeta(turn.status,turn.error_kind);
 
       return `<div class="chat-turn">
 <div class="chat-prompt-wrap">
@@ -1481,7 +1483,7 @@ ${offset ? `<span>${esc(offset)}</span>` : ""}
 
   return `
     ${turnsBar}
-    ${currentTurn ? `<div class="trace-status ${turnStatusMeta(currentTurn.status).cls}"><strong>${esc(turnStatusMeta(currentTurn.status).label)}</strong><span>${esc(currentTurn.error_message || `${fmtDuration(currentTurn.duration_ms)} · ${currentTurn.tool_calls_count} tools`)}</span></div>` : ""}
+    ${currentTurn ? `<div class="trace-status ${turnStatusMeta(currentTurn.status,currentTurn.error_kind).cls}"><strong>${esc(turnStatusMeta(currentTurn.status,currentTurn.error_kind).label)}</strong><span>${esc(currentTurn.error_message || `${fmtDuration(currentTurn.duration_ms)} · ${currentTurn.tool_calls_count} tools`)}</span></div>` : ""}
     ${rawPromptBox}
     <div class="trace-feed">${eventsHtml}</div>
     ${traceWindowNoticeHtml}
@@ -1524,6 +1526,7 @@ export function renderEmployeeDetail(state: EmployeeDetailState, w: WorkerSummar
     [tr("工位分支", "Seat branch"), w.worktree_branch ?? w.workspace_mode],
     [tr("配置来源", "Policy source"), policyLayerShortLabel(w.policy_source)],
   ];
+  if (w.work_access) metaRows.push([tr("本次分工", "Task access"), accessDescription(w.work_access, getLanguage() === "en")]);
   const liveCounts = diff && diffMode !== "replayed" ? diffCounts(diff) : null;
   const replayCounts = diff?.merged_stat ? statCounts(diff.merged_stat) : null;
   const summary = diffMode === "replayed" ? replayCounts : liveCounts;

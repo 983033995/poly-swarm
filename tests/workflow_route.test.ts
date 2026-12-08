@@ -81,6 +81,12 @@ it("runs readonly research then isolated development on the same team, with prev
   fs.mkdirSync(repo); fs.mkdirSync(plain);
   await runGit(repo, ["init", "-b", "main"]);
   await runGit(repo, ["-c", "user.name=Poly Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "fixture"]);
+  fs.mkdirSync(path.join(repo, "src"));
+  const privateMarker = "WORKFLOW-PRIVATE-EVIDENCE-" + Math.random().toString(36).slice(2);
+  fs.writeFileSync(path.join(repo, "src", "route-evidence.txt"), privateMarker + "\n");
+  await runGit(repo, ["add", "src/route-evidence.txt"]);
+  await runGit(repo, ["-c", "user.name=Poly Test", "-c", "user.email=test@example.invalid", "commit", "-m", "evidence fixture"]);
+  const evidenceCommit = (await runGit(repo, ["rev-parse", "HEAD"])).stdout.trim();
   const db = new PolySwarmDB(path.join(scratch, "data"));
   const registry = new RouteFixtureRegistry();
   const config = loadPolySwarmConfig(path.join(scratch, "backends.json"));
@@ -120,8 +126,20 @@ it("runs readonly research then isolated development on the same team, with prev
         write_evidence: { quote: "直接修复接口", source: "direct_request" },
       }), confidence: "high" }, acceptance: ["Interface test covers the observed behavior."],
     };
-    const pre = await invoke({ ...base, op: "preview" });
+    const unsupported = await invoke({
+      ...base, op: "preview", step_staff: { evidence_scan: "fixture-researcher" },
+      worker_inputs: { steps: { evidence_scan: { requires: ["git_read"] } } },
+    });
+    assert.equal(unsupported.status, "blocked", JSON.stringify(unsupported));
+    assert.equal(db.listTeamSwarms(teamId).length, 1, "an incompatible pinned workflow seat must not create a wave");
+
+    const scopedInputs = { steps: { evidence_scan: { sources: [{
+      repo: "route-fixture", commit: evidenceCommit, path: "src/route-evidence.txt", first_line: 1, text: privateMarker,
+    }] } } };
+    const pre = await invoke({ ...base, op: "preview", worker_inputs: scopedInputs });
     assert.ok("preview_id" in pre, JSON.stringify(pre));
+    assert.ok(JSON.stringify(pre).includes("suppliedExcerpts"), "preview explains the private evidence without returning its contents");
+    assert.ok(!JSON.stringify(pre).includes(privateMarker), "preview receipts never expose private source text");
     assert.equal(pre.workflow_id, "analysis_research");
     assert.equal(registry.probes, 0);
     assert.equal(db.listTeamSwarms(teamId).length, 1);
@@ -137,7 +155,7 @@ it("runs readonly research then isolated development on the same team, with prev
     assert.equal(registry.calls.length, 0);
 
     registry.holdResearch = new Promise<void>(resolve => { release = resolve; });
-    const input = { ...base, op: "start", preview_id: pre.preview_id, request_id: "research-round" };
+    const input = { ...base, op: "start", preview_id: pre.preview_id, request_id: "research-round", worker_inputs: scopedInputs };
     const concurrent = await Promise.all([invoke(input), invoke(input)]);
     const res = concurrent.find(r => r.status === "started");
     assert.ok(res, JSON.stringify(concurrent));
@@ -159,6 +177,9 @@ it("runs readonly research then isolated development on the same team, with prev
     assert.equal(status.run_id, res.run_id, "the chat receipt follows the run that this request started");
     assert.match(status.output ?? "", /limitations/);
     assert.ok(registry.calls.every(call => call.mode === "readonly"));
+    const privatePrompts = registry.calls.filter(call => call.prompt.includes(privateMarker));
+    assert.equal(privatePrompts.length, 1, "private evidence reaches only the assigned evidence_scan step");
+    assert.ok(!JSON.stringify(status).includes(privateMarker), "status and run receipts never echo private source contents");
     await assert.rejects(invoke({ ...statusInput, conversation_id: "other-chat" }), /not found/);
     await assert.rejects(invoke({ ...input, title: "Changed idempotent launch" }), /different launch/);
     await engine.finishSwarm(readId);
@@ -174,8 +195,15 @@ it("runs readonly research then isolated development on the same team, with prev
     assert.equal(db.listTeamSwarms(teamId).length, 2);
     teamWorkflowDefaultAction(engine, { op: "save", team_id: teamId, workflow_id: "reviewed_change", enabled: true, expected_revision: 1 });
     await assert.rejects(invoke(techInput), /Preview the request again/);
+    const stale = await invoke({ ...write, op: "preview" });
+    assert.ok("preview_id" in stale && "workspace_sha" in stale);
+    assert.match(String(stale.workspace_sha), /^[a-f0-9]{40}$/);
+    fs.writeFileSync(path.join(repo, "src", "route-evidence.txt"), privateMarker + "\nupdated-after-preview\n");
+    await runGit(repo, ["add", "src/route-evidence.txt"]);
+    await runGit(repo, ["-c", "user.name=Poly Test", "-c", "user.email=test@example.invalid", "commit", "-m", "move reviewed base"]);
+    await assert.rejects(invoke({ ...techInput, preview_id: stale.preview_id }), /Preview the request again|workspace commit changed/i);
     const fresh = await invoke({ ...write, op: "preview" });
-    assert.ok("preview_id" in fresh);
+    assert.ok("preview_id" in fresh && "workspace_sha" in fresh);
     const tech = await invoke({ ...techInput, preview_id: fresh.preview_id });
     assert.ok("swarm_id" in tech && typeof tech.swarm_id === "string" && tech.status === "started", JSON.stringify(tech));
     assert.equal(db.getSwarm(tech.swarm_id)?.team_id, teamId);

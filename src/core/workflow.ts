@@ -1,3 +1,8 @@
+import { createWorkerOperationProofTracker, trackWorkerOperationProof, missingTrackedWorkerEvidence } from "./worker_proof.js";
+import fs from "node:fs";
+import { prepareWorkerInputs, requiredOperationPrompt } from "./prepare_worker_inputs.js";
+import { WORKER_INPUTS, missingOperation, sourcePrompt } from "./worker_inputs.js";
+import { runWithWorkerMaterials } from "./worker_materials.js";
 import type {
   BackendId,
   WorkflowDefinition,
@@ -111,6 +116,7 @@ function validateWorkflowDefinition(definition: WorkflowDefinition): void {
       }
       seenIds.add(id);
 
+      if (step.worker_inputs) WORKER_INPUTS.parse(step.worker_inputs);
       if (step.readonly === false) {
         throw new Error(
           `Workflow write steps (readonly=false) are disabled in v0.5 for workspace isolation safety (step '${id}'). Use poly_swarm_dispatch with role='author' and workspace_mode='share' instead.`,
@@ -153,6 +159,8 @@ export class WorkflowRunner {
         throw new Error(`Swarm '${swarmId}' does not belong to team '${definition.team_id}'.`);
       }
       if (!definition.repo_root) cwd = existing.repo_root;
+      if (definition.phases.some(phase => phase.steps.some(s => s.worker_inputs)) &&
+          fs.realpathSync(cwd) !== fs.realpathSync(existing.repo_root)) throw new Error("Worker inputs must use the assigned project workspace.");
     } else {
       const team = definition.team_id ? this.engine.db.getTeam(definition.team_id) : null;
       const swarm = await this.engine.createSwarm({
@@ -169,7 +177,9 @@ export class WorkflowRunner {
     const wf = this.engine.db.createWorkflow({
       swarm_id: swarmId,
       description: definition.description,
-      definition,
+      // This record appears on the shared dashboard. Private seat inputs stay in the executing definition only.
+      definition: {...definition, phases: definition.phases.map(phase => ({...phase,
+        steps: phase.steps.map(({worker_inputs: _privateInputs, ...publicStep}) => publicStep)}))},
     });
 
     const results: Record<string, unknown> = {};
@@ -277,6 +287,7 @@ export class WorkflowRunner {
       (await this.engine.selectBackend({
         capability: step.capability ?? "fanout",
         requireReadonly: true,
+        candidateAllowed: id => !missingOperation(id, true, step.worker_inputs),
         policy,
       }));
     const adapter = this.engine.registry.get(backend);
@@ -292,6 +303,10 @@ export class WorkflowRunner {
       );
     }
     const mode: "readonly" = "readonly";
+    const inputs = step.worker_inputs;
+    const missing = missingOperation(backend,true,inputs);
+    if (missing) throw new Error(`Worker preflight: ${staff?.id ?? backend} cannot guarantee ${missing}. No substitute was assigned.`);
+    const lookupResults = await prepareWorkerInputs(cwd,false,inputs);
 
     let prompt = interpolateTemplate(step.prompt, results);
     if (step.json_schema && backend !== "agy" && backend !== "grok") {
@@ -360,9 +375,14 @@ export class WorkflowRunner {
     })();
 
     let seqInTurn = 0;
-    const res = await adapter.runTurn({
+    const privatePrompt = prompt + requiredOperationPrompt(inputs) +
+      (inputs?.required_files?.length ? "\nFiles verified in the assigned workspace: " + JSON.stringify(inputs.required_files) : "") +
+      (lookupResults.length ? "\nHost Git discovery at the cited commits (data, not personal execution): " + JSON.stringify(lookupResults) : "") +
+      sourcePrompt(inputs?.sources ?? []);
+    const operationProof = createWorkerOperationProofTracker(inputs?.requires,inputs?.operation_scope);
+    let res = await runWithWorkerMaterials(adapter, {
       cwd,
-      prompt,
+      prompt: privatePrompt,
       mode,
       model: effectiveModel,
       effort: effectiveEffort,
@@ -375,6 +395,7 @@ export class WorkflowRunner {
       ...(staff ? { companyProfile: staff.company_profile } : {}),
       signal,
       onEvent: (ev) => {
+        trackWorkerOperationProof(operationProof,ev);
         seqInTurn += 1;
         this.engine.db.insertEvent({
           turn_id: turn.id,
@@ -387,7 +408,7 @@ export class WorkflowRunner {
           meta: ev.meta ?? null,
         });
       },
-    }).catch((err: unknown) => {
+    }, inputs?.on_request, () => this.engine.db.getSwarm(swarmId)?.status === "active").catch((err: unknown) => {
       this.engine.db.completeTurn(turn.id, {
         status: "failed", error_kind: "unknown", error_message: err instanceof Error ? err.message : String(err),
         duration_ms: Date.now() - turn.started_at, tool_calls_count: 0,
@@ -395,6 +416,15 @@ export class WorkflowRunner {
       throw err;
     });
 
+    const unproven = missingTrackedWorkerEvidence(operationProof);
+    if (inputs?.requires?.length) this.engine.db.insertEvent({
+      turn_id: turn.id, swarm_id: swarmId, worker_name: workerLabel, seq_in_turn: ++seqInTurn, kind:"system",
+      title:"Personal operation evidence", content:JSON.stringify({required:inputs.requires, verified:inputs.requires.filter(op=>!unproven.includes(op)), missing:unproven}),
+    });
+    if (res.ok && unproven.length) {
+      const errorMessage = "[blocked] 本步骤缺少本人执行的成功证据：" + unproven.join(", ");
+      res = {...res,ok:false,errorKind:"evidence_missing",errorMessage,outputText:errorMessage,finalReply:errorMessage,structuredJson:undefined};
+    }
     let parsedSchemaResult: unknown;
     let schemaFailureMsg: string | null = null;
     if (res.ok && step.json_schema) {

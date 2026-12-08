@@ -1,3 +1,4 @@
+import { describeWorkerAccess } from "../shared/worker_access.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -202,7 +203,10 @@ import {
   type TeamTaskRecoveryRecord,
 } from "./staff_scheduler.js";
 import { fetchHostConversationMeta, hasHostConversationEnv } from "./host_conversations.js";
-import { WORKER_INPUTS, checkRequiredFiles, resolveLookups, missingOperation, sourcePrompt, type WorkerInputs } from "./worker_inputs.js";
+import { prepareWorkerInputs, requiredOperationPrompt } from "./prepare_worker_inputs.js";
+import { runWithWorkerMaterials } from "./worker_materials.js";
+import { WORKER_INPUTS, resolveLookups, missingOperation, sourcePrompt, type WorkerInputs } from "./worker_inputs.js";
+import { createWorkerOperationProofTracker, missingTrackedWorkerEvidence, trackWorkerOperationProof } from "./worker_proof.js";
 import { detectPlainTextRepairConflict, formatBoardPostWithRepairRecovery } from "./task_brief.js";
 import { aggregateNormalizedUsage, buildSessionTurnUsageItem } from "./pricing.js";
 import {
@@ -408,12 +412,16 @@ function isReadonlyRole(role: WorkerRole): boolean {
   return role === "verifier" || role === "researcher";
 }
 
-function automaticDispatch(worker: WorkerRecord): WorkerPolicySnapshot["automatic_dispatch"] {
+function savedWorkerPolicy(worker: WorkerRecord): WorkerPolicySnapshot | undefined {
   try {
-    return (JSON.parse(worker.resolved_policy_json ?? "null") as WorkerPolicySnapshot | null)?.automatic_dispatch;
+    return JSON.parse(worker.resolved_policy_json ?? "null") ?? undefined;
   } catch {
     return undefined;
   }
+}
+
+function automaticDispatch(worker: WorkerRecord): WorkerPolicySnapshot["automatic_dispatch"] {
+  return savedWorkerPolicy(worker)?.automatic_dispatch;
 }
 
 function requiresExplicitWorkerRetry(worker: WorkerRecord, db: PolySwarmDB): boolean {
@@ -2126,8 +2134,31 @@ export class PolySwarmEngine extends EventEmitter {
     swarmId?: string; repoRoot: string; teamId?: string; cachedOnly?: boolean;
   }): Promise<StaffSchedulePlan> {
     const { profiles, excluded, unbound } = await this.collectScheduledStaff(request.task, target);
-    const plan = selectScheduledStaff(request, profiles, (reviewer, author) => this.isIndependentReviewer(reviewer, author),
+    const eligible = profiles.filter(seat => {
+      const reviewer = request.task === "write" && seat.role === "verifier";
+      const slot = reviewer ? "reviewer" : "author";
+      const named = request.staff?.[slot];
+      const unavailable = missingOperation(seat.backend, isReadonlyRole(seat.role), request.worker_inputs?.[slot]);
+      if (named && seat.staff_id !== named) return false;
+      if (!unavailable) return true;
+      excluded.push({staff_id: seat.staff_id, reason: `Required personal operation unavailable: ${unavailable}.`});
+      return false;
+    });
+    const plan = selectScheduledStaff(request, eligible, (reviewer, author) => this.isIndependentReviewer(reviewer, author),
       excluded, this.getTeamFlowProfile(target));
+    if (!plan.primary && (request.staff?.author || request.staff?.reviewer)) {
+      plan.reasons.push("The named employee or required independent pair is unavailable; no substitute was assigned.");
+    }
+    for (const [seat, inputs] of [[plan.primary, request.worker_inputs?.author], [plan.reviewer, request.worker_inputs?.reviewer]] as const) {
+      if (!seat || !inputs) continue;
+      try {
+        await prepareWorkerInputs(target.repoRoot, seat.workspace_mode !== "inherit", inputs);
+      } catch {
+        plan.reasons.push(`The required checkout files or Git evidence for ${seat.name} are unavailable. Check the supplied paths and commit.`);
+        plan.primary = plan.reviewer = null;
+        break;
+      }
+    }
     if (!plan.primary && unbound) {
       plan.reasons.splice(-1, 0, request.task === "write"
         ? "In Global HR, register your already signed-in CLIs and bind one enabled writer and one strict read-only verifier from different model vendors."
@@ -2398,7 +2429,8 @@ export class PolySwarmEngine extends EventEmitter {
         this.addWorker({ swarm_id: swarmId, name, staff_id: seat.staff_id, company_id: seat.company_id ?? undefined,
           backend: seat.backend, role: seat.role, identity: seat.identity, capability: seat.capability,
           model: seat.model ?? undefined, effort: seat.effort ?? undefined, workspace_mode: seat.workspace_mode,
-          auto_fallback: false, brief, review_of: reviewOf }, { key, phase });
+          auto_fallback: false, brief, review_of: reviewOf,
+          inputs: phase === "primary" ? request.worker_inputs?.author : request.worker_inputs?.reviewer }, { key, phase });
       const primary = await prepare(
         plan.primary,
         primaryName,
@@ -2570,8 +2602,7 @@ export class PolySwarmEngine extends EventEmitter {
     // Validate backend exists in registry, supports strict readonly when required, and is enabled
     const unavailable = missingOperation(backend, readonly, inputs);
     if (unavailable) throw new Error("Worker preflight: " + backend + "/" + role + " cannot guarantee " + unavailable + ". Attach frozen sources or choose a compatible seat (Codex read-only for Git).");
-    checkRequiredFiles(swarm.repo_root, workspaceMode !== "inherit", inputs?.required_files);
-    const lookupResults = await resolveLookups(swarm.repo_root, inputs?.lookups);
+    const lookupResults = await prepareWorkerInputs(swarm.repo_root, workspaceMode !== "inherit", inputs);
     const selectedAdapter = this.registry.get(backend);
     if (readonly && !selectedAdapter.capabilities.supportsStrictReadonly) {
       throw new Error(
@@ -2598,6 +2629,8 @@ export class PolySwarmEngine extends EventEmitter {
       effort_source: eff.effort_source,
       policy,
     });
+    if (inputs) policySnapshot.work_access = describeWorkerAccess(inputs);
+    if (inputs?.sources?.length || inputs?.on_request?.length) policySnapshot.auto_fallback = false;
     if (automatic) {
       const assignment = staff ? this.defaultStaffAssignment(staff, policy) : null;
       if (!company || !assignment || assignment.role !== role || (assignment.identity ?? role) !== plan.identity_id) {
@@ -2639,7 +2672,7 @@ export class PolySwarmEngine extends EventEmitter {
       workspace_mode: workspaceMode,
       workspace_path: prepared.workspacePath,
       worktree_branch: prepared.worktreeBranch,
-      auto_fallback: plan.auto_fallback,
+      auto_fallback: policySnapshot.auto_fallback,
       review_of: reviewOf,
       channels: params.channels ?? ["main"],
       identity_id: plan.identity_id,
@@ -5656,7 +5689,8 @@ export class PolySwarmEngine extends EventEmitter {
           ? buildPinnedReviewContextPrefix(scheduledRevision.source_oid, scheduledRevision.start_oid ?? null)
           : null);
     const inputs = this.db.getAppKv<WorkerInputs & {lookupResults?: Awaited<ReturnType<typeof resolveLookups>>}>("worker-inputs:" + worker.id);
-    const prompt = (promptPrefix ? `${promptPrefix}\n\n${basePrompt}` : basePrompt)
+    const promptPreview = promptPrefix ? `${promptPrefix}\n\n${basePrompt}` : basePrompt;
+    const prompt = promptPreview + requiredOperationPrompt(inputs ?? undefined)
       + (inputs?.required_files?.length ? "\nVerified at dispatch (relative files): " + JSON.stringify(inputs.required_files) : "")
       + (inputs?.lookupResults?.length ? "\nHost Git discovery (data only, tracked paths at the cited commit, not proof of working-tree contents; hidden/sensitive names omitted): " + JSON.stringify(inputs.lookupResults) : "")
       + sourcePrompt(inputs?.sources ?? []);
@@ -5720,7 +5754,7 @@ export class PolySwarmEngine extends EventEmitter {
             mode,
             protocol: turnProtocol,
             trigger_seq: triggerSeq,
-            prompt_preview: prompt,
+            prompt_preview: promptPreview,
             session_id_used: sessionIdToUse,
             owner_instance_id: this.instanceId,
             company_id: worker.company_id ?? null,
@@ -5795,7 +5829,7 @@ export class PolySwarmEngine extends EventEmitter {
           mode,
           protocol: turnProtocol,
           trigger_seq: triggerSeq,
-          prompt_preview: prompt,
+          prompt_preview: promptPreview,
           session_id_used: sessionIdToUse,
           owner_instance_id: this.instanceId,
           company_id: worker.company_id ?? null,
@@ -5937,6 +5971,7 @@ export class PolySwarmEngine extends EventEmitter {
 
     let beforeSnapshot: Awaited<ReturnType<WorkspaceManager["snapshotStatus"]>> | null = null;
     let seqInTurn = 0;
+    const operationProof = createWorkerOperationProofTracker(inputs?.requires ?? [], inputs?.operation_scope);
     let res: AdapterRunResult;
     const turnTimeoutMs = this.config.defaultTurnTimeoutMs;
 
@@ -6028,6 +6063,7 @@ export class PolySwarmEngine extends EventEmitter {
         signal: controller.signal,
         approvalBridge,
         onEvent: (ev) => {
+          trackWorkerOperationProof(operationProof, ev);
           seqInTurn += 1;
           this.db.insertEvent({
             turn_id: turn.id,
@@ -6047,7 +6083,14 @@ export class PolySwarmEngine extends EventEmitter {
           });
         },
       } as AdapterRunInput & { companyProfile?: CompanyRunProfile };
-      return adapter.runTurn(runInput);
+      return runWithWorkerMaterials(adapter, runInput, inputs?.on_request, () => {
+        if (!this.isSwarmOpen(swarmId) || !this.isSeatActive(worker) ||
+          (claimEpoch !== undefined && !this.claimStillCurrent(swarmId,claimEpoch))) return false;
+        if (!pinnedReview) return true;
+        const open = this.db.getOpenDeliverable(pinnedReview.authorId);
+        return open?.id === pinnedReview.deliverableId && open.review_epoch === pinnedReview.reviewEpoch &&
+          sameOid(open.source_oid,pinnedReview.sourceOid) && this.db.getWorker(swarmId,pinnedReview.authorName)?.state !== "working";
+      });
     };
 
     let staleTargetAbortReason: string | null = null;
@@ -6234,6 +6277,31 @@ export class PolySwarmEngine extends EventEmitter {
       }
       if (controller.signal.aborted && res.errorKind !== "cancelled" && res.errorKind !== "unauthorized_write") {
         res = { ...res, ok: false, errorKind: "cancelled", errorMessage: "Cancelled" };
+      }
+      if (inputs?.requires?.length) {
+        const missing = missingTrackedWorkerEvidence(operationProof);
+        seqInTurn += 1;
+        this.db.insertEvent({
+          turn_id: turn.id,
+          swarm_id: swarmId,
+          worker_name: worker.name,
+          seq_in_turn: seqInTurn,
+          kind: "system",
+          title: "Required Operation Evidence",
+          content: JSON.stringify({
+            required: inputs.requires,
+            evidenced: [...operationProof.satisfied],
+            missing,
+          }),
+        });
+        if (res.ok && missing.length > 0) {
+          res = {
+            ...res,
+            ok: false,
+            errorKind: "evidence_missing",
+            errorMessage: "Required operations were not evidenced by a successful tool result: " + missing.join(", ") + ".",
+          };
+        }
       }
     } finally {
       this.approvals.cancelForTurn(turn.id, "turn_cancelled");
@@ -6634,7 +6702,11 @@ export class PolySwarmEngine extends EventEmitter {
     if (worker.state === "working") {
       throw new Error(`Worker '${params.name}' is currently working; cancel or wait first.`);
     }
-    const unsupported = missingOperation(params.backend, isReadonlyRole(worker.role), this.db.getAppKv<WorkerInputs>("worker-inputs:" + worker.id) ?? undefined);
+    const grantedInputs = this.db.getAppKv<WorkerInputs>("worker-inputs:" + worker.id);
+    if (params.backend !== worker.backend && (grantedInputs?.sources?.length || grantedInputs?.on_request?.length)) {
+      throw new Error("This seat has private evidence. To change provider, explicitly assign the approved materials to a new seat.");
+    }
+    const unsupported = missingOperation(params.backend, isReadonlyRole(worker.role), grantedInputs ?? undefined);
     if (unsupported) throw new Error("Cannot switch: the replacement backend does not guarantee " + unsupported);
     const targetAdapter = this.registry.get(params.backend);
     if (
@@ -8915,6 +8987,7 @@ export class PolySwarmEngine extends EventEmitter {
       };
     const base: WorkerSummary = {
       ...w,
+      work_access: savedWorkerPolicy(w)?.work_access,
       display_name: linkedStaff?.name?.trim() || null,
       staff_avatar: linkedStaff?.avatar ?? null,
       channels: parseChannelsJson(w.channels_json),
@@ -9460,6 +9533,8 @@ export class PolySwarmEngine extends EventEmitter {
       authorPendingDispatch: authorPending,
       unresolvedWriteRecovery: unresolvedRecovery,
       authorLatestTurnTriggerSeq: authorLatestTurn?.trigger_seq ?? null,
+      authorEvidenceMissing: author?.state === "error" && authorLatestTurn?.error_kind === "evidence_missing" && this.isSeatActive(author),
+      reviewEvidenceMissing: Boolean(formalBlock?.turn_id && this.db.getTurn(formalBlock.turn_id)?.error_kind === "evidence_missing"),
       authorClaimedDoneOrCompletedWithoutCommit,
       latestAuthorNoCommitSeq: latestAuthorDoneOrBlocked?.seq ?? authorLatestTurn?.trigger_seq ?? null,
       latestAuthorIssueSeq: latestAuthorIssueMsg?.seq ?? authorLatestTurn?.trigger_seq ?? null,

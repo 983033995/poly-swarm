@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { PolySwarmEngine, ReadonlyWorkflowStaff } from "./engine.js";
 import { WorkflowRunner } from "./workflow.js";
+import { WORKER_INPUTS, missingOperation, type WorkerInputs } from "./worker_inputs.js";
+import { prepareWorkerInputs } from "./prepare_worker_inputs.js";
 import { inferVendorFamily } from "../shared/vendor_family.js";
 import {
   getBuiltinDeliverableWorkflow,
@@ -34,6 +36,7 @@ export interface BusinessWorkflowStepRun {
   id: string;
   label: string;
   status: BusinessStepStatus;
+  evidence_missing?: boolean;
   staff_id: string | null;
   staff_name: string | null;
   backend: string | null;
@@ -90,6 +93,7 @@ const requestKey = (swarmId: string, requestId: string) =>
   `deliverable_run_request:${swarmId}:${createHash("sha256").update(requestId).digest("hex")}`;
 const draftKey = (swarmId: string) => `deliverable_draft:${swarmId}`;
 const runDraftKey = (swarmId: string, runId: string) => `deliverable_run_draft:${swarmId}:${runId}`;
+const runInputsKey = (swarmId: string, runId: string) => `deliverable_run_inputs:${swarmId}:${runId}`;
 interface RequestReceipt { run_id: string; draft_sha256: string }
 const runners = new WeakMap<PolySwarmEngine, Set<string>>();
 
@@ -157,6 +161,24 @@ function metadataStep(templateId: DeliverableWorkflowId, id: string): BuiltinDel
   return step;
 }
 
+class BusinessEvidenceNeeded extends Error {}
+
+export type BusinessStepInputs = Record<string, WorkerInputs>;
+
+/** Validate private material against this workspace without persisting it in the public draft. */
+export async function prepareBusinessStepInputs(repoRoot: string, draftInput: unknown, raw?: Record<string, WorkerInputs>): Promise<BusinessStepInputs> {
+  const draft = parseDeliverableDraft(draftInput);
+  const enabled = new Set(draft.steps.filter(step => step.enabled).map(step => step.id));
+  const result: BusinessStepInputs = {};
+  for (const [stepId, candidate] of Object.entries(raw ?? {})) {
+    if (!enabled.has(stepId)) throw new BusinessWorkflowConflict("Evidence inputs target disabled or unknown step: " + stepId);
+    const inputs = WORKER_INPUTS.parse(candidate);
+    await prepareWorkerInputs(repoRoot, false, inputs);
+    result[stepId] = inputs;
+  }
+  return result;
+}
+
 export interface DeliverableSeatPlan {
   draft: DeliverableWorkflowConfig | null;
   assignments: Record<string, BusinessWorkflowSeat>;
@@ -164,7 +186,7 @@ export interface DeliverableSeatPlan {
 }
 
 /** Side-effect-free workflow and strict-readonly seat preflight. */
-export function planDeliverableSeats(input: unknown, eligible: readonly BusinessWorkflowSeat[]): DeliverableSeatPlan {
+export function planDeliverableSeats(input: unknown, eligible: readonly BusinessWorkflowSeat[], stepInputs?: BusinessStepInputs): DeliverableSeatPlan {
   let draft: DeliverableWorkflowConfig;
   try {
     draft = parseDeliverableDraft(input);
@@ -187,6 +209,7 @@ export function planDeliverableSeats(input: unknown, eligible: readonly Business
     const meta = metadataStep(draft.template_id, step.id);
     return usable
       .filter((seat) => !step.staff_id || seat.id === step.staff_id)
+      .filter((seat) => !missingOperation(seat.backend, true, stepInputs?.[step.id]))
       .filter((seat) => {
         const candidate = seat;
         if (!supportsDeliverableStepCapability(meta, candidate.capability)) return false;
@@ -238,8 +261,8 @@ export function planDeliverableSeats(input: unknown, eligible: readonly Business
   };
 }
 
-function chooseSeats(engine: PolySwarmEngine, swarmId: string, draft: DeliverableWorkflowConfig): Map<string, BusinessWorkflowSeat> {
-  const plan = planDeliverableSeats(draft, engine.listReadonlyWorkflowStaff(swarmId));
+function chooseSeats(engine: PolySwarmEngine, swarmId: string, draft: DeliverableWorkflowConfig, inputs?: BusinessStepInputs): Map<string, BusinessWorkflowSeat> {
+  const plan = planDeliverableSeats(draft, engine.listReadonlyWorkflowStaff(swarmId), inputs);
   if (plan.errors.length) throw new BusinessWorkflowConflict(plan.errors.join(" "));
   return new Map(Object.entries(plan.assignments));
 }
@@ -250,6 +273,7 @@ function chooseReplacementSeat(
   run: BusinessWorkflowRun,
   targetStepId: string,
   staffId: string | null,
+  inputs?: WorkerInputs,
 ): BusinessWorkflowSeat {
   const target = run.steps.find((step) => step.id === targetStepId);
   if (!target) throw new BusinessWorkflowConflict("Workflow step was not found.");
@@ -269,6 +293,7 @@ function chooseReplacementSeat(
   const conflicts = requiredVendors.map(({ step }) => step!.vendor_family!);
   const candidates = seats
     .filter((seat) => !staffId || seat.id === staffId)
+    .filter((seat) => !missingOperation(seat.backend, true, inputs))
     .filter((seat) => supportsDeliverableStepCapability(configured, seat.capability))
     .filter((seat) => conflicts.every((vendor) => vendor !== seat.vendor_family))
     .sort((a, b) => Number(b.capability === configured.capability) - Number(a.capability === configured.capability) ||
@@ -418,6 +443,7 @@ async function executeOne(
       throw new Error("The selected employee's account or vendor identity changed after this run was configured.");
     }
     const stepMeta = metadataStep(run.template_id, currentStep.id);
+    const stepInputs = engine.db.getAppKv<BusinessStepInputs>(runInputsKey(run.swarm_id, run.id))?.[currentStep.id];
     const independentInputs = run.steps.filter((item) => {
       if (item.id === currentStep.id || item.status !== "completed" || item.stale) return false;
       const otherMeta = metadataStep(run.template_id, item.id);
@@ -446,11 +472,18 @@ async function executeOne(
           expected_vendor_family: currentStep.vendor_family!,
           capability: stepMeta.capability,
           prompt: promptForStep(draft, started, currentStep.id),
+          ...(stepInputs ? { worker_inputs: stepInputs } : {}),
           ...(schemaForStep(run.template_id, currentStep.id) ? { json_schema: schemaForStep(run.template_id, currentStep.id) } : {}),
         }],
       }],
     });
-    if (workflow.status !== "completed") throw new Error(workflow.error || "Step execution failed.");
+    if (workflow.status !== "completed") {
+      // Only the runner's typed outcome is a material block; never trust a worker merely quoting a marker.
+      if (workflow.error?.startsWith(`Workflow step '${currentStep.id}' (${staff.backend}) failed [evidence_missing]:`)) {
+        throw new BusinessEvidenceNeeded(workflow.error);
+      }
+      throw new Error(workflow.error || "Step execution failed.");
+    }
     const result = JSON.parse(workflow.results_json || "{}") as Record<string, unknown>;
     const value = result[currentStep.id];
     if (value === undefined || value === null ||
@@ -518,7 +551,7 @@ async function executeOne(
         ...latest,
         revision: latest.revision + 1,
         steps: latest.steps.map((item) => item.id === step.id
-          ? { ...item, status: optionalBlocked || requiredBlocked ? "blocked" : "completed", stale: false, output, output_history: [...item.output_history, output], vendor_family: actualVendorFamily, actual_model: actualModel }
+          ? { ...item, status: optionalBlocked || requiredBlocked ? "blocked" : "completed", evidence_missing:false, stale: false, output, output_history: [...item.output_history, output], vendor_family: actualVendorFamily, actual_model: actualModel }
           : item),
       };
     });
@@ -533,7 +566,7 @@ async function executeOne(
         status: latest.status,
         ended_at: latest.ended_at,
         error: latest.error,
-        steps: latest.steps.map((item) => item.id === step.id ? { ...item, status: "failed", error: message } : item),
+        steps: latest.steps.map((item) => item.id === step.id ? { ...item, status: error instanceof BusinessEvidenceNeeded ? "blocked" : "failed", evidence_missing:error instanceof BusinessEvidenceNeeded, error: message } : item),
       };
     });
   }
@@ -582,7 +615,7 @@ async function runLoop(engine: PolySwarmEngine, swarmId: string, runId: string):
             }));
             return;
           }
-          const blocked = run.steps.find((step) => workflow.steps.some((meta) => meta.phase === phase.id && meta.id === step.id && meta.required) &&
+          const blocked = run.steps.find((step) => workflow.steps.some((meta) => meta.phase === phase.id && meta.id === step.id && (meta.required || step.evidence_missing)) &&
             step.status === "blocked");
           if (blocked) {
             updateRun(engine, swarmId, runId, (current) => ({
@@ -605,7 +638,7 @@ async function runLoop(engine: PolySwarmEngine, swarmId: string, runId: string):
         }
         run = readRun(engine, swarmId, runId)!;
         if (run.status === "failed" || run.status === "blocked") return;
-        const blocked = run.steps.find((step) => workflow.steps.some((meta) => meta.phase === phase.id && meta.id === step.id && meta.required) &&
+        const blocked = run.steps.find((step) => workflow.steps.some((meta) => meta.phase === phase.id && meta.id === step.id && (meta.required || step.evidence_missing)) &&
           step.status === "blocked");
         if (blocked) {
           updateRun(engine, swarmId, runId, (current) => ({
@@ -674,6 +707,7 @@ export function startBusinessRun(
   input: unknown,
   requestId: string,
   draftRevision: number,
+  rawStepInputs?: Record<string, WorkerInputs>,
 ): BusinessWorkflowRun {
   activeSwarm(engine, swarmId);
   const request = requestId.trim();
@@ -682,7 +716,14 @@ export function startBusinessRun(
   const validation = validateDeliverableWorkflowConfig(draft);
   if (validation.length) throw new Error(validation.join(" "));
   const draftJson = JSON.stringify(draft);
-  const draftSha256 = createHash("sha256").update(draftJson).digest("hex");
+  const enabledSteps = new Set(draft.steps.filter((step) => step.enabled).map((step) => step.id));
+  const stepInputs: BusinessStepInputs = {};
+  for (const [stepId, rawInputs] of Object.entries(rawStepInputs ?? {})) {
+    if (!enabledSteps.has(stepId)) throw new BusinessWorkflowConflict(`Evidence inputs target disabled or unknown step '${stepId}'.`);
+    stepInputs[stepId] = WORKER_INPUTS.parse(rawInputs);
+  }
+  const inputJson = JSON.stringify(stepInputs);
+  const draftSha256 = createHash("sha256").update(Object.keys(stepInputs).length ? draftJson + "\0" + inputJson : draftJson).digest("hex");
   const run = transaction(engine, () => {
     const prior = engine.db.getAppKv<RequestReceipt>(requestKey(swarmId, request));
     if (prior) {
@@ -696,7 +737,7 @@ export function startBusinessRun(
     if (!persisted || persisted.revision !== draftRevision || JSON.stringify(persisted.draft) !== draftJson) {
       throw new BusinessWorkflowConflict("Save the current task configuration before starting this workflow.");
     }
-    const choices = chooseSeats(engine, swarmId, draft);
+    const choices = chooseSeats(engine, swarmId, draft, stepInputs);
     const latestId = engine.db.getAppKv<string>(latestKey(swarmId));
     const latest = latestId ? readRun(engine, swarmId, latestId) : null;
     if (latest?.status === "running") {
@@ -723,6 +764,7 @@ export function startBusinessRun(
     engine.db.setAppKv(requestKey(swarmId, request), { run_id: newRun.id, draft_sha256: draftSha256 } satisfies RequestReceipt);
     saveRun(engine, newRun);
     engine.db.setAppKv(runDraftKey(swarmId, newRun.id), { draft, revision: draftRevision } satisfies PersistedDraft);
+    if (Object.keys(stepInputs).length) engine.db.setAppKv(runInputsKey(swarmId, newRun.id), stepInputs);
     engine.db.setAppKv(latestKey(swarmId), newRun.id);
     return newRun;
   });
@@ -762,7 +804,10 @@ export function reassignBusinessStep(
     if (!persisted || persisted.revision !== run.draft_revision) throw new BusinessWorkflowConflict("The workflow's frozen task configuration is unavailable.");
     const configured = persisted.draft.steps.find((step) => step.id === stepId);
     if (!configured) throw new BusinessWorkflowConflict("Step configuration was not found.");
-    const next = chooseReplacementSeat(engine, swarmId, run, stepId, staffId);
+    const privateInputs = engine.db.getAppKv<BusinessStepInputs>(runInputsKey(swarmId, runId)) ?? {};
+    const stepInputs = privateInputs[stepId];
+    if (stepInputs && staffId !== target.staff_id) throw new BusinessWorkflowConflict("This step has private evidence grants. Keep its assigned employee or restart with fresh, seat-scoped grants.");
+    const next = chooseReplacementSeat(engine, swarmId, run, stepId, staffId, stepInputs);
     return {
       ...run,
       revision: run.revision + 1,

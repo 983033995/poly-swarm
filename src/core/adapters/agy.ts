@@ -314,6 +314,7 @@ export class AgyAdapter extends BaseCliAdapter {
             kind: "tool_call",
             title: toolName,
             content: (typeof params === "string" ? params : JSON.stringify(params)).slice(0, 2000),
+            meta: { callId: strVal(su.tool_call_id) ?? strVal(toolInfo.tool_call_id) ?? undefined },
           });
           return;
         }
@@ -327,6 +328,7 @@ export class AgyAdapter extends BaseCliAdapter {
             kind: "error",
             title: toolName,
             content: errMsg.slice(0, 2000),
+            meta: { callId: strVal(su.tool_call_id) ?? strVal(toolInfo.tool_call_id) ?? undefined },
           });
           return;
         }
@@ -336,6 +338,10 @@ export class AgyAdapter extends BaseCliAdapter {
             kind: "tool_result",
             title: toolName,
             content: (typeof out === "string" ? out : JSON.stringify(out)).slice(0, 2000),
+            meta: {
+              callId: strVal(su.tool_call_id) ?? strVal(toolInfo.tool_call_id) ?? undefined,
+              status: "completed",
+            },
           });
           return;
         }

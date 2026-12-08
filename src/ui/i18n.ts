@@ -388,6 +388,7 @@ const taskCopy: Record<TeamTaskStage | NonNullable<TeamTaskNextActor> | TeamTask
   author_running: ["作者正在处理。", "The author is working."],
   author_queued: ["作者正在排队。", "The author is queued."],
   review_not_scheduled: ["尚未安排审校。", "Review has not been scheduled."],
+  task_evidence_missing: ["待主会话补证：核对本次材料或本人执行结果后再继续。", "Evidence needed: the coordinator must check the material or the assignee’s execution before continuing."],
   author_retry_required: ["请检查作者的执行记录后重试。", "Check the author's run before retrying."],
   closed_without_delivery: ["本轮已结束，未完成交付。", "The wave closed without delivery."],
   merge_verified: ["已核实提交合入。", "Merge verified."],
