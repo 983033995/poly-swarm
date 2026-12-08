@@ -5858,6 +5858,70 @@ describe("review scheduling & delivery protocol gating", () => {
       assert.equal((await engine.mergeWorker(swarm.id, author.name)).ok, false);
       engine.workspace.detectAndRollbackUnauthorizedWrites = origDetect;
 
+      // 4b. AUDIT-SYMLINK-TARGET-CONTENT: untracked symlink to gitignored target blocks formal review without following/deleting,
+      //     while pure readonly researcher still completes cleanly.
+      const symlinkTargetDir = path.join(repo, ".poly-swarm");
+      fs.mkdirSync(symlinkTargetDir, { recursive: true });
+      const symlinkTargetPath = path.join(symlinkTargetDir, "symlink-target.txt");
+      const symlinkPath = path.join(repo, "ignored-link.txt");
+      fs.writeFileSync(symlinkTargetPath, "v1\n", "utf8");
+      fs.symlinkSync(".poly-swarm/symlink-target.txt", symlinkPath);
+      try {
+        const grokCallsBeforeSymlink = grokCap.length;
+        const symlinkBrief = await engine.postMessage({
+          swarm_id: swarm.id,
+          sender: "coordinator",
+          tag: "brief",
+          text: `[brief] @rev symlink-unverified ${c1}`,
+        });
+        await waitForCondition(() => {
+          const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+          return (
+            latest?.trigger_seq === symlinkBrief.message.seq &&
+            db.getWorker(swarm.id, "rev")?.state === "error" &&
+            !db.getPendingDispatch(swarm.id, "rev")
+          );
+        });
+        const turnSymlink = db.getLatestWorkerTurn(swarm.id, "rev")!;
+        assert.equal(turnSymlink.error_kind, "config_error");
+        assert.match(turnSymlink.error_message ?? "", /ignored-link\.txt/);
+        assert.equal(grokCap.length, grokCallsBeforeSymlink);
+        assert.equal(opencodeCap.length, 0);
+        assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+        assert.equal(
+          db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+          false,
+        );
+        assert.equal(fs.lstatSync(symlinkPath).isSymbolicLink(), true);
+        assert.equal(fs.readFileSync(symlinkTargetPath, "utf8"), "v1\n");
+
+        researcherMode = true;
+        const resSymlinkBrief = await engine.postMessage({
+          swarm_id: swarm.id,
+          sender: "coordinator",
+          tag: "brief",
+          text: "[brief] @researcher inspect with symlink present",
+        });
+        await waitForCondition(() => {
+          const latest = db.getLatestWorkerTurn(swarm.id, "researcher");
+          return (
+            latest?.trigger_seq === resSymlinkBrief.message.seq &&
+            db.getWorker(swarm.id, "researcher")?.state === "waiting" &&
+            !db.getPendingDispatch(swarm.id, "researcher")
+          );
+        });
+        const resSymlinkTurn = db.getLatestWorkerTurn(swarm.id, "researcher")!;
+        assert.equal(resSymlinkTurn.status, "completed");
+        assert.equal(resSymlinkTurn.error_kind, "none");
+        assert.equal(fs.lstatSync(symlinkPath).isSymbolicLink(), true);
+        assert.equal(fs.readFileSync(symlinkTargetPath, "utf8"), "v1\n");
+        researcherMode = false;
+      } finally {
+        researcherMode = false;
+        if (fs.existsSync(symlinkPath)) fs.unlinkSync(symlinkPath);
+        if (fs.existsSync(symlinkTargetPath)) fs.unlinkSync(symlinkTargetPath);
+      }
+
       // 5. Legitimate deleted tracked file (' D') does NOT falsely trigger unreadable-snapshot blocking; clean formal review passes.
       fs.unlinkSync(path.join(repo, "app.ts"));
       const cleanDelBrief = await engine.postMessage({

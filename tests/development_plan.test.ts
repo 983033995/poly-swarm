@@ -612,6 +612,34 @@ it("blocks required development-plan reviews on unreadable dirty snapshots and p
     await assert.rejects(call("confirm", { expected_sha: candidate }), /必需审核|正在更新/);
     engine.workspace.detectAndRollbackUnauthorizedWrites = origDetect;
 
+    // 4b. AUDIT-SYMLINK-TARGET-CONTENT on integration required review:
+    //     untracked symlink pointing to gitignored file blocks required review before model invocation and preserves symlink/target.
+    const symlinkTargetPath = path.join(repo, ".fixture-data", "symlink-target.txt");
+    const symlinkPath = path.join(repo, "ignored-link.txt");
+    await fs.writeFile(symlinkTargetPath, "ignored target v1\n");
+    await fs.symlink(".fixture-data/symlink-target.txt", symlinkPath);
+    try {
+      const callsBeforeSymlink = registry.calls.length;
+      await waitFor(async () => {
+        try { return await call("advance", { review_id: "integ-rev" }); }
+        catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+      }, "Expected integration review retry for symlink check");
+      await waitFor(
+        async () => {
+          const rev = (await status()).integration_reviews[0];
+          return rev?.state === "blocked" && rev.attempt === 1 ? rev : undefined;
+        },
+        "Expected integration review attempt 1 to block on unverified symlink",
+      );
+      assert.equal(registry.calls.length, callsBeforeSymlink);
+      await assert.rejects(call("confirm", { expected_sha: candidate }), /必需审核|正在更新/);
+      assert.equal((await fs.lstat(symlinkPath)).isSymbolicLink(), true);
+      assert.equal(await fs.readFile(symlinkTargetPath, "utf8"), "ignored target v1\n");
+    } finally {
+      await fs.rm(symlinkPath, { force: true });
+      await fs.rm(symlinkTargetPath, { force: true });
+    }
+
     // 5. Clean integration review retry passes, verifies, and confirms merge onto main.
     await waitFor(async () => {
       try { return await call("advance", { review_id: "integ-rev" }); }

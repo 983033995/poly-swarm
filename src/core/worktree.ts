@@ -442,9 +442,12 @@ function readSnapshotFile(
   try {
     const stat = fs.lstatSync(absPath);
     if (stat.isSymbolicLink()) {
-      const target = fs.readlinkSync(absPath);
-      const sha256 = crypto.createHash("sha256").update(`symlink\0${target}`).digest("hex");
-      return { state: "hashed", sha256, bytesUsed: 0 };
+      return {
+        state: "unreadable",
+        sha256: null,
+        unreadableReason: "symlink_unverified",
+        bytesUsed: 0,
+      };
     }
     if (!stat.isFile()) {
       return {

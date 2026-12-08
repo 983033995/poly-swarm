@@ -1354,6 +1354,42 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     } finally {
       wm.readSnapshotEntry = legacyOrigRead;
     }
+
+    // 5. AUDIT-SYMLINK-TARGET-CONTENT: untracked symlink to gitignored target is treated as unverifiable without following it.
+    fs.unlinkSync(path.join(repo, "unreadable-untracked.txt"));
+    await runGit(repo, ["checkout", "--", "shared.txt"]);
+    await commitGitignore(repo, ["ignored-target.txt"]);
+    const ignoredTargetPath = path.join(repo, "ignored-target.txt");
+    const ignoredLinkPath = path.join(repo, "ignored-link.txt");
+    fs.writeFileSync(ignoredTargetPath, "target v1\n", "utf8");
+    fs.symlinkSync("ignored-target.txt", ignoredLinkPath);
+    try {
+      const symlinkBefore = await wm.snapshotStatus(repo);
+      assert.equal(symlinkBefore.get("ignored-link.txt")?.xy, "??");
+      assert.equal(symlinkBefore.get("ignored-link.txt")?.state, "unreadable");
+      assert.equal(symlinkBefore.get("ignored-link.txt")?.sha256, null);
+      assert.equal(symlinkBefore.get("ignored-link.txt")?.unreadableReason, "symlink_unverified");
+      assert.deepEqual(symlinkBefore.unreadablePaths, ["ignored-link.txt"]);
+
+      // Mutate only the ignored target while keeping the symlink and git status unchanged.
+      fs.writeFileSync(ignoredTargetPath, "target v2\n", "utf8");
+      const drySymlinkReport = await wm.detectAndRollbackUnauthorizedWrites(repo, symlinkBefore, { dryRun: true });
+      assert.deepEqual(drySymlinkReport.unverifiablePaths, ["ignored-link.txt"]);
+      assert.deepEqual(drySymlinkReport.reverted, []);
+      assert.equal(fs.lstatSync(ignoredLinkPath).isSymbolicLink(), true);
+      assert.equal(fs.readlinkSync(ignoredLinkPath), "ignored-target.txt");
+      assert.equal(fs.readFileSync(ignoredTargetPath, "utf8"), "target v2\n");
+
+      const nonDrySymlinkReport = await wm.detectAndRollbackUnauthorizedWrites(repo, symlinkBefore, { dryRun: false });
+      assert.deepEqual(nonDrySymlinkReport.unverifiablePaths, ["ignored-link.txt"]);
+      assert.deepEqual(nonDrySymlinkReport.reverted, []);
+      assert.equal(fs.lstatSync(ignoredLinkPath).isSymbolicLink(), true);
+      assert.equal(fs.readlinkSync(ignoredLinkPath), "ignored-target.txt");
+      assert.equal(fs.readFileSync(ignoredTargetPath, "utf8"), "target v2\n");
+    } finally {
+      if (fs.existsSync(ignoredLinkPath)) fs.unlinkSync(ignoredLinkPath);
+      if (fs.existsSync(ignoredTargetPath)) fs.unlinkSync(ignoredTargetPath);
+    }
   });
 
   it("cleans real pnpm store files, package dotfiles, jose generate_secret assets, and shared repo node_modules symlinks while keeping outside symlinks and JSON secrets protected", async () => {
