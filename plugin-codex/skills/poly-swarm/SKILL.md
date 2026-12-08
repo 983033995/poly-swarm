@@ -5,6 +5,11 @@ description: Dispatch local Poly Swarm CLI workers from the current Codex chat, 
 
 # Poly Swarm in Codex
 
+**派单前核实输入和工具**：手动派单 `poly_swarm_dispatch.workers[].inputs`（或 `poly_swarm(action="add", inputs=...)`）。需要亲自读指定文件就填 `required_files`（相对被分配的仓库，隔离工位按 HEAD 核查）；需要亲自运行 Git、shell、写入则在 `requires` 填 `git_read`、`workspace_shell`、`workspace_write`。AGY 严格只读不提供 shell，不能用文字授权改变这一点；可保留指定员工，给它提交原文。如果必须亲自执行 Git，选支持的只读工位。禁止只给一个兄弟仓路径或短 SHA 就算完成交接。
+
+**跨仓或历史版本**：主会话在已获准读取的各仓根目录运行 `node <插件目录>/scripts/worker-source.mjs <提交号> <文件> <起始行> <结束行>`（源码检出使用仓库的 `scripts/worker-source.mjs`），先核对敏感内容，仅将必要的 JSON 对象放入目标员工的 `inputs.sources`。不要粘到共享黑板；仅提供仓名、完整 commit、相对路径、起始行及原文，不授予外部目录访问权。员工引用提供的片段只能说明读过这些行。这个入口不代替独立正式审校。自动流程尚不能携带这些材料时改走本聊天的定向派单。
+
+
 ## 新需求先走通用工作流
 
 用户把一项新需求交给 Poly Swarm 时，先调用 `poly_workflow_route(op="preview")`。使用宿主的当前会话和用户指定或当前团队的工作区。传用户原请求和结构化判断，按**最终成果与用户实际授权**选流：要改可运行的软件走 `software_change`；只要排障结论、选型或资料报告走 `research`；业务决策备忘录走 `business_decision`；文章或短视频走对应内容预览。阅读代码、附代码示例本身不授权改仓库。

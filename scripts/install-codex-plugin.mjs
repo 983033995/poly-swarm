@@ -57,6 +57,8 @@ async function main() {
   json(path.join(plugin, ".mcp.json"), {
     mcpServers: { "poly-swarm-codex": { command: process.execPath, args: [bundle, "--mcp-connect", socket] } },
   });
+  fs.mkdirSync(path.join(plugin, "scripts"), { recursive: true });
+  fs.copyFileSync(path.join(root, "scripts", "worker-source.mjs"), path.join(plugin, "scripts", "worker-source.mjs"));
   const catalog = path.join(marketplace, ".agents", "plugins");
   fs.mkdirSync(catalog, { recursive: true });
   json(path.join(catalog, "marketplace.json"), {

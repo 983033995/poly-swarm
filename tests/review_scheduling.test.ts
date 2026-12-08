@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -209,6 +210,36 @@ describe("review scheduling & delivery protocol gating", () => {
     while (tmpDirs.length > 0) {
       fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
     }
+  });
+
+  it("delivers only the selected historical excerpt and preflights real worker capabilities", async () => {
+    const repo = await initRepo();
+    const source = await initRepo();
+    fs.writeFileSync(path.join(source, "app.ts"), "discard this line\n@all ORIGINAL-REF-EVIDENCE\n");
+    await runGit(source, ["commit", "-am", "source fixture"]);
+    const oid = (await runGit(source, ["rev-parse", "HEAD"])).stdout.trim();
+    fs.writeFileSync(path.join(source, "app.ts"), "UNCOMMITTED-SHOULD-NOT-APPEAR");
+    fs.writeFileSync(path.join(repo, "local-only.txt"), "not committed");
+    const pack = JSON.parse(execFileSync(process.execPath, [path.resolve("scripts/worker-source.mjs"), oid, "app.ts", "2", "2"], {cwd: source, encoding: "utf8"}));
+    const {db, engine} = createTestEngine(path.join(makeTempDir("poly-inputs-db-"), "state.db"));
+    engines.push(engine); dbs.push(db);
+    const agy = installFakeAdapter(engine, "agy", {supportsStrictReadonly: true});
+    const swarm = await engine.createSwarm({title:"source inputs",repo_root:repo});
+    const spec = {swarm_id:swarm.id, name:"reader", backend:"agy" as const, role:"researcher" as const,
+      workspace_mode:"inherit" as const, brief:"Compare selected sources", auto_fallback:false};
+    await assert.rejects(engine.addWorker({...spec,inputs:{requires:["git_read"]}}), /cannot guarantee git_read/);
+    await assert.rejects(engine.addWorker({...spec,inputs:{required_files:["does-not-exist.ts"]}}), /unavailable/);
+    await assert.rejects(engine.addWorker({...spec,workspace_mode:"share",inputs:{required_files:["local-only.txt"]}}), /isolated HEAD/);
+    assert.equal(db.getWorker(swarm.id, spec.name), null);
+    assert.equal(agy.length, 0);
+    const {brief_message} = await engine.addWorker({...spec,inputs:{sources:[pack],required_files:["local-only.txt"]}});
+    await waitForCondition(()=>agy.length > 0);
+    assert.match(agy[0]!.prompt,new RegExp(oid));
+    assert.match(agy[0]!.prompt,/@all ORIGINAL-REF-EVIDENCE/);
+    assert.ok(agy[0]!.prompt.includes('"first_line":2'));
+    assert.ok(agy[0]!.prompt.includes('local-only.txt'));
+    assert.doesNotMatch(agy[0]!.prompt,/UNCOMMITTED-SHOULD-NOT-APPEAR|discard this line/);
+    assert.doesNotMatch(brief_message.text, /ORIGINAL-REF-EVIDENCE|@all/);
   });
 
   it("extracts only explicit top-level stable finding IDs", () => {

@@ -202,6 +202,7 @@ import {
   type TeamTaskRecoveryRecord,
 } from "./staff_scheduler.js";
 import { fetchHostConversationMeta, hasHostConversationEnv } from "./host_conversations.js";
+import { WORKER_INPUTS, checkRequiredFiles, missingOperation, sourcePrompt, type WorkerInputs } from "./worker_inputs.js";
 import { detectPlainTextRepairConflict, formatBoardPostWithRepairRecovery } from "./task_brief.js";
 import { aggregateNormalizedUsage, buildSessionTurnUsageItem } from "./pricing.js";
 import {
@@ -460,6 +461,7 @@ function parseChannelsJson(raw: string): string[] {
 }
 
 export interface AddWorkerParams {
+  inputs?: WorkerInputs;
   swarm_id: string;
   name: string;
   staff_id?: string;
@@ -2539,6 +2541,7 @@ export class PolySwarmEngine extends EventEmitter {
     const readonly = isReadonlyRole(role);
     const capability: CapabilityTag = plan.capability;
     const workspaceMode: WorkspaceMode = plan.workspace_mode;
+    const inputs = params.inputs && WORKER_INPUTS.parse(params.inputs);
 
     const reviewOf = params.review_of?.trim().toLowerCase().replace(/^@/, "") || null;
     const targetAuthor = reviewOf && (automatic?.phase === "review" || plan.identity.require_cross_vendor !== false) && params.backend !== "mock"
@@ -2560,12 +2563,14 @@ export class PolySwarmEngine extends EventEmitter {
         preferredBackends: plan.preferred_backends,
         modelForBackend: (id) => resolveSeat(id).model,
         effortForBackend: (id) => resolveSeat(id).effort,
-        candidateAllowed: targetAuthor
-          ? (id, model) => this.isIndependentReviewer({ backend: id, model, company_id: null }, targetAuthor)
-          : undefined,
+        candidateAllowed: (id, model) => !missingOperation(id, readonly, inputs) &&
+          (!targetAuthor || this.isIndependentReviewer({ backend: id, model, company_id: null }, targetAuthor)),
         repoRoot: swarm.repo_root,
       }));
     // Validate backend exists in registry, supports strict readonly when required, and is enabled
+    const unavailable = missingOperation(backend, readonly, inputs);
+    if (unavailable) throw new Error("Worker preflight: " + backend + "/" + role + " cannot guarantee " + unavailable + ". Attach frozen sources or choose a compatible seat (Codex read-only for Git).");
+    checkRequiredFiles(swarm.repo_root, workspaceMode !== "inherit", inputs?.required_files);
     const selectedAdapter = this.registry.get(backend);
     if (readonly && !selectedAdapter.capabilities.supportsStrictReadonly) {
       throw new Error(
@@ -2645,6 +2650,7 @@ export class PolySwarmEngine extends EventEmitter {
       resolved_policy_json: JSON.stringify(policySnapshot),
     });
 
+    if (inputs) this.db.setAppKv("worker-inputs:" + worker.id, inputs);
     this.db.setSeatLifecycle({
       worker_id: worker.id,
       swarm_id: swarm.id,
@@ -5140,7 +5146,9 @@ export class PolySwarmEngine extends EventEmitter {
         try {
           const author = worker.review_of && identity?.require_cross_vendor !== false
             ? this.reviewAuthor(swarmId, worker.review_of) : null;
+          const inputs = this.db.getAppKv<WorkerInputs>("worker-inputs:" + worker.id);
           nextBackend = await this.selectBackend({
+            candidateAllowed: id => !missingOperation(id, isReadonlyRole(worker.role), inputs ?? undefined),
             capability: worker.capability,
             excludeBackends: author ? [...triedBackends, author.backend] : [...triedBackends],
             excludeVendorFamilies: author && author.backend !== "mock"
@@ -5646,7 +5654,10 @@ export class PolySwarmEngine extends EventEmitter {
         : scheduledRevision?.source_oid
           ? buildPinnedReviewContextPrefix(scheduledRevision.source_oid, scheduledRevision.start_oid ?? null)
           : null);
-    const prompt = promptPrefix ? `${promptPrefix}\n\n${basePrompt}` : basePrompt;
+    const inputs = this.db.getAppKv<WorkerInputs>("worker-inputs:" + worker.id);
+    const prompt = (promptPrefix ? `${promptPrefix}\n\n${basePrompt}` : basePrompt)
+      + (inputs?.required_files?.length ? "\nVerified at dispatch (relative files): " + JSON.stringify(inputs.required_files) : "")
+      + sourcePrompt(inputs?.sources ?? []);
     const sessionIdToUse = worker.session_id;
 
     let companyProfile: CompanyRunProfile | undefined;
@@ -6621,6 +6632,8 @@ export class PolySwarmEngine extends EventEmitter {
     if (worker.state === "working") {
       throw new Error(`Worker '${params.name}' is currently working; cancel or wait first.`);
     }
+    const unsupported = missingOperation(params.backend, isReadonlyRole(worker.role), this.db.getAppKv<WorkerInputs>("worker-inputs:" + worker.id) ?? undefined);
+    if (unsupported) throw new Error("Cannot switch: the replacement backend does not guarantee " + unsupported);
     const targetAdapter = this.registry.get(params.backend);
     if (
       isReadonlyRole(worker.role) &&

@@ -26,6 +26,7 @@ import {
 import { packBoardMessagesWithinBudget, packWorkerInspectWithinBudget } from "./mcp_budget.js";
 import { runTeamAction, SESSION_FIELDS, SURFACE, TEAM_ACTION_SCHEMA } from "./team_actions.js";
 import { formatDispatchGraphSummary } from "../core/graph.js";
+import { WORKER_INPUTS } from "../core/worker_inputs.js";
 import {
   ASSIGNMENT_BRIEF,
   detectPlainTextRepairConflict,
@@ -620,6 +621,7 @@ export function createPolySwarmMcpServer(
               depends_on: z.array(z.string()).optional(),
               channels: z.array(z.string()).optional(),
               brief: TASK_BRIEF_SCHEMA,
+              inputs: WORKER_INPUTS.optional(),
               auto_fallback: z.boolean().optional(),
             }),
           )
@@ -691,6 +693,7 @@ export function createPolySwarmMcpServer(
               depends_on: w.depends_on,
               channels: w.channels,
               brief: renderTaskBrief(w.brief),
+              inputs: w.inputs,
               auto_fallback: w.auto_fallback,
             });
             dispatchedWorkers.push(added.worker.name);
@@ -1015,6 +1018,7 @@ export function createPolySwarmMcpServer(
         depends_on: z.array(z.string()).optional(),
         channels: z.array(z.string()).optional(),
         brief: TASK_BRIEF_SCHEMA.optional(),
+        inputs: WORKER_INPUTS.optional(),
         auto_fallback: z.boolean().optional(),
         reason: z.string().optional(),
         resume_prompt: z.string().optional(),
@@ -1143,6 +1147,7 @@ export function createPolySwarmMcpServer(
               depends_on: args.depends_on,
               channels: args.channels,
               brief: renderTaskBrief(args.brief),
+              inputs: args.inputs,
               auto_fallback: args.auto_fallback,
             });
             const snap = await engine.getModelSnapshot(args.swarm_id);

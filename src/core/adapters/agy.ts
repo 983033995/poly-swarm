@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { BackendModelOption } from "../../shared/types.js";
 import type { BackendOverrideConfig } from "../config.js";
@@ -29,19 +30,20 @@ import {
 } from "./models.js";
 
 const HEADLESS_READONLY_INSTRUCTIONS = [
-  "AGY headless read-only: use only the built-in list_dir, grep_search and read_file tools within the assigned workspace, plus evidence supplied in this prompt. External paths and binary media are out of scope.",
+  "AGY headless read-only: use the following only if advertised by this session: list_dir, grep_search and read_file within the assigned workspace, plus evidence supplied in this prompt. External paths and binary media are out of scope.",
   "Do not use run_command, shell commands, or any tool that requests approval, even for reading, listing, searching, Git, or tests. This session cannot request approval.",
   "If a tool is denied, leave that action and its target alone; do not retry via another tool or wrapper. Report findings from permitted evidence, or report [blocked] with what is missing if you cannot answer.",
-  "Locate before reading: start with the verified path list, list_dir, or grep_search. Read files whose exact paths were observed or supplied. If a file does not exist, locate its real name with list_dir or grep_search before another read; never try a series of guessed filenames. Skip absent optional files and report a missing required input rather than guessing.",
+  "Locate before reading: start with the verified path list, list_dir, or grep_search. Read files whose exact paths were observed or supplied. If a file does not exist, locate its real name with list_dir or grep_search before another read; never try a series of guessed filenames. If directory/search tools are absent, use the verified paths and supplied excerpts directly. A partial list is not proof of absence. Skip absent optional files and report a missing required input rather than guessing.",
 ].join("\n");
 
 /** Small path-only hint from the actual turn directory, including uncommitted files. */
 function readonlyWorkspacePaths(cwd: string): string {
   let root: string;
   try { root = fs.realpathSync(cwd); } catch { return ""; }
+  if (root === os.homedir() || root === path.parse(root).root) return "";
   const candidates = ["", "src", "app", "lib", "tests", "test", "docs", "config", "configs"];
   const names: string[] = [];
-  let nested = 0;
+  const seen = new Set(candidates);
   for (const relative of candidates) {
     const absolute = path.join(root, relative);
     try {
@@ -50,20 +52,20 @@ function readonlyWorkspacePaths(cwd: string): string {
       const dir = fs.opendirSync(absolute);
       const entries: string[] = [];
       try {
-        for (let i = 0; i < 60 && entries.length < 12; i++) {
+        for (let i = 0; i < 80; i++) {
           const entry = dir.readSync();
           if (!entry) break;
           const name = entry.name;
           if (!/^[\p{L}\p{N}][\p{L}\p{N} ._@-]{0,79}$/u.test(name)) continue;
           if (/(?:^|[ ._@-])(?:secrets?|tokens?|credentials?|private[-_]?keys?)(?:$|[ ._@-])/i.test(name)) continue;
           const child = path.posix.join(relative, name);
-          if (entry.isFile() &&
+          if (entry.isFile() && entries.length < 12 &&
               /\.(?:md|txt|py|ts|tsx|js|jsx|mjs|cjs|go|rs|rb|java|swift|yaml|yml|toml|json|sql|sh|vue|svelte|css|html)$/i.test(name)) {
             entries.push(child);
-          } else if (entry.isDirectory() && /^(?:src|app|lib)$/.test(relative) &&
-              !/^(?:node_modules|vendor|dist|build)$/i.test(name) && nested < 4) {
+          } else if (entry.isDirectory() && !seen.has(child) && candidates.length < 48 &&
+              child.split("/").length <= 3 && !/^(?:node_modules|vendor|dist(?:-tests)?|build|out|target|coverage|cache|runtime)$/i.test(name)) {
             candidates.push(child);
-            nested += 1;
+            seen.add(child);
           }
         }
       } finally { dir.closeSync(); }
@@ -206,11 +208,16 @@ export class AgyAdapter extends BaseCliAdapter {
       const initModel = strVal(initObj.model) ?? strVal(obj.model);
       if (initModel) tracker.actualModel = initModel;
       const toolCount = Array.isArray(initObj.tools) ? initObj.tools.length : 0;
+      const advertised = Array.isArray(initObj.tools) ? initObj.tools.flatMap((t: unknown) => {
+        if (typeof t === "string") return [t];
+        return t && typeof t === "object" && "name" in t && typeof t.name === "string" ? [t.name] : [];
+      }) : [];
+      const readTools = ["list_dir", "grep_search", "read_file"].filter(name => advertised.includes(name));
       const cwd = strVal(initObj.cwd);
       emit({
         kind: "system",
         title: "init",
-        content: [cwd ? `cwd=${cwd}` : "", toolCount ? `tools=${toolCount}` : ""]
+        content: [cwd ? `cwd=${cwd}` : "", toolCount ? `tools=${toolCount}` : "", advertised.length ? `advertised_read_tools=${readTools.join(",") || "none"}` : ""]
           .filter(Boolean)
           .join(" ") || "initialized",
       });

@@ -153,6 +153,8 @@ echo '{"models":[{"id":"custom-trae","display_name":"TRAE Custom"}]}'
   it("grounds an AGY read-only launch in verified workspace paths without opening file contents", async () => {
     const dir = makeTempDir("poly-agy-workspace-paths-");
     const outside = makeTempDir("poly-agy-external-");
+    fs.mkdirSync(path.join(dir, "desktop", "native"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "desktop", "native", "cloud.mjs"), "export default 1");
     fs.mkdirSync(path.join(dir, "src", "fixture"), { recursive: true });
     fs.mkdirSync(path.join(dir, "tests"));
     fs.writeFileSync(path.join(dir, "README.md"), "private content not needed for path hints");
@@ -173,6 +175,7 @@ const instructions = args[args.indexOf("-p") + 1];
 assert.equal(args[args.indexOf("--mode") + 1], "plan");
 assert.ok(!args.includes("--dangerously-skip-permissions"));
 assert.match(instructions, /Locate before reading/);
+assert.ok(instructions.includes("desktop/native/cloud.mjs"));
 assert.match(instructions, /"README.md"/);
 assert.match(instructions, /"tests\\/test_media_pipeline.py"/);
 assert.doesNotMatch(instructions, /note-outside|api-token|api_credentials|private-data|private content|playout\\.py/);
