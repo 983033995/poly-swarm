@@ -167,6 +167,41 @@ describe("Lifecycle engine: review_of wake, finish/GC, merge ledger, diff replay
     }
   });
 
+  it("recycles a merged seat when the swarm runs from a linked worktree", async () => {
+    const repo = await initTempRepo();
+    const outer = makeTempDir("poly-lifecycle-linked-");
+    await runGit(repo, ["worktree", "add", "-b", "feature", outer, "main"]);
+    const db = new PolySwarmDB(makeTempDir("poly-lifecycle-linked-db-"));
+    const wm = new WorkspaceManager();
+    const config = { ...loadPolySwarmConfig("/nonexistent-path"), requireIndependentReviewForMerge: false };
+    const engine = new PolySwarmEngine({ db, config, workspace: wm });
+    try {
+      const swarm = await engine.createSwarm({ title: "finish from linked worktree", repo_root: outer });
+      const work = await wm.prepareWorkspace(swarm.repo_root, swarm.id, "dev", "share");
+      db.addWorker({
+        swarm_id: swarm.id, name: "dev", role: "author", capability: "author", backend: "mock",
+        workspace_mode: "share", workspace_path: work.workspacePath, worktree_branch: work.worktreeBranch,
+      });
+      fs.writeFileSync(path.join(work.workspacePath, "feature.ts"), "export const feature = 1;\n", "utf8");
+      const merge = await engine.mergeWorker(swarm.id, "dev");
+      assert.equal(merge.ok, true, merge.message);
+
+      await engine.finishSwarm(swarm.id);
+
+      const finished = db.getSwarm(swarm.id)!;
+      assert.equal(finished.closing_state, "closed");
+      assert.equal(finished.gc_status, "clean", finished.gc_pending_json ?? undefined);
+      assert.equal(fs.existsSync(work.workspacePath), false);
+      const { stdout: ref } = await runGit(repo, ["branch", "--list", work.worktreeBranch!]);
+      assert.equal(ref.trim(), "", "GC also removes the unchanged seat branch");
+      assert.equal(await wm.getCurrentBranch(outer), "feature");
+      assert.equal(fs.readFileSync(path.join(outer, "feature.ts"), "utf8"), "export const feature = 1;\n");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   it("rechecks isolated writes after cancellation before committing finish", async () => {
     const repo = await initTempRepo();
     const db = new PolySwarmDB(makeTempDir("poly-lifecycle-drain-"));

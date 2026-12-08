@@ -483,10 +483,33 @@ export class WorkspaceManager {
     );
   }
 
+  private async getGitCommonDir(dir: string): Promise<string> {
+    const realDir = fs.realpathSync(dir);
+    const { stdout } = await runGit(realDir, ["rev-parse", "--git-common-dir"]);
+    const commonDir = stdout.trim();
+    if (!commonDir) throw new Error(`Cannot resolve Git common dir for '${dir}'.`);
+    return fs.realpathSync(path.resolve(realDir, commonDir));
+  }
+
+  private async sharesGitCommonDir(repoRoot: string, workspacePath: string): Promise<boolean> {
+    try {
+      // A linked checkout has a .git pointer file, not the shared Git directory.
+      const [repoCommon, workspaceCommon, workspaceRoot] = await Promise.all([
+        this.getGitCommonDir(repoRoot),
+        this.getGitCommonDir(workspacePath),
+        this.getRepoRoot(workspacePath),
+      ]);
+      // Git can discover the parent repo from a plain subdirectory. A seat must itself be a checkout.
+      return workspaceRoot !== null && fs.realpathSync(workspaceRoot) === fs.realpathSync(workspacePath) &&
+        workspaceCommon === repoCommon;
+    } catch {
+      return false;
+    }
+  }
+
   private async ensurePolySwarmExcluded(repoRoot: string): Promise<void> {
     try {
-      const { stdout } = await runGit(repoRoot, ["rev-parse", "--git-common-dir"]);
-      const commonDir = path.resolve(repoRoot, stdout.trim());
+      const commonDir = await this.getGitCommonDir(repoRoot);
       const excludeFile = path.join(commonDir, "info", "exclude");
       fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
       const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, "utf8") : "";
@@ -1150,19 +1173,7 @@ export class WorkspaceManager {
       return blank;
     }
 
-    let commonDirMatchesRepo = false;
-    try {
-      const { stdout } = await runGit(workspacePath, ["rev-parse", "--git-common-dir"]);
-      const commonDir = path.resolve(workspacePath, stdout.trim());
-      const expectedCommon = path.resolve(repoRoot, ".git");
-      try {
-        commonDirMatchesRepo = fs.realpathSync(commonDir) === fs.realpathSync(expectedCommon);
-      } catch {
-        commonDirMatchesRepo = commonDir === expectedCommon;
-      }
-    } catch {
-      commonDirMatchesRepo = false;
-    }
+    const commonDirMatchesRepo = await this.sharesGitCommonDir(repoRoot, workspacePath);
 
     const branch = await this.getCurrentBranch(workspacePath);
     const head = await runGit(workspacePath, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(
@@ -1720,22 +1731,10 @@ export class WorkspaceManager {
           `Refusing to reuse '${resolvedTarget}': the existing directory is not a Git repository.`,
         );
       }
-      if (params.mode === "share") {
-        const { stdout } = await runGit(resolvedTarget, ["rev-parse", "--git-common-dir"]);
-        const commonDir = path.resolve(resolvedTarget, stdout.trim());
-        const expectedCommon = path.resolve(repoRoot, ".git");
-        const sameRepo = (() => {
-          try {
-            return fs.realpathSync(commonDir) === fs.realpathSync(expectedCommon);
-          } catch {
-            return commonDir === expectedCommon;
-          }
-        })();
-        if (!sameRepo) {
-          throw new Error(
-            `Refusing to reuse '${resolvedTarget}': it belongs to a different repository.`,
-          );
-        }
+      if (params.mode === "share" && !(await this.sharesGitCommonDir(repoRoot, resolvedTarget))) {
+        throw new Error(
+          `Refusing to reuse '${resolvedTarget}': it belongs to a different repository.`,
+        );
       }
       const current = await this.getCurrentBranch(resolvedTarget);
       if (current !== branchName) {
