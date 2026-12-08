@@ -364,6 +364,12 @@ if (prompt === "recover" || prompt === "resume-recover") {
     assert.ok(grokFreshArgs.includes("dontAsk") && grokFreshArgs.includes("Write"));
     assert.ok(!grokFreshArgs.includes("--allow"));
 
+    const grokReviewArgs = new GrokAdapter().buildCommand({ ...baseInput, formalReview: true }).args;
+    assert.ok(grokReviewArgs.includes("--no-memory") && grokReviewArgs.includes("--disable-web-search"));
+    assert.ok(grokReviewArgs.includes("dontAsk") && grokReviewArgs.includes("read-only"));
+    assert.ok(!grokReviewArgs.includes("--allow") && !grokReviewArgs.includes("bypassPermissions"));
+    assert.ok(!grokArgs.includes("--no-memory"));
+
     const grokWriteArgs = new GrokAdapter().buildCommand({ ...baseInput, mode: "write" }).args;
     assert.ok(grokWriteArgs.includes("--permission-mode") && grokWriteArgs.includes("bypassPermissions"));
     assert.ok(!grokWriteArgs.includes("dontAsk"));
