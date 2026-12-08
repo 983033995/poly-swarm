@@ -17,8 +17,9 @@ description: Orchestrate multiple external CLI coding agents (agy, cursor, grok,
 
 **派单前核实输入和工具**：手动派单 `poly_swarm_dispatch.workers[].inputs`（或 `poly_swarm(action="add", inputs=...)`）。需要亲自读指定文件就填 `required_files`（相对被分配的仓库，隔离工位按 HEAD 核查）；需要亲自运行 Git、shell、写入则在 `requires` 填 `git_read`、`workspace_shell`、`workspace_write`。AGY 严格只读不提供 shell，不能用文字授权改变这一点；可保留指定员工，给它提交原文。如果必须亲自执行 Git，选支持的只读工位。禁止只给一个兄弟仓路径或短 SHA 就算完成交接。
 
-**跨仓或历史版本**：主会话在已获准读取的各仓根目录运行 `node <插件目录>/scripts/worker-source.mjs <提交号> <文件> <起始行> <结束行>`（源码检出使用仓库的 `scripts/worker-source.mjs`），先核对敏感内容，仅将必要的 JSON 对象放入目标员工的 `inputs.sources`。不要粘到共享黑板；仅提供仓名、完整 commit、相对路径、起始行及原文，不授予外部目录访问权。员工引用提供的片段只能说明读过这些行。这个入口不代替独立正式审校。自动流程尚不能携带这些材料时改走本聊天的定向派单。
+**目录与检索**：需要定位未知文件时，可以在 `inputs.lookups` 提供 `{commit: 完整提交, directory: "src"}` 来列直接子项，加 `contains: "关键字"` 则返回该子树内包含字面量的文本文件。结果由宿主 Git 查出，仅投递给该工位，返回最多 32 条并标明截断；不含未提交文件、隐藏及敏感命名路径。若必须由员工亲自进行交互式搜索，声明 `requires: ["directory_list","text_search"]` 并选 Codex 只读席位，不把 AGY 的启动工具列表当作该模型能实际调用的证明。
 
+**跨仓或历史版本**：主会话在已获准读取的各仓根目录运行 `node <插件目录>/scripts/worker-source.mjs <提交号> <文件> <起始行> <结束行>`（源码检出使用仓库的 `scripts/worker-source.mjs`），先核对敏感内容，仅将必要的 JSON 对象放入目标员工的 `inputs.sources`。不要粘到共享黑板；仅提供仓名、完整 commit、相对路径、起始行及原文，不授予外部目录访问权。员工引用提供的片段只能说明读过这些行。这个入口不代替独立正式审校。自动流程尚不能携带这些材料时改走本聊天的定向派单。
 
 ## 新需求先走通用工作流
 

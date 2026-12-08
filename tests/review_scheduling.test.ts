@@ -232,10 +232,17 @@ describe("review scheduling & delivery protocol gating", () => {
     await assert.rejects(engine.addWorker({...spec,workspace_mode:"share",inputs:{required_files:["local-only.txt"]}}), /isolated HEAD/);
     assert.equal(db.getWorker(swarm.id, spec.name), null);
     assert.equal(agy.length, 0);
-    const {brief_message} = await engine.addWorker({...spec,inputs:{sources:[pack],required_files:["local-only.txt"]}});
+    const localSha = (await runGit(repo, ["rev-parse","HEAD"])).stdout.trim();
+    const lookups = [{commit:localSha, directory:"."},{commit:localSha, directory:".",contains:"export const v"},
+      {commit:localSha, directory:".",contains:"not committed"}];
+    await assert.rejects(engine.addWorker({...spec,inputs:{lookups:[{commit:localSha,directory:"../outside"}]}}));
+    assert.equal(db.getWorker(swarm.id,spec.name),null);
+    const {brief_message} = await engine.addWorker({...spec,inputs:{sources:[pack],required_files:["local-only.txt"],lookups}});
     await waitForCondition(()=>agy.length > 0);
     assert.match(agy[0]!.prompt,new RegExp(oid));
     assert.match(agy[0]!.prompt,/@all ORIGINAL-REF-EVIDENCE/);
+    const records = JSON.parse(agy[0]!.prompt.split("hidden/sensitive names omitted): ")[1]!.split("\n")[0]!);
+    assert.deepEqual(records.map((r:{paths:string[]}) => r.paths), [["app.ts"],["app.ts"],[]]);
     assert.ok(agy[0]!.prompt.includes('"first_line":2'));
     assert.ok(agy[0]!.prompt.includes('local-only.txt'));
     assert.doesNotMatch(agy[0]!.prompt,/UNCOMMITTED-SHOULD-NOT-APPEAR|discard this line/);

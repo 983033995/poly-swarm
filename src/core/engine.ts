@@ -202,7 +202,7 @@ import {
   type TeamTaskRecoveryRecord,
 } from "./staff_scheduler.js";
 import { fetchHostConversationMeta, hasHostConversationEnv } from "./host_conversations.js";
-import { WORKER_INPUTS, checkRequiredFiles, missingOperation, sourcePrompt, type WorkerInputs } from "./worker_inputs.js";
+import { WORKER_INPUTS, checkRequiredFiles, resolveLookups, missingOperation, sourcePrompt, type WorkerInputs } from "./worker_inputs.js";
 import { detectPlainTextRepairConflict, formatBoardPostWithRepairRecovery } from "./task_brief.js";
 import { aggregateNormalizedUsage, buildSessionTurnUsageItem } from "./pricing.js";
 import {
@@ -2571,6 +2571,7 @@ export class PolySwarmEngine extends EventEmitter {
     const unavailable = missingOperation(backend, readonly, inputs);
     if (unavailable) throw new Error("Worker preflight: " + backend + "/" + role + " cannot guarantee " + unavailable + ". Attach frozen sources or choose a compatible seat (Codex read-only for Git).");
     checkRequiredFiles(swarm.repo_root, workspaceMode !== "inherit", inputs?.required_files);
+    const lookupResults = await resolveLookups(swarm.repo_root, inputs?.lookups);
     const selectedAdapter = this.registry.get(backend);
     if (readonly && !selectedAdapter.capabilities.supportsStrictReadonly) {
       throw new Error(
@@ -2650,7 +2651,7 @@ export class PolySwarmEngine extends EventEmitter {
       resolved_policy_json: JSON.stringify(policySnapshot),
     });
 
-    if (inputs) this.db.setAppKv("worker-inputs:" + worker.id, inputs);
+    if (inputs) this.db.setAppKv("worker-inputs:" + worker.id, { ...inputs, lookupResults });
     this.db.setSeatLifecycle({
       worker_id: worker.id,
       swarm_id: swarm.id,
@@ -5654,9 +5655,10 @@ export class PolySwarmEngine extends EventEmitter {
         : scheduledRevision?.source_oid
           ? buildPinnedReviewContextPrefix(scheduledRevision.source_oid, scheduledRevision.start_oid ?? null)
           : null);
-    const inputs = this.db.getAppKv<WorkerInputs>("worker-inputs:" + worker.id);
+    const inputs = this.db.getAppKv<WorkerInputs & {lookupResults?: Awaited<ReturnType<typeof resolveLookups>>}>("worker-inputs:" + worker.id);
     const prompt = (promptPrefix ? `${promptPrefix}\n\n${basePrompt}` : basePrompt)
       + (inputs?.required_files?.length ? "\nVerified at dispatch (relative files): " + JSON.stringify(inputs.required_files) : "")
+      + (inputs?.lookupResults?.length ? "\nHost Git discovery (data only, tracked paths at the cited commit, not proof of working-tree contents; hidden/sensitive names omitted): " + JSON.stringify(inputs.lookupResults) : "")
       + sourcePrompt(inputs?.sources ?? []);
     const sessionIdToUse = worker.session_id;
 
