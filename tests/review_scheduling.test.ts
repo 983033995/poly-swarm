@@ -5077,4 +5077,875 @@ describe("review scheduling & delivery protocol gating", () => {
     );
     assert.equal(getRepeatedFindingRepairGate(db, swarm.id, author.name)?.previous_oid, c6);
   });
+
+  it("blocks ordinary manual formal reviews on shared checkout drift, concurrent writers, and audit errors without auto-fallback while keeping researcher behavior intact", async () => {
+    const repo = await initRepo();
+    const dbDir = makeTempDir("poly-rev-manual-drift-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        agy: { enabled: false },
+        "claude-code": { enabled: false },
+        cursor: { enabled: false },
+        qoder: { enabled: false },
+        codebuddy: { enabled: false },
+        trae: { enabled: false },
+        codex: { enabled: true, defaultModel: "gpt-6.2-sol" },
+        grok: { enabled: true, defaultModel: undefined },
+        opencode: { enabled: true, defaultModel: "claude-sonnet-4" },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    const codexCap = installFakeAdapter(engine, "codex", { actualModel: "gpt-6.2-sol" });
+    const opencodeCap = installFakeAdapter(engine, "opencode", { actualModel: "claude-sonnet-4" });
+    let grokGate = createDeferred<void>();
+    let grokStarted = createDeferred<void>();
+    let grokMode: "hold_pass" | "clean_pass" = "hold_pass";
+    const grokCap = installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        if (grokMode === "hold_pass") {
+          grokStarted.resolve();
+          await grokGate.promise;
+        }
+        return `[review_pass] commit: ${sha}\nInspected submitted commit.`;
+      },
+    });
+    await engine.refreshBackends(true);
+
+    const swarm = await engine.createSwarm({ repo_root: repo, title: "Manual Formal Drift Guard" });
+    await engine.updateDispatchPolicy({
+      scope: "session",
+      swarm_id: swarm.id,
+      patch: { backends: { grok: { defaultModel: null } } },
+    });
+
+    const { worker: author } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "dev",
+      backend: "codex",
+      model: "gpt-6.2-sol",
+      role: "author",
+      workspace_mode: "share",
+      brief: "Implement feature",
+    });
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    const { worker: rev } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev",
+      backend: "grok",
+      role: "verifier",
+      workspace_mode: "inherit",
+      review_of: author.name,
+      auto_fallback: true,
+      brief: "Stand by for formal review.",
+    });
+    assert.equal(rev.model, null);
+    assert.equal(rev.auto_fallback, 1);
+
+    const c1 = await commitInAuthor(author, "feature.ts", "export const v = 1;\n", "feature c1");
+
+    // 1. Concurrent user edit in shared repo_root during first-round manual formal review.
+    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    await grokStarted.promise;
+    fs.writeFileSync(path.join(repo, "app.ts"), "user concurrent edit\n", "utf8");
+    fs.writeFileSync(path.join(repo, "user-scratch.txt"), "keep user file\n", "utf8");
+    grokGate.resolve();
+
+    await waitForCondition(
+      () => db.getWorker(swarm.id, "rev")?.state === "error" && !db.getPendingDispatch(swarm.id, "rev"),
+    );
+    const turn1 = db.getLatestWorkerTurn(swarm.id, "rev")!;
+    assert.equal(turn1.status, "failed");
+    assert.equal(turn1.error_kind, "config_error");
+    assert.notEqual(turn1.error_kind, "unauthorized_write");
+    assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+    assert.equal(opencodeCap.length, 0);
+    assert.equal(db.listWorkerSwitchEdges(swarm.id, 50).length, 0);
+    assert.equal(
+      db.listTurnEvents(turn1.id).some((ev) => ev.title === "Concurrent Workspace Edits Observed (Preserved)"),
+      true,
+    );
+    assert.equal(fs.readFileSync(path.join(repo, "app.ts"), "utf8"), "user concurrent edit\n");
+    assert.equal(fs.readFileSync(path.join(repo, "user-scratch.txt"), "utf8"), "keep user file\n");
+    assert.equal(
+      db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+      false,
+    );
+    assert.ok(getFormalReviewBlock(db, swarm.id, author.name) !== null);
+    assert.equal((await engine.mergeWorker(swarm.id, author.name)).ok, false);
+
+    // Clean up user edits on shared repo_root before next check.
+    fs.unlinkSync(path.join(repo, "user-scratch.txt"));
+    await runGit(repo, ["checkout", "--", "app.ts"]);
+
+    // 2. Same-SHA branch switch during formal review -> blocked, branch preserved, no fallback.
+    grokGate = createDeferred<void>();
+    grokStarted = createDeferred<void>();
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @rev check ${c1}` });
+    await grokStarted.promise;
+    await runGit(repo, ["checkout", "-b", "user-feature-branch"]);
+    grokGate.resolve();
+    await waitForCondition(
+      () => grokCap.length === 2 && db.getWorker(swarm.id, "rev")?.state === "error" && !db.getPendingDispatch(swarm.id, "rev"),
+    );
+    const turn2 = db.getLatestWorkerTurn(swarm.id, "rev")!;
+    assert.equal(turn2.error_kind, "config_error");
+    assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+    assert.equal(opencodeCap.length, 0);
+    assert.equal((await runGit(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim(), "user-feature-branch");
+    assert.equal(
+      db.listTurnEvents(turn2.id).some((ev) => ev.title === "Concurrent Git HEAD Changed — Rollback Skipped"),
+      true,
+    );
+    await runGit(repo, ["checkout", "main"]);
+    await runGit(repo, ["branch", "-D", "user-feature-branch"]);
+
+    // 3. Concurrent internal writer (workspace_mode='inherit') while formal review runs -> blocked, writer file preserved, no fallback.
+    grokGate = createDeferred<void>();
+    grokStarted = createDeferred<void>();
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @rev recheck ${c1}` });
+    await grokStarted.promise;
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "shared-writer",
+      backend: "mock",
+      role: "author",
+      workspace_mode: "inherit",
+      brief: '[MOCK:{"writeFile":{"path":"shared-internal.txt","content":"internal writer\\n"},"sleepMs":80,"text":"@coordinator [done] wrote"}]',
+    });
+    await waitForCondition(() => db.getWorker(swarm.id, "shared-writer")?.state === "waiting");
+    grokGate.resolve();
+    await waitForCondition(
+      () => grokCap.length === 3 && db.getWorker(swarm.id, "rev")?.state === "error" && !db.getPendingDispatch(swarm.id, "rev"),
+    );
+    const turn3 = db.getLatestWorkerTurn(swarm.id, "rev")!;
+    assert.equal(turn3.error_kind, "config_error");
+    assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+    assert.equal(opencodeCap.length, 0);
+    assert.equal(fs.readFileSync(path.join(repo, "shared-internal.txt"), "utf8"), "internal writer\n");
+    assert.equal(
+      db.listTurnEvents(turn3.id).some((ev) => ev.title === "Concurrent Internal Writer in Shared Workspace"),
+      true,
+    );
+    fs.unlinkSync(path.join(repo, "shared-internal.txt"));
+
+    // 4. Pre-turn snapshotStatus failure and post-turn detectAndRollbackUnauthorizedWrites failure -> config_error, no fallback, no verdict.
+    const origSnap = engine.workspace.snapshotStatus.bind(engine.workspace);
+    let throwPreSnap = true;
+    engine.workspace.snapshotStatus = async (...args) => {
+      if (throwPreSnap) throw new Error("pre-turn git unreadable");
+      return origSnap(...args);
+    };
+    const grokCallsBeforePre = grokCap.length;
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @rev pre-audit ${c1}` });
+    await waitForCondition(
+      () =>
+        db.getLatestWorkerTurn(swarm.id, "rev")?.error_message?.includes("pre-turn git unreadable") === true &&
+        db.getWorker(swarm.id, "rev")?.state === "error" &&
+        !db.getPendingDispatch(swarm.id, "rev"),
+    );
+    assert.equal(grokCap.length, grokCallsBeforePre);
+    assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+    assert.equal(opencodeCap.length, 0);
+    throwPreSnap = false;
+
+    grokMode = "clean_pass";
+    const origDetect = engine.workspace.detectAndRollbackUnauthorizedWrites.bind(engine.workspace);
+    let throwPostDetect = true;
+    engine.workspace.detectAndRollbackUnauthorizedWrites = async (...args) => {
+      if (throwPostDetect) throw new Error("post-turn audit unavailable");
+      return origDetect(...args);
+    };
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @rev post-audit ${c1}` });
+    await waitForCondition(
+      () =>
+        db.getLatestWorkerTurn(swarm.id, "rev")?.error_message?.includes("post-turn audit unavailable") === true &&
+        db.getWorker(swarm.id, "rev")?.state === "error" &&
+        !db.getPendingDispatch(swarm.id, "rev"),
+    );
+    assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+    assert.equal(opencodeCap.length, 0);
+    assert.equal(
+      db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+      false,
+    );
+    throwPostDetect = false;
+
+    // 5. Ordinary researcher in workspace_mode='inherit' preserves external edits and still completes cleanly.
+    let resStarted = createDeferred<void>();
+    let resGate = createDeferred<void>();
+    const origCodex = (engine as unknown as { registry: AdapterRegistry }).registry.get("codex");
+    (engine as unknown as { registry: AdapterRegistry }).registry.get = (id: BackendId) => {
+      if (id !== "codex") return (engine as unknown as { registry: AdapterRegistry }).registry["adapters"].get(id) ?? origCodex;
+      return {
+        ...origCodex,
+        runTurn: async (input) => {
+          if (input.mode === "readonly") {
+            resStarted.resolve();
+            await resGate.promise;
+            return {
+              ok: true,
+              outputText: "[done] Inspected shared directory",
+              sessionId: "res-1",
+              actualModel: "gpt-6.2-sol",
+              errorKind: "none",
+              usage: { accuracy: "exact", input_tokens: 10, output_tokens: 10, total_tokens: 20, cost_usd: null },
+              durationMs: 5,
+              toolCallsCount: 1,
+              exitCode: 0,
+            };
+          }
+          return origCodex.runTurn(input);
+        },
+      };
+    };
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "researcher",
+      backend: "codex",
+      model: "gpt-6.2-sol",
+      role: "researcher",
+      workspace_mode: "inherit",
+      brief: "Inspect repository",
+    });
+    await resStarted.promise;
+    fs.writeFileSync(path.join(repo, "researcher-external.txt"), "external user note\n", "utf8");
+    resGate.resolve();
+    await waitForCondition(() => db.getWorker(swarm.id, "researcher")?.state === "waiting");
+    const resTurn = db.getLatestWorkerTurn(swarm.id, "researcher")!;
+    assert.equal(resTurn.status, "completed");
+    assert.equal(resTurn.error_kind, "none");
+    assert.equal(fs.readFileSync(path.join(repo, "researcher-external.txt"), "utf8"), "external user note\n");
+    fs.unlinkSync(path.join(repo, "researcher-external.txt"));
+
+    // 6. Clean formal review on the same SHA now succeeds and merges cleanly.
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `[brief] @rev clean pass ${c1}` });
+    await waitForCondition(
+      () =>
+        getFormalReviewBlock(db, swarm.id, author.name) === null &&
+        db.getOpenDeliverable(author.id)?.state === "approved" &&
+        db.getWorker(swarm.id, "rev")?.state === "waiting",
+    );
+    const merged = await engine.mergeWorker(swarm.id, author.name);
+    assert.equal(merged.ok, true, merged.message);
+  });
+
+  it("pauses merge on blocked bound formal re-reviews in both manual and template swarms while ignoring stale or informal messages", async () => {
+    for (const mode of ["manual", "template"] as const) {
+      const repo = await initRepo();
+      const dbDir = makeTempDir(`poly-rev-rereview-gate-${mode}-`);
+      const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+        backends: {
+          ...loadPolySwarmConfig("/nonexistent-path").backends,
+          agy: { enabled: false },
+          "claude-code": { enabled: false },
+          cursor: { enabled: false },
+          opencode: { enabled: false },
+          qoder: { enabled: false },
+          codebuddy: { enabled: false },
+          trae: { enabled: false },
+          codex: { enabled: true },
+          grok: { enabled: true },
+        },
+      });
+      dbs.push(db);
+      engines.push(engine);
+
+      db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex" });
+      db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok" });
+      engine.upsertStaffMember({ id: "st-dev", name: "dev", backend: "codex", model: "gpt-6.2-sol", role: "author", company_id: "cmp-codex" });
+      engine.upsertStaffMember({ id: "st-rev", name: "rev", backend: "grok", model: "grok-4.7", role: "verifier", company_id: "cmp-grok" });
+
+      let commitSha = "";
+      let otherCommitSha = "";
+      installFakeAdapter(engine, "codex", {
+        actualModel: "gpt-6.2-sol",
+        execute: async (input) => {
+          if (
+            !otherCommitSha &&
+            path.basename(input.cwd) === "other-dev" &&
+            input.prompt.includes("Other work")
+          ) {
+            fs.writeFileSync(path.join(input.cwd, "other.ts"), `export const mode = ${JSON.stringify(mode)};\n`, "utf8");
+            await runGit(input.cwd, ["add", "other.ts"]);
+            await runGit(input.cwd, ["commit", "-m", `other-commit-${mode}`]);
+            otherCommitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim().toLowerCase();
+            return `[done] committed ${otherCommitSha}`;
+          }
+          if (!commitSha && path.basename(input.cwd) !== "other-dev" && input.prompt.includes("Update app.ts")) {
+            fs.writeFileSync(path.join(input.cwd, "app.ts"), `export const mode = ${JSON.stringify(mode)};\n`, "utf8");
+            await runGit(input.cwd, ["add", "app.ts"]);
+            await runGit(input.cwd, ["commit", "-m", `commit-${mode}`]);
+            commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim().toLowerCase();
+            return `[done] committed ${commitSha}`;
+          }
+          return "[update] acknowledged";
+        },
+      });
+
+      let driftGate = createDeferred<void>();
+      let driftStarted = createDeferred<void>();
+      installFakeAdapter(engine, "grok", {
+        actualModel: "grok-4.7",
+        execute: async (input) => {
+          const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? commitSha;
+          if (
+            reviewerName &&
+            input.prompt.includes(`@${reviewerName} re-check acceptance for ${commitSha}`)
+          ) {
+            driftStarted.resolve();
+            await driftGate.promise;
+          }
+          return `[review_pass] commit: ${sha}\nChecked ${mode} commit.`;
+        },
+      });
+      await engine.refreshBackends(true);
+
+      let swarmId = "";
+      let authorName = "";
+      let reviewerName = "";
+
+      if (mode === "template") {
+        const receipt = await engine.dispatchStaffSchedule(
+          STAFF_SCHEDULE_SCHEMA.parse({
+            task: "write",
+            brief: "Update app.ts",
+            request_id: `tpl-${mode}`,
+            template: "reviewed_change",
+            acceptance: ["mode updated"],
+          }),
+          { repoRoot: repo, title: "Template re-review drift" },
+        );
+        swarmId = receipt.swarm_id!;
+        [authorName, reviewerName] = receipt.workers as [string, string];
+      } else {
+        const swarm = await engine.createSwarm({ repo_root: repo, title: "Manual re-review drift" });
+        swarmId = swarm.id;
+        const { worker: a } = await engine.addWorker({
+          swarm_id: swarmId,
+          name: "dev-manual",
+          backend: "codex",
+          model: "gpt-6.2-sol",
+          role: "author",
+          workspace_mode: "share",
+          brief: "Update app.ts",
+        });
+        await waitForCondition(
+          () =>
+            Boolean(commitSha) &&
+            db.getWorker(swarmId, a.name)?.state === "waiting" &&
+            !db.getPendingDispatch(swarmId, a.name),
+        );
+        const { worker: r } = await engine.addWorker({
+          swarm_id: swarmId,
+          name: "rev-manual",
+          backend: "grok",
+          model: "grok-4.7",
+          role: "verifier",
+          workspace_mode: "inherit",
+          review_of: a.name,
+          brief: "Stand by.",
+        });
+        authorName = a.name;
+        reviewerName = r.name;
+        await engine.postMessage({ swarm_id: swarmId, sender: authorName, tag: "done", text: `[done] ${commitSha}` });
+      }
+
+      await waitForCondition(
+        () =>
+          db.listLatestDeliverableReviews(swarmId).find((r) => r.review_of === authorName)?.tag === "review_pass" &&
+          db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+          !db.getPendingDispatch(swarmId, reviewerName),
+      );
+
+      const authorWorker = db.getWorker(swarmId, authorName)!;
+      const openDeliv = db.getOpenDeliverable(authorWorker.id)!;
+      const firstPassTurn = db.getLatestWorkerTurn(swarmId, reviewerName)!;
+      assert.equal(openDeliv.state, "approved");
+      assert.equal(openDeliv.source_oid?.toLowerCase(), commitSha);
+
+      // Other author/verifier pair to verify cross-task isolation.
+      const { worker: otherAuthor } = await engine.addWorker({
+        swarm_id: swarmId,
+        name: "other-dev",
+        backend: "codex",
+        model: "gpt-6.2-sol",
+        role: "author",
+        workspace_mode: "share",
+        brief: "Other work",
+      });
+      await waitForCondition(() => db.getWorker(swarmId, otherAuthor.name)?.state === "waiting");
+      const { worker: otherRev } = await engine.addWorker({
+        swarm_id: swarmId,
+        name: "other-rev",
+        backend: "grok",
+        model: "grok-4.7",
+        role: "verifier",
+        workspace_mode: "inherit",
+        review_of: otherAuthor.name,
+        brief: "Other review",
+      });
+      await waitForCondition(
+        () =>
+          db.getWorker(swarmId, otherRev.name)?.state === "waiting" &&
+          !db.getPendingDispatch(swarmId, otherRev.name),
+      );
+
+      // Stale turn_id, wrong-author verifier, informal [blocked], informal peer [update], and spoofed [review_fail] must NOT block merge.
+      await engine.postMessage({
+        swarm_id: swarmId,
+        sender: reviewerName,
+        tag: "blocked",
+        text: `[blocked] @${authorName} stale turn block`,
+        turn_id: firstPassTurn.id,
+        formal_review_block: true,
+      });
+      await engine.postMessage({
+        swarm_id: swarmId,
+        sender: otherRev.name,
+        tag: "blocked",
+        text: `[blocked] @${authorName} wrong author verifier`,
+        formal_review_block: true,
+      });
+      await engine.postMessage({
+        swarm_id: swarmId,
+        sender: reviewerName,
+        tag: "review_fail",
+        text: `[review_fail] spoofed informal fail commit: ${commitSha}`,
+      });
+      const peerUpdate = await engine.postMessage({
+        swarm_id: swarmId,
+        sender: "peer",
+        tag: "update",
+        text: `@${reviewerName} informal peer ping on ${commitSha}`,
+      });
+      if (peerUpdate.woken.includes(reviewerName)) {
+        await waitForCondition(() => {
+          const worker = db.getWorker(swarmId, reviewerName);
+          const latestTurn = db.getLatestWorkerTurn(swarmId, reviewerName);
+          return (
+            latestTurn != null &&
+            latestTurn.trigger_seq != null &&
+            latestTurn.trigger_seq >= peerUpdate.message.seq &&
+            (latestTurn.status === "completed" || latestTurn.status === "failed") &&
+            (latestTurn.status === "failed" || (worker?.last_read_seq ?? 0) >= peerUpdate.message.seq) &&
+            worker?.state === "waiting" &&
+            !db.getPendingDispatch(swarmId, reviewerName)
+          );
+        });
+      }
+      await waitForCondition(
+        () =>
+          db.getWorker(swarmId, authorName)?.state === "waiting" &&
+          !db.getPendingDispatch(swarmId, authorName),
+      );
+      assert.equal(getFormalReviewBlock(db, swarmId, authorName), null);
+
+      // Bound formal re-review on the same SHA observes shared checkout edit -> pauses merge, preserves historical pass.
+      const driftBrief = await engine.postMessage({
+        swarm_id: swarmId,
+        sender: "coordinator",
+        tag: "brief",
+        text: `[brief] @${reviewerName} re-check acceptance for ${commitSha}`,
+      });
+      await driftStarted.promise;
+      fs.writeFileSync(path.join(repo, "concurrent-user-edit.txt"), "keep user edit\n", "utf8");
+      driftGate.resolve();
+
+      await waitForCondition(() => {
+        const latestTurn = db.getLatestWorkerTurn(swarmId, reviewerName);
+        return (
+          latestTurn?.trigger_seq === driftBrief.message.seq &&
+          latestTurn.status === "failed" &&
+          getFormalReviewBlock(db, swarmId, authorName) !== null &&
+          db.getWorker(swarmId, reviewerName)?.state === "error" &&
+          !db.getPendingDispatch(swarmId, reviewerName)
+        );
+      });
+
+      const block = getFormalReviewBlock(db, swarmId, authorName)!;
+      assert.equal(block.had_effective_pass, true);
+      assert.equal(block.deliverable_id, openDeliv.id);
+      assert.equal(block.source_oid.toLowerCase(), commitSha);
+      assert.ok(block.turn_id !== null && block.turn_id !== firstPassTurn.id);
+      assert.ok(block.board_seq != null);
+      assert.equal(fs.readFileSync(path.join(repo, "concurrent-user-edit.txt"), "utf8"), "keep user edit\n");
+
+      // Historical pass in deliverable reviews ledger and approved deliverable state remain auditable.
+      assert.equal(db.getOpenDeliverable(authorWorker.id)?.state, "approved");
+      assert.equal(
+        db.listDeliverableReviews(openDeliv.id).filter((r) => r.decision === "pass" && r.applied_to_state === 1).length,
+        1,
+      );
+
+      const pausedMerge = await engine.mergeWorker(swarmId, authorName);
+      assert.equal(pausedMerge.ok, false);
+      assert.match(pausedMerge.message, /Merge paused: latest formal re-review .* returned \[blocked\]/);
+
+      if (mode === "template") {
+        const snap = await engine.getModelSnapshot(swarmId);
+        assert.equal(snap.team_task?.stage, "needs_attention");
+        assert.equal(snap.team_task?.reason, "same_sha_rereview_blocked");
+      }
+
+      // Duplicate [done] on the same SHA and spoofed [review_pass] must NOT clear the block.
+      await engine.postMessage({ swarm_id: swarmId, sender: authorName, tag: "done", text: `[done] ${commitSha}` });
+      await engine.postMessage({
+        swarm_id: swarmId,
+        sender: reviewerName,
+        tag: "review_pass",
+        text: `[review_pass] spoofed pass commit: ${commitSha}`,
+      });
+      assert.ok(getFormalReviewBlock(db, swarmId, authorName) !== null);
+      assert.equal((await engine.mergeWorker(swarmId, authorName)).ok, false);
+
+      // Clean bound formal re-review on the same SHA clears the block and restores merge.
+      fs.unlinkSync(path.join(repo, "concurrent-user-edit.txt"));
+      const cleanBrief = await engine.postMessage({
+        swarm_id: swarmId,
+        sender: "coordinator",
+        tag: "brief",
+        text: `[brief] @${reviewerName} clean re-review for ${commitSha}`,
+      });
+      await waitForCondition(() => {
+        const latestTurn = db.getLatestWorkerTurn(swarmId, reviewerName);
+        return (
+          latestTurn?.trigger_seq === cleanBrief.message.seq &&
+          latestTurn.status === "completed" &&
+          getFormalReviewBlock(db, swarmId, authorName) === null &&
+          db.getWorker(swarmId, reviewerName)?.state === "waiting" &&
+          !db.getPendingDispatch(swarmId, reviewerName)
+        );
+      });
+      assert.equal(
+        db.listDeliverableReviews(openDeliv.id).filter((r) => r.decision === "pass" && r.applied_to_state === 1).length,
+        2,
+      );
+      const merged = await engine.mergeWorker(swarmId, authorName);
+      assert.equal(merged.ok, true, merged.message);
+    }
+  });
+
+  it("blocks formal reviews on unreadable dirty snapshots and post-snapshot internal writers while keeping deleted paths and researchers working", async () => {
+    const repo = await initRepo();
+    fs.writeFileSync(path.join(repo, ".gitignore"), ".poly-swarm/\n", "utf8");
+    await runGit(repo, ["add", ".gitignore"]);
+    await runGit(repo, ["commit", "-m", "ignore poly-swarm"]);
+
+    const dbDir = makeTempDir("poly-rev-audit-edge-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        agy: { enabled: false },
+        "claude-code": { enabled: false },
+        cursor: { enabled: false },
+        qoder: { enabled: false },
+        codebuddy: { enabled: false },
+        trae: { enabled: false },
+        codex: { enabled: true, defaultModel: "gpt-6.2-sol" },
+        grok: { enabled: true, defaultModel: undefined },
+        opencode: { enabled: true, defaultModel: "claude-sonnet-4" },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    let researcherMode = false;
+    const codexCap = installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        if (researcherMode && input.mode === "readonly") {
+          return "[done] Researcher inspected workspace cleanly";
+        }
+        return "[update] ok";
+      },
+    });
+    const opencodeCap = installFakeAdapter(engine, "opencode", { actualModel: "claude-sonnet-4" });
+    const grokCap = installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_pass] commit: ${sha}\nInspected submitted commit.`;
+      },
+    });
+    await engine.refreshBackends(true);
+
+    const swarm = await engine.createSwarm({ repo_root: repo, title: "Audit Edge Cases" });
+    await engine.updateDispatchPolicy({
+      scope: "session",
+      swarm_id: swarm.id,
+      patch: { backends: { grok: { defaultModel: null } } },
+    });
+
+    const { worker: author } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "dev",
+      backend: "codex",
+      model: "gpt-6.2-sol",
+      role: "author",
+      workspace_mode: "share",
+      brief: "Implement feature",
+    });
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev",
+      backend: "grok",
+      role: "verifier",
+      workspace_mode: "inherit",
+      review_of: author.name,
+      auto_fallback: true,
+      brief: "Stand by for formal review.",
+    });
+
+    const c1 = await commitInAuthor(author, "feature.ts", "export const v = 1;\n", "feature c1");
+
+    const origReadEntry = engine.workspace.readSnapshotEntry.bind(engine.workspace);
+    const origDetect = engine.workspace.detectAndRollbackUnauthorizedWrites.bind(engine.workspace);
+    try {
+      // 1. Pre-turn unreadable dirty file ('??') -> formal review blocks without invoking model or falling back; file preserved.
+      const preUnreadablePath = path.join(repo, "unreadable-pre.txt");
+      fs.writeFileSync(preUnreadablePath, "user pre unreadable\n", "utf8");
+      let forceUnreadableMode: "none" | "pre_and_post" | "post_only" = "pre_and_post";
+      let snapshotReads = 0;
+      engine.workspace.readSnapshotEntry = (absPath, xy, remainingBudget) => {
+        const base = path.basename(absPath);
+        if (
+          (base === "unreadable-pre.txt" && forceUnreadableMode === "pre_and_post") ||
+          (base === "unreadable-post.txt" && forceUnreadableMode === "post_only" && snapshotReads > 0)
+        ) {
+          return { state: "unreadable", sha256: null, unreadableReason: "EACCES", bytesUsed: 0 };
+        }
+        return origReadEntry(absPath, xy, remainingBudget);
+      };
+
+      await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+      await waitForCondition(
+        () => db.getWorker(swarm.id, "rev")?.state === "error" && !db.getPendingDispatch(swarm.id, "rev"),
+      );
+      const turnPre = db.getLatestWorkerTurn(swarm.id, "rev")!;
+      assert.equal(turnPre.error_kind, "config_error");
+      assert.match(turnPre.error_message ?? "", /unreadable-pre\.txt/);
+      assert.equal(grokCap.length, 0);
+      assert.equal(opencodeCap.length, 0);
+      assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+      assert.equal(fs.readFileSync(preUnreadablePath, "utf8"), "user pre unreadable\n");
+      assert.ok(getFormalReviewBlock(db, swarm.id, author.name) !== null);
+      assert.equal(
+        db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+        false,
+      );
+
+      // 2. Pure readonly researcher still succeeds while unreadable-pre.txt is unreadable, and preserves the file.
+      researcherMode = true;
+      await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "researcher",
+        backend: "codex",
+        model: "gpt-6.2-sol",
+        role: "researcher",
+        workspace_mode: "inherit",
+        brief: "Inspect repository",
+      });
+      await waitForCondition(
+        () => db.getWorker(swarm.id, "researcher")?.state === "waiting" && !db.getPendingDispatch(swarm.id, "researcher"),
+      );
+      const resTurn = db.getLatestWorkerTurn(swarm.id, "researcher")!;
+      assert.equal(resTurn.status, "completed");
+      assert.equal(resTurn.error_kind, "none");
+      assert.equal(fs.readFileSync(preUnreadablePath, "utf8"), "user pre unreadable\n");
+      researcherMode = false;
+      fs.unlinkSync(preUnreadablePath);
+
+      // 3. Post-turn unreadable dirty file ('??' unreadable only on post-turn snapshot) -> blocks, no fallback, preserves file.
+      const postUnreadablePath = path.join(repo, "unreadable-post.txt");
+      fs.writeFileSync(postUnreadablePath, "user post unreadable\n", "utf8");
+      forceUnreadableMode = "post_only";
+      const origSnap = engine.workspace.snapshotStatus.bind(engine.workspace);
+      engine.workspace.snapshotStatus = async (...args) => {
+        const snap = await origSnap(...args);
+        snapshotReads += 1;
+        return snap;
+      };
+      const postBrief = await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: "coordinator",
+        tag: "brief",
+        text: `[brief] @rev post-unreadable ${c1}`,
+      });
+      await waitForCondition(() => {
+        const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+        return (
+          latest?.trigger_seq === postBrief.message.seq &&
+          db.getWorker(swarm.id, "rev")?.state === "error" &&
+          !db.getPendingDispatch(swarm.id, "rev")
+        );
+      });
+      const turnPost = db.getLatestWorkerTurn(swarm.id, "rev")!;
+      assert.equal(turnPost.error_kind, "config_error");
+      assert.match(turnPost.error_message ?? "", /unreadable-post\.txt/);
+      assert.equal(
+        db.listTurnEvents(turnPost.id).some((ev) => ev.title === "Readonly Audit Failed"),
+        true,
+      );
+      assert.equal(opencodeCap.length, 0);
+      assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+      assert.equal(fs.readFileSync(postUnreadablePath, "utf8"), "user post unreadable\n");
+      assert.equal(
+        db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+        false,
+      );
+      forceUnreadableMode = "none";
+      engine.workspace.snapshotStatus = origSnap;
+      engine.workspace.readSnapshotEntry = origReadEntry;
+      fs.unlinkSync(postUnreadablePath);
+
+      // 4. AUDIT-WRITER-DURING-POST-SNAPSHOT: concurrent internal writer starts and finishes
+      //    while awaiting post-turn snapshot (touching only a gitignored file -> zero git diff).
+      let triggerPostSnapWriter = true;
+      engine.workspace.detectAndRollbackUnauthorizedWrites = async (...args) => {
+        if (triggerPostSnapWriter) {
+          triggerPostSnapWriter = false;
+          await engine.addWorker({
+            swarm_id: swarm.id,
+            name: "post-snap-writer",
+            backend: "mock",
+            role: "author",
+            workspace_mode: "inherit",
+            brief:
+              '[MOCK:{"writeFile":{"path":".poly-swarm/post-snap-ignored.tmp","content":"ignored\\n"},"sleepMs":40,"text":"@coordinator [done] ignored write"}]',
+          });
+          await waitForCondition(
+            () =>
+              db.getWorker(swarm.id, "post-snap-writer")?.state === "waiting" &&
+              !db.getPendingDispatch(swarm.id, "post-snap-writer"),
+          );
+        }
+        return origDetect(...args);
+      };
+      const postWriterBrief = await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: "coordinator",
+        tag: "brief",
+        text: `[brief] @rev post-snap-writer ${c1}`,
+      });
+      await waitForCondition(() => {
+        const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+        return (
+          latest?.trigger_seq === postWriterBrief.message.seq &&
+          db.getWorker(swarm.id, "rev")?.state === "error" &&
+          !db.getPendingDispatch(swarm.id, "rev")
+        );
+      });
+      const turnPostWriter = db.getLatestWorkerTurn(swarm.id, "rev")!;
+      assert.equal(turnPostWriter.error_kind, "config_error");
+      assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+      assert.equal(opencodeCap.length, 0);
+      assert.equal(
+        db.listTurnEvents(turnPostWriter.id).some((ev) => ev.title === "Concurrent Internal Writer in Shared Workspace"),
+        true,
+      );
+      assert.equal(
+        db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+        false,
+      );
+      assert.equal((await engine.mergeWorker(swarm.id, author.name)).ok, false);
+      engine.workspace.detectAndRollbackUnauthorizedWrites = origDetect;
+
+      // 4b. AUDIT-SYMLINK-TARGET-CONTENT: untracked symlink to gitignored target blocks formal review without following/deleting,
+      //     while pure readonly researcher still completes cleanly.
+      const symlinkTargetDir = path.join(repo, ".poly-swarm");
+      fs.mkdirSync(symlinkTargetDir, { recursive: true });
+      const symlinkTargetPath = path.join(symlinkTargetDir, "symlink-target.txt");
+      const symlinkPath = path.join(repo, "ignored-link.txt");
+      fs.writeFileSync(symlinkTargetPath, "v1\n", "utf8");
+      fs.symlinkSync(".poly-swarm/symlink-target.txt", symlinkPath);
+      try {
+        const grokCallsBeforeSymlink = grokCap.length;
+        const symlinkBrief = await engine.postMessage({
+          swarm_id: swarm.id,
+          sender: "coordinator",
+          tag: "brief",
+          text: `[brief] @rev symlink-unverified ${c1}`,
+        });
+        await waitForCondition(() => {
+          const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+          return (
+            latest?.trigger_seq === symlinkBrief.message.seq &&
+            db.getWorker(swarm.id, "rev")?.state === "error" &&
+            !db.getPendingDispatch(swarm.id, "rev")
+          );
+        });
+        const turnSymlink = db.getLatestWorkerTurn(swarm.id, "rev")!;
+        assert.equal(turnSymlink.error_kind, "config_error");
+        assert.match(turnSymlink.error_message ?? "", /ignored-link\.txt/);
+        assert.equal(grokCap.length, grokCallsBeforeSymlink);
+        assert.equal(opencodeCap.length, 0);
+        assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+        assert.equal(
+          db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+          false,
+        );
+        assert.equal(fs.lstatSync(symlinkPath).isSymbolicLink(), true);
+        assert.equal(fs.readFileSync(symlinkTargetPath, "utf8"), "v1\n");
+
+        researcherMode = true;
+        const resSymlinkBrief = await engine.postMessage({
+          swarm_id: swarm.id,
+          sender: "coordinator",
+          tag: "brief",
+          text: "[brief] @researcher inspect with symlink present",
+        });
+        await waitForCondition(() => {
+          const latest = db.getLatestWorkerTurn(swarm.id, "researcher");
+          return (
+            latest?.trigger_seq === resSymlinkBrief.message.seq &&
+            db.getWorker(swarm.id, "researcher")?.state === "waiting" &&
+            !db.getPendingDispatch(swarm.id, "researcher")
+          );
+        });
+        const resSymlinkTurn = db.getLatestWorkerTurn(swarm.id, "researcher")!;
+        assert.equal(resSymlinkTurn.status, "completed");
+        assert.equal(resSymlinkTurn.error_kind, "none");
+        assert.equal(fs.lstatSync(symlinkPath).isSymbolicLink(), true);
+        assert.equal(fs.readFileSync(symlinkTargetPath, "utf8"), "v1\n");
+        researcherMode = false;
+      } finally {
+        researcherMode = false;
+        if (fs.existsSync(symlinkPath)) fs.unlinkSync(symlinkPath);
+        if (fs.existsSync(symlinkTargetPath)) fs.unlinkSync(symlinkTargetPath);
+      }
+
+      // 5. Legitimate deleted tracked file (' D') does NOT falsely trigger unreadable-snapshot blocking; clean formal review passes.
+      fs.unlinkSync(path.join(repo, "app.ts"));
+      const cleanDelBrief = await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: "coordinator",
+        tag: "brief",
+        text: `[brief] @rev clean-with-deleted ${c1}`,
+      });
+      await waitForCondition(() => {
+        const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+        return (
+          latest?.trigger_seq === cleanDelBrief.message.seq &&
+          latest.status === "completed" &&
+          getFormalReviewBlock(db, swarm.id, author.name) === null &&
+          db.getOpenDeliverable(author.id)?.state === "approved" &&
+          db.getWorker(swarm.id, "rev")?.state === "waiting"
+        );
+      });
+      await runGit(repo, ["checkout", "--", "app.ts"]);
+      const merged = await engine.mergeWorker(swarm.id, author.name);
+      assert.equal(merged.ok, true, merged.message);
+    } finally {
+      engine.workspace.readSnapshotEntry = origReadEntry;
+      engine.workspace.detectAndRollbackUnauthorizedWrites = origDetect;
+    }
+  });
 });

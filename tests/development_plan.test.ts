@@ -283,3 +283,388 @@ it("runs independent authors and review obligations concurrently and gates an ex
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+it("blocks required task and integration reviews on shared branch drift and audit failures without fallback or losing user edits", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "poly-dev-plan-audit-"));
+  const repo = await fs.realpath(dir);
+  const db = new PolySwarmDB(path.join(repo, ".fixture-data"));
+  const registry = new LocalRegistry();
+  const config = loadPolySwarmConfig(path.join(repo, ".fixture-config.json"));
+  config.maxConcurrency = 6;
+  const engine = new PolySwarmEngine({ db, config, registry });
+  const git = async (cwd: string, ...args: string[]) => (await runGit(cwd, args)).stdout.trim();
+  const head = (cwd: string) => git(cwd, "rev-parse", "HEAD");
+  try {
+    await git(repo, "init", "-b", "main");
+    await git(repo, "config", "user.name", "Poly Fixture");
+    await git(repo, "config", "user.email", "fixture@example.invalid");
+    await fs.writeFile(path.join(repo, ".gitignore"), ".fixture-data/\n.poly-swarm/\n");
+    await fs.writeFile(path.join(repo, "base.txt"), "base\n");
+    await git(repo, "add", ".gitignore", "base.txt");
+    await git(repo, "commit", "-m", "fixture");
+    const base = await head(repo);
+    for (const [backend, id, model, vendor, role] of [
+      ["codex", "author-a", "gpt-6.2-sol", "openai", "author"],
+      ["grok", "review-a", "grok-4.7", "xai", "verifier"],
+    ] as const) {
+      const profileDir = path.join(repo, ".fixture-data", id);
+      await fs.mkdir(profileDir);
+      db.upsertCompany({ id, backend, name: id, default_model: model, vendor_family: vendor, profile_dir: profileDir });
+      db.upsertBackendHealth(await registry.get(backend).checkHealth());
+      engine.upsertStaffMember({ id, company_id: id, name: id, backend, model, role, capability: role });
+    }
+    const plan = {
+      title: "Audit guard",
+      goal: "Verify fail-closed review audit",
+      acceptance: ["task.txt created"],
+      tasks: [
+        {
+          id: "t1",
+          title: "Task One",
+          objective: "Create task.txt",
+          paths: ["task.txt"],
+          author_staff_id: "author-a",
+          depends_on: [],
+          reviews: [{ id: "t1-rev", staff_id: "review-a", scope: "verify task.txt", required: true }],
+        },
+      ],
+      integration_reviews: [{ id: "integ-rev", staff_id: "review-a", scope: "verify integration", required: true }],
+    };
+    const call = (op: string, extras: Record<string, unknown> = {}) =>
+      developmentPlanAction(engine, { op, conversation_id: "dev-audit-conv", repo_root: repo, ...extras });
+    const preview = await call("preview", { plan }) as { preview_id: string };
+    const run = await call("start", { plan, preview_id: preview.preview_id, request_id: "dev-audit-req" }) as { swarm_id: string };
+    const status = async () => {
+      const value = await call("status");
+      if (!("swarm_id" in value)) throw new Error("Missing run");
+      return value;
+    };
+    const take = (needle: string, index = 0) =>
+      waitFor(
+        () =>
+          registry.calls.filter(
+            (c) =>
+              c.input.prompt.includes("Current Trigger Message") &&
+              c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle),
+          )[index],
+        `Expected assignment: ${needle} / ${index}`,
+      );
+
+    const authorTurn = await take("执行子任务：Task One");
+    await fs.writeFile(path.join(authorTurn.input.cwd, "task.txt"), "task v1\n");
+    await git(authorTurn.input.cwd, "add", "task.txt");
+    await git(authorTurn.input.cwd, "commit", "-m", "task v1");
+    const taskSha = await head(authorTurn.input.cwd);
+    authorTurn.release("[done] task v1");
+
+    // 1. Task required review observes same-SHA branch drift in shared repo_root -> blocked, edit/branch preserved, not in refused_trees.
+    const taskRev1 = await take(`核对固定提交 ${taskSha}`);
+    await git(repo, "checkout", "-b", "user-side-branch");
+    await fs.writeFile(path.join(repo, "user-wip.txt"), "user concurrent wip\n");
+    taskRev1.release(`[review_pass] commit: ${taskSha}\nLooks fine`);
+    const blockedTaskRev = await waitFor(
+      async () => (await status()).tasks[0]?.reviews.find((r) => r.state === "blocked"),
+      "Expected task review to block on shared branch drift",
+    );
+    assert.equal(blockedTaskRev.state, "blocked");
+    assert.equal((await status()).tasks[0]?.refused_trees ?? undefined, undefined);
+    assert.equal(await git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "user-side-branch");
+    assert.equal(await fs.readFile(path.join(repo, "user-wip.txt"), "utf8"), "user concurrent wip\n");
+
+    // Restore clean main branch and retry task review -> passes and integrates.
+    await fs.unlink(path.join(repo, "user-wip.txt"));
+    await git(repo, "checkout", "main");
+    await waitFor(async () => {
+      try { return await call("advance", { task_id: "t1", review_id: "t1-rev" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected task review retry");
+    (await take(`核对固定提交 ${taskSha}`, 1)).release(`[review_pass] commit: ${taskSha}\nVerified task.txt`);
+    const candidate = await waitFor(async () => (await status()).candidate_sha, "Expected candidate SHA");
+
+    // 2. Integration review hits post-turn detectAndRollbackUnauthorizedWrites failure -> blocked, confirm rejected.
+    const origDetect = engine.workspace.detectAndRollbackUnauthorizedWrites.bind(engine.workspace);
+    let failPostAudit = true;
+    engine.workspace.detectAndRollbackUnauthorizedWrites = async (...args) => {
+      if (failPostAudit) throw new Error("post-turn audit failure");
+      return origDetect(...args);
+    };
+    const integRev1 = await take("范围：verify integration", 0);
+    integRev1.release(`[review_pass] commit: ${candidate}\nVerified integration`);
+    await waitFor(
+      async () => (await status()).integration_reviews[0]?.state === "blocked" || undefined,
+      "Expected integration review to block on post-turn audit throw",
+    );
+    await assert.rejects(call("confirm", { expected_sha: candidate }), /必需审核|正在更新/);
+    failPostAudit = false;
+
+    // 3. Integration review hits pre-turn snapshotStatus failure -> blocked without running model, confirm still rejected.
+    const origSnap = engine.workspace.snapshotStatus.bind(engine.workspace);
+    let failPreAudit = true;
+    engine.workspace.snapshotStatus = async (...args) => {
+      if (failPreAudit) throw new Error("pre-turn snapshot failure");
+      return origSnap(...args);
+    };
+    const callsBeforePreFail = registry.calls.length;
+    await waitFor(async () => {
+      try { return await call("advance", { review_id: "integ-rev" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected integration review retry 1");
+    await waitFor(
+      async () => {
+        const s = await status();
+        return s.integration_reviews[0]?.state === "blocked" && s.integration_reviews[0]?.attempt === 1 ? s : undefined;
+      },
+      "Expected integration review to block on pre-turn snapshot throw",
+    );
+    assert.equal(registry.calls.length, callsBeforePreFail, "pre-turn audit failure must not invoke verifier model");
+    failPreAudit = false;
+
+    // 4. Clean integration review retry passes, verifies, and confirms merge onto main.
+    await waitFor(async () => {
+      try { return await call("advance", { review_id: "integ-rev" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected clean integration review retry");
+    (await take("范围：verify integration", 1)).release(`[review_pass] commit: ${candidate}\nVerified clean integration`);
+    await waitFor(
+      async () => (await status()).integration_reviews[0]?.state === "passed" || undefined,
+      "Expected integration review to pass",
+    );
+    await waitFor(async () => {
+      try { return await call("verify", { expected_sha: candidate, evidence: "verified task.txt blob" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected verify receipt");
+    const merged = await call("confirm", { expected_sha: candidate });
+    assert.equal(merged.state, "merged");
+    assert.equal(await head(repo), candidate);
+    assert.equal(await fs.readFile(path.join(repo, "task.txt"), "utf8"), "task v1\n");
+  } finally {
+    for (const fixture of registry.calls) fixture.release("[blocked] fixture concluded");
+    engine.shutdown();
+    await delay(80);
+    db.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("blocks required development-plan reviews on unreadable dirty snapshots and post-snapshot internal writers", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "poly-dev-plan-audit-edge-"));
+  const repo = await fs.realpath(dir);
+  const db = new PolySwarmDB(path.join(repo, ".fixture-data"));
+  const registry = new LocalRegistry();
+  const config = loadPolySwarmConfig(path.join(repo, ".fixture-config.json"));
+  config.maxConcurrency = 6;
+  const engine = new PolySwarmEngine({ db, config, registry });
+  const git = async (cwd: string, ...args: string[]) => (await runGit(cwd, args)).stdout.trim();
+  const head = (cwd: string) => git(cwd, "rev-parse", "HEAD");
+  const origReadEntry = engine.workspace.readSnapshotEntry.bind(engine.workspace);
+  const origDetect = engine.workspace.detectAndRollbackUnauthorizedWrites.bind(engine.workspace);
+  try {
+    await git(repo, "init", "-b", "main");
+    await git(repo, "config", "user.name", "Poly Fixture");
+    await git(repo, "config", "user.email", "fixture@example.invalid");
+    await fs.writeFile(path.join(repo, ".gitignore"), ".fixture-data/\n.poly-swarm/\n");
+    await fs.writeFile(path.join(repo, "base.txt"), "base\n");
+    await git(repo, "add", ".gitignore", "base.txt");
+    await git(repo, "commit", "-m", "fixture");
+    for (const [backend, id, model, vendor, role] of [
+      ["codex", "author-a", "gpt-6.2-sol", "openai", "author"],
+      ["grok", "review-a", "grok-4.7", "xai", "verifier"],
+    ] as const) {
+      const profileDir = path.join(repo, ".fixture-data", id);
+      await fs.mkdir(profileDir);
+      db.upsertCompany({ id, backend, name: id, default_model: model, vendor_family: vendor, profile_dir: profileDir });
+      db.upsertBackendHealth(await registry.get(backend).checkHealth());
+      engine.upsertStaffMember({ id, company_id: id, name: id, backend, model, role, capability: role });
+    }
+    const plan = {
+      title: "Audit edge guard",
+      goal: "Verify unreadable dirty snapshots and post-snapshot writer blocking",
+      acceptance: ["task.txt created"],
+      tasks: [
+        {
+          id: "t1",
+          title: "Task One",
+          objective: "Create task.txt",
+          paths: ["task.txt"],
+          author_staff_id: "author-a",
+          depends_on: [],
+          reviews: [{ id: "t1-rev", staff_id: "review-a", scope: "verify task.txt", required: true }],
+        },
+      ],
+      integration_reviews: [{ id: "integ-rev", staff_id: "review-a", scope: "verify integration", required: true }],
+    };
+    const call = (op: string, extras: Record<string, unknown> = {}) =>
+      developmentPlanAction(engine, { op, conversation_id: "dev-audit-edge-conv", repo_root: repo, ...extras });
+    const preview = await call("preview", { plan }) as { preview_id: string };
+    await call("start", { plan, preview_id: preview.preview_id, request_id: "dev-audit-edge-req" });
+    const status = async () => {
+      const value = await call("status");
+      if (!("swarm_id" in value)) throw new Error("Missing run");
+      return value;
+    };
+    const take = (needle: string, index = 0) =>
+      waitFor(
+        () =>
+          registry.calls.filter(
+            (c) =>
+              c.input.prompt.includes("Current Trigger Message") &&
+              c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle),
+          )[index],
+        `Expected assignment: ${needle} / ${index}`,
+      );
+
+    // 1. Pre-turn unreadable dirty file blocks task review BEFORE invoking verifier model, preserving user file.
+    const unreadableFile = path.join(repo, "unreadable-dp.txt");
+    await fs.writeFile(unreadableFile, "user dp secret\n");
+    let unreadableMode: "pre" | "post" | "off" = "pre";
+    let postSnapTriggered = false;
+    engine.workspace.readSnapshotEntry = (absPath, xy, remainingBudget) => {
+      if (path.basename(absPath) === "unreadable-dp.txt") {
+        if (unreadableMode === "pre") {
+          return { state: "unreadable", sha256: null, unreadableReason: "EACCES", bytesUsed: 0 };
+        }
+        if (unreadableMode === "post" && postSnapTriggered) {
+          return { state: "unreadable", sha256: null, unreadableReason: "EACCES", bytesUsed: 0 };
+        }
+      }
+      return origReadEntry(absPath, xy, remainingBudget);
+    };
+
+    const authorTurn = await take("执行子任务：Task One");
+    await fs.writeFile(path.join(authorTurn.input.cwd, "task.txt"), "task v1\n");
+    await git(authorTurn.input.cwd, "add", "task.txt");
+    await git(authorTurn.input.cwd, "commit", "-m", "task v1");
+    const taskSha = await head(authorTurn.input.cwd);
+    const callsBeforePreBlock = registry.calls.length;
+    authorTurn.release("[done] task v1");
+
+    const preBlockedTaskRev = await waitFor(
+      async () => (await status()).tasks[0]?.reviews.find((r) => r.state === "blocked"),
+      "Expected task review to block on pre-turn unreadable dirty file",
+    );
+    assert.equal(preBlockedTaskRev.state, "blocked");
+    assert.equal(registry.calls.length, callsBeforePreBlock);
+    assert.equal(await fs.readFile(unreadableFile, "utf8"), "user dp secret\n");
+
+    // 2. Post-turn unreadable dirty file blocks task review even when verifier replies [review_pass], preserving user file.
+    unreadableMode = "post";
+    await waitFor(async () => {
+      try { return await call("advance", { task_id: "t1", review_id: "t1-rev" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected task review retry for post-turn unreadable check");
+    const taskRevPost = await take(`核对固定提交 ${taskSha}`, 0);
+    postSnapTriggered = true;
+    taskRevPost.release(`[review_pass] commit: ${taskSha}\nLooks fine`);
+    await waitFor(
+      async () => {
+        const rev = (await status()).tasks[0]?.reviews[0];
+        return rev?.state === "blocked" && rev.attempt === 1 ? rev : undefined;
+      },
+      "Expected task review retry 1 to block on post-turn unreadable dirty file",
+    );
+    assert.equal(await fs.readFile(unreadableFile, "utf8"), "user dp secret\n");
+
+    // 3. Remove unreadable file and leave a legitimate unstaged deletion (' D base.txt') -> task review passes cleanly.
+    unreadableMode = "off";
+    engine.workspace.readSnapshotEntry = origReadEntry;
+    await fs.unlink(unreadableFile);
+    await fs.unlink(path.join(repo, "base.txt"));
+    await waitFor(async () => {
+      try { return await call("advance", { task_id: "t1", review_id: "t1-rev" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected task review retry with deleted tracked path");
+    (await take(`核对固定提交 ${taskSha}`, 1)).release(`[review_pass] commit: ${taskSha}\nVerified task.txt`);
+    const candidate = await waitFor(async () => (await status()).candidate_sha, "Expected candidate SHA");
+    await git(repo, "checkout", "--", "base.txt");
+
+    // 4. AUDIT-WRITER-DURING-POST-SNAPSHOT on integration required review:
+    //    internal inherit writer runs and finishes while awaiting post-turn snapshot (touching only gitignored file -> zero git diff).
+    let triggerIntegPostSnapWriter = true;
+    engine.workspace.detectAndRollbackUnauthorizedWrites = async (...args) => {
+      if (triggerIntegPostSnapWriter) {
+        triggerIntegPostSnapWriter = false;
+        const helperSwarm = await engine.createSwarm({ repo_root: repo, title: "DP Post-Snapshot Writer" });
+        await engine.addWorker({
+          swarm_id: helperSwarm.id,
+          name: "dp-post-snap-writer",
+          backend: "codex",
+          model: "gpt-6.2-sol",
+          role: "author",
+          workspace_mode: "inherit",
+          brief: "touch ignored artifact during dp post-snapshot",
+        });
+        const writerTurn = await take("touch ignored artifact during dp post-snapshot");
+        await fs.writeFile(path.join(repo, ".fixture-data", "post-snap-dp.tmp"), "ignored internal write\n");
+        writerTurn.release("[done] wrote ignored artifact");
+        await waitFor(
+          async () => (db.getWorker(helperSwarm.id, "dp-post-snap-writer")?.state === "waiting" ? true : undefined),
+          "Expected helper writer turn to complete before post-snapshot finishes",
+        );
+      }
+      return origDetect(...args);
+    };
+    const integRev1 = await take("范围：verify integration", 0);
+    integRev1.release(`[review_pass] commit: ${candidate}\nVerified integration`);
+    await waitFor(
+      async () => (await status()).integration_reviews[0]?.state === "blocked" || undefined,
+      "Expected integration review to block on writer during post-snapshot",
+    );
+    await assert.rejects(call("confirm", { expected_sha: candidate }), /必需审核|正在更新/);
+    engine.workspace.detectAndRollbackUnauthorizedWrites = origDetect;
+
+    // 4b. AUDIT-SYMLINK-TARGET-CONTENT on integration required review:
+    //     untracked symlink pointing to gitignored file blocks required review before model invocation and preserves symlink/target.
+    const symlinkTargetPath = path.join(repo, ".fixture-data", "symlink-target.txt");
+    const symlinkPath = path.join(repo, "ignored-link.txt");
+    await fs.writeFile(symlinkTargetPath, "ignored target v1\n");
+    await fs.symlink(".fixture-data/symlink-target.txt", symlinkPath);
+    try {
+      const callsBeforeSymlink = registry.calls.length;
+      await waitFor(async () => {
+        try { return await call("advance", { review_id: "integ-rev" }); }
+        catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+      }, "Expected integration review retry for symlink check");
+      await waitFor(
+        async () => {
+          const rev = (await status()).integration_reviews[0];
+          return rev?.state === "blocked" && rev.attempt === 1 ? rev : undefined;
+        },
+        "Expected integration review attempt 1 to block on unverified symlink",
+      );
+      assert.equal(registry.calls.length, callsBeforeSymlink);
+      await assert.rejects(call("confirm", { expected_sha: candidate }), /必需审核|正在更新/);
+      assert.equal((await fs.lstat(symlinkPath)).isSymbolicLink(), true);
+      assert.equal(await fs.readFile(symlinkTargetPath, "utf8"), "ignored target v1\n");
+    } finally {
+      await fs.rm(symlinkPath, { force: true });
+      await fs.rm(symlinkTargetPath, { force: true });
+    }
+
+    // 5. Clean integration review retry passes, verifies, and confirms merge onto main.
+    await waitFor(async () => {
+      try { return await call("advance", { review_id: "integ-rev" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected clean integration review retry");
+    (await take("范围：verify integration", 1)).release(`[review_pass] commit: ${candidate}\nVerified clean integration`);
+    await waitFor(
+      async () => (await status()).integration_reviews[0]?.state === "passed" || undefined,
+      "Expected clean integration review to pass",
+    );
+    await waitFor(async () => {
+      try { return await call("verify", { expected_sha: candidate, evidence: "verified task.txt blob" }); }
+      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
+    }, "Expected verify receipt");
+    const merged = await call("confirm", { expected_sha: candidate });
+    assert.equal(merged.state, "merged");
+    assert.equal(await head(repo), candidate);
+    assert.equal(await fs.readFile(path.join(repo, "task.txt"), "utf8"), "task v1\n");
+  } finally {
+    engine.workspace.readSnapshotEntry = origReadEntry;
+    engine.workspace.detectAndRollbackUnauthorizedWrites = origDetect;
+    for (const fixture of registry.calls) fixture.release("[blocked] fixture concluded");
+    engine.shutdown();
+    await delay(80);
+    db.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

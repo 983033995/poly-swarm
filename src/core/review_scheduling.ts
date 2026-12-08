@@ -716,7 +716,7 @@ function recordPendingTargetReviewBlockInTx(
 ): void {
   const { swarmId, author, open, pendingTarget, fallbackReviewerName, reason, now } = params;
   if (
-    !host.isReviewedChangeTask?.(swarmId) ||
+    !isIsolatedWriteSeat(author) ||
     !open ||
     open.state === "draft" ||
     !isFullHexOid(open.source_oid) ||
