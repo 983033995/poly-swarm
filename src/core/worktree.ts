@@ -20,9 +20,13 @@ export async function runGit(cwd: string, args: string[]): Promise<ExecGitResult
   return { stdout, stderr };
 }
 
+export type SnapshotEntryState = "hashed" | "deleted" | "unreadable";
+
 export interface FileSnapshotEntry {
   xy: string;
   sha256: string | null;
+  state?: SnapshotEntryState;
+  unreadableReason?: string;
   content?: Buffer;
 }
 
@@ -31,6 +35,7 @@ export interface RollbackReport {
   unreverted: string[];
   skippedReason?: "head_changed" | "shared_strict_readonly_audit" | null;
   observedChanges?: string[];
+  unverifiablePaths?: string[];
   beforeHeadSha?: string | null;
   afterHeadSha?: string | null;
 }
@@ -40,6 +45,7 @@ export class WorkspaceSnapshot extends Map<string, FileSnapshotEntry> {
   branch: string | null = null;
   isGitRepo = false;
   branchVerified = false;
+  unreadablePaths: string[] = [];
 }
 
 export interface PreparedWorkspace {
@@ -418,21 +424,53 @@ function dirtyPaths(status: string): string[] {
   return [...files];
 }
 
+function isExpectedDeletedWorktreeStatus(xy: string): boolean {
+  return xy[1] === "D" || xy === "D " || xy === "DU";
+}
+
 function readSnapshotFile(
   absPath: string,
+  xy: string,
   remainingBudget: number,
-): { sha256: string | null; content?: Buffer; bytesUsed: number } {
+): {
+  state: SnapshotEntryState;
+  sha256: string | null;
+  unreadableReason?: string;
+  content?: Buffer;
+  bytesUsed: number;
+} {
   try {
-    const stat = fs.statSync(absPath);
-    if (!stat.isFile()) return { sha256: null, bytesUsed: 0 };
+    const stat = fs.lstatSync(absPath);
+    if (stat.isSymbolicLink()) {
+      const target = fs.readlinkSync(absPath);
+      const sha256 = crypto.createHash("sha256").update(`symlink\0${target}`).digest("hex");
+      return { state: "hashed", sha256, bytesUsed: 0 };
+    }
+    if (!stat.isFile()) {
+      return {
+        state: "unreadable",
+        sha256: null,
+        unreadableReason: stat.isDirectory() ? "directory_entry" : "non_regular_file",
+        bytesUsed: 0,
+      };
+    }
     const buf = fs.readFileSync(absPath);
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
     if (buf.length <= MAX_SNAP_FILE_BYTES && buf.length <= remainingBudget) {
-      return { sha256, content: buf, bytesUsed: buf.length };
+      return { state: "hashed", sha256, content: buf, bytesUsed: buf.length };
     }
-    return { sha256, bytesUsed: 0 };
-  } catch {
-    return { sha256: null, bytesUsed: 0 };
+    return { state: "hashed", sha256, bytesUsed: 0 };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if ((code === "ENOENT" || code === "ENOTDIR") && isExpectedDeletedWorktreeStatus(xy)) {
+      return { state: "deleted", sha256: null, bytesUsed: 0 };
+    }
+    return {
+      state: "unreadable",
+      sha256: null,
+      unreadableReason: code || (err instanceof Error ? err.message : String(err)),
+      bytesUsed: 0,
+    };
   }
 }
 
@@ -583,6 +621,20 @@ export class WorkspaceManager {
     return { workspacePath: clonePath, worktreeBranch: branchName };
   }
 
+  readSnapshotEntry(
+    absPath: string,
+    xy: string,
+    remainingBudget: number,
+  ): {
+    state: SnapshotEntryState;
+    sha256: string | null;
+    unreadableReason?: string;
+    content?: Buffer;
+    bytesUsed: number;
+  } {
+    return readSnapshotFile(absPath, xy, remainingBudget);
+  }
+
   async snapshotStatus(dir: string): Promise<WorkspaceSnapshot> {
     const snap = new WorkspaceSnapshot();
     if (!(await this.isGitRepo(dir))) {
@@ -612,13 +664,18 @@ export class WorkspaceManager {
         i += 1;
       }
       const absPath = path.join(dir, relPath);
-      const info = readSnapshotFile(absPath, Math.max(0, MAX_SNAP_TOTAL_BYTES - totalBytes));
+      const info = this.readSnapshotEntry(absPath, xy, Math.max(0, MAX_SNAP_TOTAL_BYTES - totalBytes));
       totalBytes += info.bytesUsed;
       snap.set(relPath, {
         xy,
         sha256: info.sha256,
+        state: info.state,
+        ...(info.unreadableReason ? { unreadableReason: info.unreadableReason } : {}),
         ...(info.content ? { content: info.content } : {}),
       });
+      if (info.state === "unreadable" && !snap.unreadablePaths.includes(relPath)) {
+        snap.unreadablePaths.push(relPath);
+      }
     }
     return snap;
   }
@@ -642,18 +699,36 @@ export class WorkspaceManager {
       throw new Error("Unable to verify Git HEAD or branch during readonly audit.");
     }
     const changed: string[] = [];
+    const unverifiable = new Set<string>([...before.unreadablePaths, ...after.unreadablePaths]);
+    const entryState = (info: FileSnapshotEntry): SnapshotEntryState =>
+      info.state ?? (info.sha256 === null ? "unreadable" : "hashed");
+    const isUnverifiable = (info: FileSnapshotEntry | undefined): boolean =>
+      info !== undefined && entryState(info) === "unreadable";
 
     for (const [relPath, afterInfo] of after.entries()) {
       const beforeInfo = before.get(relPath);
+      if (isUnverifiable(beforeInfo) || isUnverifiable(afterInfo)) {
+        unverifiable.add(relPath);
+        continue;
+      }
       if (!beforeInfo) {
         changed.push(relPath);
-      } else if (beforeInfo.xy !== afterInfo.xy || beforeInfo.sha256 !== afterInfo.sha256) {
+      } else if (
+        beforeInfo.xy !== afterInfo.xy ||
+        entryState(beforeInfo) !== entryState(afterInfo) ||
+        beforeInfo.sha256 !== afterInfo.sha256
+      ) {
         changed.push(relPath);
       }
     }
-    for (const relPath of before.keys()) {
-      if (!after.has(relPath) && !changed.includes(relPath)) {
-        changed.push(relPath);
+    for (const [relPath, beforeInfo] of before.entries()) {
+      if (!after.has(relPath)) {
+        if (isUnverifiable(beforeInfo)) {
+          unverifiable.add(relPath);
+        }
+        if (!changed.includes(relPath)) {
+          changed.push(relPath);
+        }
       }
     }
 
@@ -663,12 +738,13 @@ export class WorkspaceManager {
         unreverted: [],
         skippedReason: "head_changed",
         observedChanges: changed,
+        ...(unverifiable.size > 0 ? { unverifiablePaths: [...unverifiable] } : {}),
         beforeHeadSha: before.headSha,
         afterHeadSha: after.headSha,
       };
     }
 
-    if (changed.length === 0) return { reverted: [], unreverted: [] };
+    if (changed.length === 0 && unverifiable.size === 0) return { reverted: [], unreverted: [] };
 
     if (options?.dryRun) {
       return {
@@ -676,6 +752,17 @@ export class WorkspaceManager {
         unreverted: [],
         skippedReason: "shared_strict_readonly_audit",
         observedChanges: changed,
+        ...(unverifiable.size > 0 ? { unverifiablePaths: [...unverifiable] } : {}),
+        beforeHeadSha: before.headSha,
+        afterHeadSha: after.headSha,
+      };
+    }
+
+    if (changed.length === 0) {
+      return {
+        reverted: [],
+        unreverted: [],
+        unverifiablePaths: [...unverifiable],
         beforeHeadSha: before.headSha,
         afterHeadSha: after.headSha,
       };
@@ -734,7 +821,11 @@ export class WorkspaceManager {
       }
     }
 
-    return { reverted, unreverted };
+    return {
+      reverted,
+      unreverted,
+      ...(unverifiable.size > 0 ? { unverifiablePaths: [...unverifiable] } : {}),
+    };
   }
 
   async getWorkspaceStatus(dir: string): Promise<{

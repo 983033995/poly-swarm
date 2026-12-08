@@ -8,6 +8,7 @@ import {
   assertIgnoredFileOnDisk,
   runGit,
   WorkspaceManager,
+  WorkspaceSnapshot,
 } from "../src/core/worktree.js";
 
 const tmpDirs: string[] = [];
@@ -1258,6 +1259,101 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
       () => wm.detectAndRollbackUnauthorizedWrites(brokenRepo, gitBefore, { dryRun: true }),
       /no longer a readable Git repository/i,
     );
+  });
+
+  it("distinguishes expected deleted paths from unreadable dirty files during readonly audit", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+
+    // 1. Legitimate deleted paths (unstaged ' D' and staged 'D ') must NOT be flagged as unreadable.
+    fs.unlinkSync(path.join(repo, "shared.txt"));
+    const unstagedDelSnap = await wm.snapshotStatus(repo);
+    assert.equal(unstagedDelSnap.get("shared.txt")?.xy, " D");
+    assert.equal(unstagedDelSnap.get("shared.txt")?.state, "deleted");
+    assert.deepEqual(unstagedDelSnap.unreadablePaths, []);
+    const unstagedDelReport = await wm.detectAndRollbackUnauthorizedWrites(repo, unstagedDelSnap, { dryRun: true });
+    assert.deepEqual(unstagedDelReport, { reverted: [], unreverted: [] });
+
+    await runGit(repo, ["add", "-u", "shared.txt"]);
+    const stagedDelSnap = await wm.snapshotStatus(repo);
+    assert.equal(stagedDelSnap.get("shared.txt")?.xy, "D ");
+    assert.equal(stagedDelSnap.get("shared.txt")?.state, "deleted");
+    assert.deepEqual(stagedDelSnap.unreadablePaths, []);
+    const stagedDelReport = await wm.detectAndRollbackUnauthorizedWrites(repo, stagedDelSnap, { dryRun: true });
+    assert.deepEqual(stagedDelReport, { reverted: [], unreverted: [] });
+
+    // Restore shared.txt for unreadable dirty-file checks.
+    await runGit(repo, ["reset", "HEAD", "--", "shared.txt"]);
+    await runGit(repo, ["checkout", "--", "shared.txt"]);
+
+    // 2. Direct readSnapshotEntry behavior across deleted vs missing vs directory entries.
+    const missingDeleted = wm.readSnapshotEntry(path.join(repo, "nonexistent-del.txt"), " D", 1024);
+    assert.equal(missingDeleted.state, "deleted");
+    const missingStagedDeleted = wm.readSnapshotEntry(path.join(repo, "nonexistent-del.txt"), "D ", 1024);
+    assert.equal(missingStagedDeleted.state, "deleted");
+    const missingModified = wm.readSnapshotEntry(path.join(repo, "nonexistent-mod.txt"), " M", 1024);
+    assert.equal(missingModified.state, "unreadable");
+    assert.equal(missingModified.unreadableReason, "ENOENT");
+    const missingUntracked = wm.readSnapshotEntry(path.join(repo, "nonexistent-new.txt"), "??", 1024);
+    assert.equal(missingUntracked.state, "unreadable");
+    fs.mkdirSync(path.join(repo, "dirty-dir"), { recursive: true });
+    const dirEntry = wm.readSnapshotEntry(path.join(repo, "dirty-dir"), "??", 1024);
+    assert.equal(dirEntry.state, "unreadable");
+    assert.equal(dirEntry.unreadableReason, "directory_entry");
+    fs.rmSync(path.join(repo, "dirty-dir"), { recursive: true, force: true });
+
+    // 3. Injected unreadable '??' and ' M' dirty files in both before & after snapshots must NOT match null === null.
+    fs.writeFileSync(path.join(repo, "unreadable-untracked.txt"), "user secret\n", "utf8");
+    fs.writeFileSync(path.join(repo, "shared.txt"), "user modified\n", "utf8");
+    const origReadEntry = wm.readSnapshotEntry.bind(wm);
+    wm.readSnapshotEntry = (absPath, xy, remainingBudget) => {
+      const base = path.basename(absPath);
+      if (base === "unreadable-untracked.txt" || base === "shared.txt") {
+        return { state: "unreadable", sha256: null, unreadableReason: "EACCES", bytesUsed: 0 };
+      }
+      return origReadEntry(absPath, xy, remainingBudget);
+    };
+    try {
+      const before = await wm.snapshotStatus(repo);
+      assert.deepEqual([...before.unreadablePaths].sort(), ["shared.txt", "unreadable-untracked.txt"]);
+      assert.equal(before.get("unreadable-untracked.txt")?.state, "unreadable");
+      assert.equal(before.get("shared.txt")?.state, "unreadable");
+
+      const report = await wm.detectAndRollbackUnauthorizedWrites(repo, before, { dryRun: true });
+      assert.deepEqual([...(report.unverifiablePaths ?? [])].sort(), ["shared.txt", "unreadable-untracked.txt"]);
+      assert.equal(fs.readFileSync(path.join(repo, "unreadable-untracked.txt"), "utf8"), "user secret\n");
+      assert.equal(fs.readFileSync(path.join(repo, "shared.txt"), "utf8"), "user modified\n");
+
+      const nonDryReport = await wm.detectAndRollbackUnauthorizedWrites(repo, before, { dryRun: false });
+      assert.deepEqual([...(nonDryReport.unverifiablePaths ?? [])].sort(), ["shared.txt", "unreadable-untracked.txt"]);
+      assert.deepEqual(nonDryReport.reverted, []);
+      assert.equal(fs.readFileSync(path.join(repo, "unreadable-untracked.txt"), "utf8"), "user secret\n");
+    } finally {
+      wm.readSnapshotEntry = origReadEntry;
+    }
+
+    // 4. Legacy manually-constructed snapshots with sha256: null (without explicit state) still fail closed.
+    const legacyBefore = new WorkspaceSnapshot();
+    legacyBefore.isGitRepo = true;
+    legacyBefore.headSha = (await runGit(repo, ["rev-parse", "HEAD"])).stdout.trim();
+    legacyBefore.branch = "main";
+    legacyBefore.branchVerified = true;
+    legacyBefore.set("unreadable-untracked.txt", { xy: "??", sha256: null });
+    legacyBefore.set("shared.txt", { xy: " M", sha256: null });
+    const legacyOrigRead = wm.readSnapshotEntry.bind(wm);
+    wm.readSnapshotEntry = (absPath, xy, remainingBudget) => {
+      const base = path.basename(absPath);
+      if (base === "unreadable-untracked.txt" || base === "shared.txt") {
+        return { state: "unreadable", sha256: null, unreadableReason: "EACCES", bytesUsed: 0 };
+      }
+      return legacyOrigRead(absPath, xy, remainingBudget);
+    };
+    try {
+      const legacyReport = await wm.detectAndRollbackUnauthorizedWrites(repo, legacyBefore, { dryRun: true });
+      assert.deepEqual([...(legacyReport.unverifiablePaths ?? [])].sort(), ["shared.txt", "unreadable-untracked.txt"]);
+    } finally {
+      wm.readSnapshotEntry = legacyOrigRead;
+    }
   });
 
   it("cleans real pnpm store files, package dotfiles, jose generate_secret assets, and shared repo node_modules symlinks while keeping outside symlinks and JSON secrets protected", async () => {

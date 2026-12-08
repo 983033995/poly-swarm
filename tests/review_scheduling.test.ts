@@ -5630,4 +5630,258 @@ describe("review scheduling & delivery protocol gating", () => {
       assert.equal(merged.ok, true, merged.message);
     }
   });
+
+  it("blocks formal reviews on unreadable dirty snapshots and post-snapshot internal writers while keeping deleted paths and researchers working", async () => {
+    const repo = await initRepo();
+    fs.writeFileSync(path.join(repo, ".gitignore"), ".poly-swarm/\n", "utf8");
+    await runGit(repo, ["add", ".gitignore"]);
+    await runGit(repo, ["commit", "-m", "ignore poly-swarm"]);
+
+    const dbDir = makeTempDir("poly-rev-audit-edge-");
+    const { db, engine } = createTestEngine(path.join(dbDir, "state.db"), {
+      backends: {
+        ...loadPolySwarmConfig("/nonexistent-path").backends,
+        agy: { enabled: false },
+        "claude-code": { enabled: false },
+        cursor: { enabled: false },
+        qoder: { enabled: false },
+        codebuddy: { enabled: false },
+        trae: { enabled: false },
+        codex: { enabled: true, defaultModel: "gpt-6.2-sol" },
+        grok: { enabled: true, defaultModel: undefined },
+        opencode: { enabled: true, defaultModel: "claude-sonnet-4" },
+      },
+    });
+    dbs.push(db);
+    engines.push(engine);
+
+    let researcherMode = false;
+    const codexCap = installFakeAdapter(engine, "codex", {
+      actualModel: "gpt-6.2-sol",
+      execute: async (input) => {
+        if (researcherMode && input.mode === "readonly") {
+          return "[done] Researcher inspected workspace cleanly";
+        }
+        return "[update] ok";
+      },
+    });
+    const opencodeCap = installFakeAdapter(engine, "opencode", { actualModel: "claude-sonnet-4" });
+    const grokCap = installFakeAdapter(engine, "grok", {
+      actualModel: "grok-4.7",
+      execute: async (input) => {
+        const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40,64})\./i)?.[1] ?? "";
+        return `[review_pass] commit: ${sha}\nInspected submitted commit.`;
+      },
+    });
+    await engine.refreshBackends(true);
+
+    const swarm = await engine.createSwarm({ repo_root: repo, title: "Audit Edge Cases" });
+    await engine.updateDispatchPolicy({
+      scope: "session",
+      swarm_id: swarm.id,
+      patch: { backends: { grok: { defaultModel: null } } },
+    });
+
+    const { worker: author } = await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "dev",
+      backend: "codex",
+      model: "gpt-6.2-sol",
+      role: "author",
+      workspace_mode: "share",
+      brief: "Implement feature",
+    });
+    await waitForCondition(() => codexCap.length === 1 && db.getWorker(swarm.id, author.name)?.state === "waiting");
+
+    await engine.addWorker({
+      swarm_id: swarm.id,
+      name: "rev",
+      backend: "grok",
+      role: "verifier",
+      workspace_mode: "inherit",
+      review_of: author.name,
+      auto_fallback: true,
+      brief: "Stand by for formal review.",
+    });
+
+    const c1 = await commitInAuthor(author, "feature.ts", "export const v = 1;\n", "feature c1");
+
+    const origReadEntry = engine.workspace.readSnapshotEntry.bind(engine.workspace);
+    const origDetect = engine.workspace.detectAndRollbackUnauthorizedWrites.bind(engine.workspace);
+    try {
+      // 1. Pre-turn unreadable dirty file ('??') -> formal review blocks without invoking model or falling back; file preserved.
+      const preUnreadablePath = path.join(repo, "unreadable-pre.txt");
+      fs.writeFileSync(preUnreadablePath, "user pre unreadable\n", "utf8");
+      let forceUnreadableMode: "none" | "pre_and_post" | "post_only" = "pre_and_post";
+      let snapshotReads = 0;
+      engine.workspace.readSnapshotEntry = (absPath, xy, remainingBudget) => {
+        const base = path.basename(absPath);
+        if (
+          (base === "unreadable-pre.txt" && forceUnreadableMode === "pre_and_post") ||
+          (base === "unreadable-post.txt" && forceUnreadableMode === "post_only" && snapshotReads > 0)
+        ) {
+          return { state: "unreadable", sha256: null, unreadableReason: "EACCES", bytesUsed: 0 };
+        }
+        return origReadEntry(absPath, xy, remainingBudget);
+      };
+
+      await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+      await waitForCondition(
+        () => db.getWorker(swarm.id, "rev")?.state === "error" && !db.getPendingDispatch(swarm.id, "rev"),
+      );
+      const turnPre = db.getLatestWorkerTurn(swarm.id, "rev")!;
+      assert.equal(turnPre.error_kind, "config_error");
+      assert.match(turnPre.error_message ?? "", /unreadable-pre\.txt/);
+      assert.equal(grokCap.length, 0);
+      assert.equal(opencodeCap.length, 0);
+      assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+      assert.equal(fs.readFileSync(preUnreadablePath, "utf8"), "user pre unreadable\n");
+      assert.ok(getFormalReviewBlock(db, swarm.id, author.name) !== null);
+      assert.equal(
+        db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+        false,
+      );
+
+      // 2. Pure readonly researcher still succeeds while unreadable-pre.txt is unreadable, and preserves the file.
+      researcherMode = true;
+      await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "researcher",
+        backend: "codex",
+        model: "gpt-6.2-sol",
+        role: "researcher",
+        workspace_mode: "inherit",
+        brief: "Inspect repository",
+      });
+      await waitForCondition(
+        () => db.getWorker(swarm.id, "researcher")?.state === "waiting" && !db.getPendingDispatch(swarm.id, "researcher"),
+      );
+      const resTurn = db.getLatestWorkerTurn(swarm.id, "researcher")!;
+      assert.equal(resTurn.status, "completed");
+      assert.equal(resTurn.error_kind, "none");
+      assert.equal(fs.readFileSync(preUnreadablePath, "utf8"), "user pre unreadable\n");
+      researcherMode = false;
+      fs.unlinkSync(preUnreadablePath);
+
+      // 3. Post-turn unreadable dirty file ('??' unreadable only on post-turn snapshot) -> blocks, no fallback, preserves file.
+      const postUnreadablePath = path.join(repo, "unreadable-post.txt");
+      fs.writeFileSync(postUnreadablePath, "user post unreadable\n", "utf8");
+      forceUnreadableMode = "post_only";
+      const origSnap = engine.workspace.snapshotStatus.bind(engine.workspace);
+      engine.workspace.snapshotStatus = async (...args) => {
+        const snap = await origSnap(...args);
+        snapshotReads += 1;
+        return snap;
+      };
+      const postBrief = await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: "coordinator",
+        tag: "brief",
+        text: `[brief] @rev post-unreadable ${c1}`,
+      });
+      await waitForCondition(() => {
+        const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+        return (
+          latest?.trigger_seq === postBrief.message.seq &&
+          db.getWorker(swarm.id, "rev")?.state === "error" &&
+          !db.getPendingDispatch(swarm.id, "rev")
+        );
+      });
+      const turnPost = db.getLatestWorkerTurn(swarm.id, "rev")!;
+      assert.equal(turnPost.error_kind, "config_error");
+      assert.match(turnPost.error_message ?? "", /unreadable-post\.txt/);
+      assert.equal(
+        db.listTurnEvents(turnPost.id).some((ev) => ev.title === "Readonly Audit Failed"),
+        true,
+      );
+      assert.equal(opencodeCap.length, 0);
+      assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+      assert.equal(fs.readFileSync(postUnreadablePath, "utf8"), "user post unreadable\n");
+      assert.equal(
+        db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+        false,
+      );
+      forceUnreadableMode = "none";
+      engine.workspace.snapshotStatus = origSnap;
+      engine.workspace.readSnapshotEntry = origReadEntry;
+      fs.unlinkSync(postUnreadablePath);
+
+      // 4. AUDIT-WRITER-DURING-POST-SNAPSHOT: concurrent internal writer starts and finishes
+      //    while awaiting post-turn snapshot (touching only a gitignored file -> zero git diff).
+      let triggerPostSnapWriter = true;
+      engine.workspace.detectAndRollbackUnauthorizedWrites = async (...args) => {
+        if (triggerPostSnapWriter) {
+          triggerPostSnapWriter = false;
+          await engine.addWorker({
+            swarm_id: swarm.id,
+            name: "post-snap-writer",
+            backend: "mock",
+            role: "author",
+            workspace_mode: "inherit",
+            brief:
+              '[MOCK:{"writeFile":{"path":".poly-swarm/post-snap-ignored.tmp","content":"ignored\\n"},"sleepMs":40,"text":"@coordinator [done] ignored write"}]',
+          });
+          await waitForCondition(
+            () =>
+              db.getWorker(swarm.id, "post-snap-writer")?.state === "waiting" &&
+              !db.getPendingDispatch(swarm.id, "post-snap-writer"),
+          );
+        }
+        return origDetect(...args);
+      };
+      const postWriterBrief = await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: "coordinator",
+        tag: "brief",
+        text: `[brief] @rev post-snap-writer ${c1}`,
+      });
+      await waitForCondition(() => {
+        const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+        return (
+          latest?.trigger_seq === postWriterBrief.message.seq &&
+          db.getWorker(swarm.id, "rev")?.state === "error" &&
+          !db.getPendingDispatch(swarm.id, "rev")
+        );
+      });
+      const turnPostWriter = db.getLatestWorkerTurn(swarm.id, "rev")!;
+      assert.equal(turnPostWriter.error_kind, "config_error");
+      assert.equal(db.getWorker(swarm.id, "rev")?.backend, "grok");
+      assert.equal(opencodeCap.length, 0);
+      assert.equal(
+        db.listTurnEvents(turnPostWriter.id).some((ev) => ev.title === "Concurrent Internal Writer in Shared Workspace"),
+        true,
+      );
+      assert.equal(
+        db.listBlackboardMessages(swarm.id).some((m) => m.sender === "rev" && m.tag === "review_pass"),
+        false,
+      );
+      assert.equal((await engine.mergeWorker(swarm.id, author.name)).ok, false);
+      engine.workspace.detectAndRollbackUnauthorizedWrites = origDetect;
+
+      // 5. Legitimate deleted tracked file (' D') does NOT falsely trigger unreadable-snapshot blocking; clean formal review passes.
+      fs.unlinkSync(path.join(repo, "app.ts"));
+      const cleanDelBrief = await engine.postMessage({
+        swarm_id: swarm.id,
+        sender: "coordinator",
+        tag: "brief",
+        text: `[brief] @rev clean-with-deleted ${c1}`,
+      });
+      await waitForCondition(() => {
+        const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+        return (
+          latest?.trigger_seq === cleanDelBrief.message.seq &&
+          latest.status === "completed" &&
+          getFormalReviewBlock(db, swarm.id, author.name) === null &&
+          db.getOpenDeliverable(author.id)?.state === "approved" &&
+          db.getWorker(swarm.id, "rev")?.state === "waiting"
+        );
+      });
+      await runGit(repo, ["checkout", "--", "app.ts"]);
+      const merged = await engine.mergeWorker(swarm.id, author.name);
+      assert.equal(merged.ok, true, merged.message);
+    } finally {
+      engine.workspace.readSnapshotEntry = origReadEntry;
+      engine.workspace.detectAndRollbackUnauthorizedWrites = origDetect;
+    }
+  });
 });

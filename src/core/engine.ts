@@ -6134,6 +6134,11 @@ export class PolySwarmEngine extends EventEmitter {
           if (isFormalReviewTurn && (!snap.isGitRepo || !snap.headSha || !snap.branchVerified)) {
             throw new Error("Shared review workspace Git state could not be verified before turn start.");
           }
+          if (isFormalReviewTurn && snap.unreadablePaths.length > 0) {
+            throw new Error(
+              `Shared review workspace snapshot could not read dirty path(s) before turn start: ${snap.unreadablePaths.join(", ")}`,
+            );
+          }
           beforeSnapshot = snap;
         } catch (auditErr) {
           const message = auditErr instanceof Error ? auditErr.message : String(auditErr);
@@ -6219,10 +6224,6 @@ export class PolySwarmEngine extends EventEmitter {
         }
       }
 
-      const concurrentInternalWriter = Boolean(
-        readObserver && (readObserver.writerObserved || this.activeWritersByPath.has(lockKey)),
-      );
-
       // Readonly enforcement for verifier/researcher
       if (beforeSnapshot) {
         // A shared checkout can change outside this engine (for example, in the
@@ -6257,7 +6258,32 @@ export class PolySwarmEngine extends EventEmitter {
           });
           console.error(`[poly-swarm] readonly audit failed for ${worker.name}:`, auditErr);
         }
-        if (
+        // Sample readObserver after the post-turn snapshot settles so any internal writer
+        // active during the async snapshot scan is included in formal-review gating.
+        const concurrentInternalWriter = Boolean(
+          readObserver && (readObserver.writerObserved || this.activeWritersByPath.has(lockKey)),
+        );
+        const unverifiablePaths = rollback?.unverifiablePaths ?? [];
+        if (isFormalReviewTurn && rollback && unverifiablePaths.length > 0) {
+          const errorMessage = `Readonly audit failed: unable to verify dirty path(s): ${unverifiablePaths.join(", ")}`;
+          noAutoFallback = true;
+          res = {
+            ...res,
+            ok: false,
+            errorKind: "config_error",
+            errorMessage,
+          };
+          seqInTurn += 1;
+          this.db.insertEvent({
+            turn_id: turn.id,
+            swarm_id: swarmId,
+            worker_name: worker.name,
+            seq_in_turn: seqInTurn,
+            kind: "error",
+            title: "Readonly Audit Failed",
+            content: errorMessage,
+          });
+        } else if (
           isFormalReviewTurn &&
           rollback &&
           (concurrentInternalWriter ||
@@ -6275,6 +6301,8 @@ export class PolySwarmEngine extends EventEmitter {
         }
         if (!rollback) {
           // Audit threw. The turn is already a config_error and must not publish.
+        } else if (isFormalReviewTurn && unverifiablePaths.length > 0) {
+          // Unverifiable snapshot failure already recorded above; preserve user files.
         } else if (concurrentInternalWriter) {
           seqInTurn += 1;
           this.db.insertEvent({
