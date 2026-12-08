@@ -158,8 +158,12 @@ export class AgyAdapter extends BaseCliAdapter {
     if (input.mode !== "readonly") return super.runTurn(input);
     let permissionDeniedWithoutReply = false;
     let deniedTool: string | null = null;
+    let consecutiveMisses = 0;
+    let totalMisses = 0;
+    const lookupStop = new AbortController();
     const result = await super.runTurn({
       ...input,
+      signal: input.signal ? AbortSignal.any([input.signal, lookupStop.signal]) : lookupStop.signal,
       onEvent: (ev) => {
         if (ev.meta?.agySubstantiveReply === true) permissionDeniedWithoutReply = false;
         if (ev.kind === "error" && /permission check failed for|user denied permission/i.test(ev.content)) {
@@ -170,8 +174,23 @@ export class AgyAdapter extends BaseCliAdapter {
           deniedTool ??= /required the "([a-z][a-z0-9_]{0,63})" permission/i.exec(ev.content)?.[1] ?? null;
         }
         input.onEvent(ev);
+        const tool = ev.title?.toLowerCase();
+        if (tool === "read_file" && (ev.kind === "error" || ev.kind === "tool_result") &&
+            /^file does not exist\.?$/i.test(ev.content.trim())) {
+          consecutiveMisses++;
+          totalMisses++;
+          if (consecutiveMisses >= 2 || totalMisses >= 5) lookupStop.abort();
+        } else if (ev.kind === "tool_result" && (tool === "read_file" || tool === "list_dir" || tool === "grep_search")) {
+          consecutiveMisses = 0;
+        }
       },
     });
+    if (lookupStop.signal.aborted && !input.signal?.aborted && !permissionDeniedWithoutReply) {
+      return {
+        ...result, ok: false, outputText: "", errorKind: "file_lookup_exhausted",
+        errorMessage: "AGY read-only stopped after repeated missing files. Provide a verified starting path or narrow the search scope before retrying.",
+      };
+    }
     if (permissionDeniedWithoutReply && (result.ok || result.errorKind === "unknown" || result.errorKind === "permission_denied")) {
       return {
         ...result, ok: false, errorKind: "permission_denied",

@@ -314,6 +314,36 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
     }
   });
 
+  it("uses the optional account helper before seeding a bound AGY profile", { skip: process.platform !== "darwin" }, async () => {
+    const dataDir = makeTempDir("agy-managed-profile-");
+    const source = path.join(dataDir, "real-accounts");
+    fs.mkdirSync(source, { mode: 0o700 });
+    const email = "managed@example.invalid";
+    const id = createHash("sha256").update(email).digest("hex").slice(0, 24);
+    const saved = path.join(source, id + ".json");
+    fs.writeFileSync(saved, JSON.stringify({ id, email, verifiedAt: "2026-01-01T00:00:00Z", credential: { refresh_token: "fixture-original" } }), { mode: 0o600 });
+    const standalone = new AgyAccounts(dataDir, source, "off");
+    const getToken = (home: string) => JSON.parse(fs.readFileSync(path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8"));
+    assert.equal(getToken((await standalone.prepareForLaunch(id)).home).token.refresh_token, "fixture-original");
+    const helper = path.join(dataDir, "auth-helper.cjs");
+    fs.writeFileSync(helper, `
+const fs = require("node:fs"), path = require("node:path"), assert = require("node:assert/strict");
+const [action,id] = process.argv.slice(2);
+assert.equal(action,"refresh");
+assert.equal(id,${JSON.stringify(id)});
+assert.equal(process.env.HTTPS_PROXY,"http://example.invalid:4567");
+const file=path.join(process.env.PLUGIN_DATA,"real-accounts",id+".json");
+const a=JSON.parse(fs.readFileSync(file));
+a.credential.refresh_token="fixture-rotated";
+a.verifiedAt="2026-01-02T00:00:00Z";
+fs.writeFileSync(file,JSON.stringify(a));
+`, { mode: 0o600 });
+    const managed = new AgyAccounts(dataDir, source, helper);
+    assert.equal(getToken((await managed.prepareForLaunch(id, { HTTPS_PROXY: "http://example.invalid:4567" })).home).token.refresh_token, "fixture-rotated");
+    fs.writeFileSync(helper, 'process.stderr.write("reauthorization_required\\n");process.exit(1);');
+    await assert.rejects(managed.prepareForLaunch(id), /Authorize this account again/);
+  });
+
   it("migrates legacy seats and keeps AGY company settings, execution and usage separate", { skip: process.platform !== "darwin" }, async () => {
     const dataDir = makeTempDir("poly-agy-");
     const source = fs.realpathSync(makeTempDir("poly-agy-vault-"));
@@ -444,6 +474,81 @@ console.log(JSON.stringify({type:"result", conversation_id:login, result: "@coor
     } finally {
       engine.shutdown();
       db.close();
+    }
+  });
+
+  it("rechecks a bound AGY company after renewal before launching write and readonly turns", async (t) => {
+    const repo = await initTempRepo();
+    const accountId = "a".repeat(24);
+    const companyId = "agy-" + accountId;
+    const outcomes = [
+      { change: "none", status: "completed", error: "none" },
+      { change: "disable", status: "failed", error: "config_error", message: /company is disabled/ },
+      { change: "cooldown", status: "failed", error: "config_error", message: /company is cooling down/ },
+      { change: "cancel", status: "cancelled", error: "cancelled" },
+      { change: "finish", status: "cancelled", error: "cancelled" },
+    ] as const;
+
+    for (const role of ["author", "researcher"] as const) {
+      for (const outcome of outcomes) {
+        await t.test(role + ": " + outcome.change, async (fixture) => {
+          const dir = makeTempDir("poly-agy-renewal-gate-");
+          const db = new PolySwarmDB(dir);
+          const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
+          config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+          const accounts = new AgyAccounts(dir, dir, "off");
+          const registry = new AdapterRegistry();
+          const profile = { home: dir, sandbox: path.join(dir, "fixture.sb") };
+          let releaseRenewal!: () => void;
+          const renewal = new Promise<void>((resolve) => { releaseRenewal = resolve; });
+          fixture.mock.method(accounts, "assertAvailable", (id: string) => assert.equal(id, accountId));
+          const prepare = fixture.mock.method(accounts, "prepareForLaunch", async () => {
+            await renewal;
+            return profile;
+          });
+          const launch = fixture.mock.method(registry.get("agy"), "runTurn", (input: AdapterRunInput) =>
+            registry.get("mock").runTurn({ ...input, prompt: '[MOCK:{"text":"Fixture launched."}]' }));
+          const engine = new PolySwarmEngine({ db, config, registry, agyAccounts: accounts });
+          try {
+            engine.addAgyCompanies([accountId]);
+            const swarm = await engine.createSwarm({ title: "AGY renewal guard", repo_root: repo });
+            const { worker } = await engine.addWorker({
+              swarm_id: swarm.id, name: "seat", company_id: companyId, role, workspace_mode: "inherit", brief: "Start",
+            });
+            await waitForCondition(() => prepare.mock.callCount() === 1);
+            assert.equal(db.getPendingDispatch(swarm.id, worker.name)?.status, "claimed");
+            assert.equal(launch.mock.callCount(), 0);
+
+            if (outcome.change === "disable") {
+              engine.handleCompaniesRequest({ op: "update", id: companyId, config: { enabled: false } });
+            }
+            if (outcome.change === "cooldown") db.setAgyCompanyCooldown(companyId, Date.now() + 60_000);
+            if (outcome.change === "cancel") {
+              db.disableAgyCompany(companyId);
+              assert.equal(engine.cancelWorkerTurn(swarm.id, worker.name), true);
+            }
+            const finished = outcome.change === "finish" ? engine.finishSwarm(swarm.id) : null;
+            releaseRenewal();
+            await finished;
+            await waitForCondition(() => !db.getPendingDispatch(swarm.id, worker.name) &&
+              db.getLatestWorkerTurn(swarm.id, worker.name)?.status !== "running");
+
+            const turn = db.getLatestWorkerTurn(swarm.id, worker.name);
+            assert.equal(launch.mock.callCount(), outcome.change === "none" ? 1 : 0);
+            assert.equal(turn?.status, outcome.status);
+            assert.equal(turn?.error_kind, outcome.error);
+            if ("message" in outcome) assert.match(turn?.error_message ?? "", outcome.message);
+            if (outcome.change === "none") {
+              assert.equal(launch.mock.calls[0]?.arguments[0].agyProfile, profile);
+              assert.equal(launch.mock.calls[0]?.arguments[0].mode, role === "author" ? "write" : "readonly");
+            }
+          } finally {
+            releaseRenewal();
+            engine.shutdown();
+            db.close();
+          }
+        });
+      }
     }
   });
 

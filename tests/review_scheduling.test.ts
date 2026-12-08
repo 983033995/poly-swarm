@@ -1270,7 +1270,10 @@ describe("review scheduling & delivery protocol gating", () => {
     await waitForCondition(() => rev2Cap.length === 1 && db.getWorker(swarm.id, "rev2")?.state === "waiting");
   });
 
-  it("re-injects verifier review protocol and pinned SHA context on permission_denied same-session recovery turns", async () => {
+  for (const [backend, model] of [
+    ["cursor", "gemini-2.5-pro"],
+    ["grok", "grok-4.7"],
+  ] as const) it(`re-injects ${backend} review protocol and pinned SHA evidence after a tool denial`, async () => {
     const repo = await initRepo();
     const dbDir = makeTempDir("poly-rev-perm-resume-");
     const { db, engine } = createTestEngine(path.join(dbDir, "state.db"));
@@ -1281,7 +1284,7 @@ describe("review scheduling & delivery protocol gating", () => {
     const revCalls: AdapterRunInput[] = [];
     let attemptInRound = 0;
     let round = 1;
-    installFakeAdapter(engine, "cursor", {
+    installFakeAdapter(engine, backend, {
       execute: async (input) => {
         revCalls.push(input);
         attemptInRound += 1;
@@ -1291,7 +1294,7 @@ describe("review scheduling & delivery protocol gating", () => {
           return {
             ok: false,
             errorKind: "permission_denied",
-            errorMessage: "Permission denied for bash. Readonly headless run.",
+            errorMessage: "Permission required: agent-memory__memory_context was not run, as a headless run cannot ask for approval.",
             sessionId: "perm-sess-1",
             outputText: "",
             toolCallsCount: 0,
@@ -1314,8 +1317,8 @@ describe("review scheduling & delivery protocol gating", () => {
     await engine.addWorker({
       swarm_id: swarm.id,
       name: "rev",
-      backend: "cursor",
-      model: "gemini-2.5-pro",
+      backend,
+      model,
       role: "verifier",
       review_of: author.name,
       brief: "Stand by.",
@@ -1327,7 +1330,7 @@ describe("review scheduling & delivery protocol gating", () => {
     await waitForCondition(() => revCalls.length === 2 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
 
     assert.equal(revCalls[1]!.sessionId, "perm-sess-1");
-    assert.match(revCalls[1]!.prompt, /Previous action .* was blocked|previous action bash was blocked/i);
+    assert.match(revCalls[1]!.prompt, /previous action agent-memory__memory_context was blocked/i);
     assert.match(revCalls[1]!.prompt, /VERIFIER REVIEW PROTOCOL/);
     assert.match(revCalls[1]!.prompt, /Poly Swarm publishes your final reply to the board.*Do not call poly_board_post/);
     assert.match(revCalls[1]!.prompt, /FIRST-ROUND REVIEW/);
@@ -1335,7 +1338,9 @@ describe("review scheduling & delivery protocol gating", () => {
 
     // Round 2: permission_denied on re-review -> same-session recovery turn MUST contain RE-REVIEW protocol & c2 SHA.
     const c2 = await commitInAuthor(author, "p2.ts", "export const p = 2;\n", "p2");
-    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}` });
+    const { message: c2Delivery } = await engine.postMessage({
+      swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}\nAuthor ran the p2 fixture checks.`,
+    });
     await waitForCondition(() => revCalls.length === 4 && db.getOpenDeliverable(author.id)?.state === "approved");
 
     assert.equal(revCalls[3]!.sessionId, "perm-sess-1");
@@ -1343,6 +1348,22 @@ describe("review scheduling & delivery protocol gating", () => {
     assert.match(revCalls[3]!.prompt, /Poly Swarm publishes your final reply to the board.*Do not call poly_board_post/);
     assert.match(revCalls[3]!.prompt, /RE-REVIEW/);
     assert.match(revCalls[3]!.prompt, new RegExp(`Review the submitted Git object: ${c2}\\.`));
+    if (backend === "grok") {
+      for (const [index, call] of revCalls.entries()) {
+        assert.equal(call.formalReview, true);
+        assert.equal(call.approvalBridge, undefined);
+        assert.match(call.prompt, /Do not call external MCP tools/);
+        assert.match(call.prompt, /If any required evidence is missing, unreadable or incomplete, report \[blocked\]/);
+        assert.match(call.prompt, /\+export const p = 1;/);
+        if (index >= 2) assert.match(call.prompt, /\+export const p = 2;/);
+      }
+      await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "[brief] @rev verify the revision again" });
+      await waitForCondition(() => revCalls.length === 6 && db.getWorker(swarm.id, "rev")?.state === "waiting");
+      for (const call of revCalls.slice(4)) {
+        assert.ok(call.prompt.includes(`Author-reported checks and delivery notes (board #${c2Delivery.seq}, @${author.name}; not independently verified)`));
+        assert.match(call.prompt, /Author ran the p2 fixture checks/);
+      }
+    }
   });
 
   it("pauses merge on in-flight or [blocked] same-SHA template re-review while preserving [review_pass] and leaving non-template waves unchanged", async () => {
