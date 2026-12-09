@@ -41,6 +41,7 @@ export function extractQoderResultCredits(
 
 export class QoderAdapter extends BaseCliAdapter {
   readonly id = "qoder" as const;
+  protected override readonly guardReadonlyExtraArgs = true;
   readonly capabilities: AdapterCapabilities = {
     supportsAcp: false,
     cliSupportsAcp: true,
@@ -64,7 +65,7 @@ export class QoderAdapter extends BaseCliAdapter {
     return mergeModelOptions(detected, fallback, override?.defaultModel, Date.now());
   }
 
-  buildCommand(input: AdapterRunInput): { args: string[] } {
+  buildCommand(input: AdapterRunInput): { args: string[]; trailingArgs: string[] } {
     const args: string[] = [
       "-p",
       "-w",
@@ -76,7 +77,7 @@ export class QoderAdapter extends BaseCliAdapter {
       args.push("-r", input.sessionId);
     }
     if (input.mode === "readonly") {
-      args.push("--permission-mode", "dont_ask", "--disallowed-tools", "Write,Edit,MultiEdit,NotebookEdit");
+      args.push("--permission-mode", "dont_ask", "--disallowed-tools", "Write,Edit,MultiEdit,NotebookEdit,Bash");
     } else {
       args.push("--yolo");
     }
@@ -84,8 +85,7 @@ export class QoderAdapter extends BaseCliAdapter {
     if (model) args.push("-m", model);
     const effort = input.effort ?? input.override?.defaultEffort;
     if (effort) args.push("--reasoning-effort", effort);
-    args.push(input.prompt);
-    return { args };
+    return { args, trailingArgs: ["--", input.prompt] };
   }
 
   protected handleStdoutLine(
