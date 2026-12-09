@@ -35,9 +35,12 @@ async function initTempRepo(): Promise<string> {
 /** Installed local CLIs so `selectBackend`/`evaluateCandidates` do not need real vendors. */
 function makeFakeBackends(dir: string) {
   const quota = path.join(dir, "fake-cli");
+  const marker = path.join(dir, "fake-cli-invocations.log");
   fs.writeFileSync(
     quota,
-    '#!/bin/sh\nif [ "$1" = --version ]; then echo "test 1.0"; exit 0; fi\necho "HTTP 429 quota exhausted" >&2\nexit 1\n',
+    '#!/bin/sh\nif [ "$1" = --version ]; then echo "test 1.0"; exit 0; fi\n' +
+      `printf '%s\\n' "$*" >> ${JSON.stringify(marker)}\n` +
+      'echo "HTTP 429 quota exhausted" >&2\nexit 1\n',
     { mode: 0o700 },
   );
   const config = loadPolySwarmConfig(path.join(dir, "backends.json"));
@@ -51,7 +54,15 @@ function makeFakeBackends(dir: string) {
     grok: { command: quota, defaultModel: "grok-4", defaultEffort: "high" },
     codebuddy: { enabled: false, defaultModel: "kimi-k3.1-pro" },
   };
-  return config;
+  return { config, marker };
+}
+
+async function waitForCondition(check: () => boolean, timeoutMs = 8_000): Promise<void> {
+  const started = Date.now();
+  while (!check()) {
+    if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for condition.");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 function addSeat(
@@ -107,7 +118,7 @@ describe("two-tier readonly sandbox policy", () => {
     const repo = await initTempRepo();
     const dataDir = makeTempDir("poly-sandbox-candidates-");
     const db = new PolySwarmDB(dataDir);
-    const config = makeFakeBackends(dataDir);
+    const { config } = makeFakeBackends(dataDir);
     const engine = new PolySwarmEngine({ db, config });
     try {
       await engine.refreshBackends();
@@ -147,6 +158,13 @@ describe("two-tier readonly sandbox policy", () => {
       await assert.rejects(engine.selectBackend({
         capability: "verifier", requireReadonly: true, requireOsSandbox: true, policy: strictPolicy,
         excludeBackends: ["codex"],
+      }), /No OS-level readonly sandbox/);
+      // Omitting requireOsSandbox must still infer the strict gate from the policy for verifier readonly selection.
+      assert.equal(await engine.selectBackend({
+        capability: "verifier", requireReadonly: true, policy: strictPolicy,
+      }), "codex");
+      await assert.rejects(engine.selectBackend({
+        capability: "verifier", requireReadonly: true, policy: strictPolicy, excludeBackends: ["codex"],
       }), /No OS-level readonly sandbox/);
       await assert.rejects(engine.addWorker({
         swarm_id: strict.id, name: "rev", role: "verifier", backend: "grok", review_of: "dev",
@@ -248,6 +266,138 @@ describe("two-tier readonly sandbox policy", () => {
       });
       assert.equal(legacy.review.sandbox_tier, null);
     } finally {
+      db.close();
+    }
+  });
+});
+
+describe("formal review startup gate for existing seats", () => {
+  function addExistingSeats(db: PolySwarmDB, swarmId: string, repo: string, reviewerBackend: BackendId): void {
+    db.addWorker({
+      swarm_id: swarmId, name: "dev", role: "author", capability: "author", backend: "agy",
+      model: "gemini-3.8-flash", workspace_mode: "inherit", workspace_path: repo,
+    });
+    db.addWorker({
+      swarm_id: swarmId, name: "rev", role: "verifier", capability: "verifier", backend: reviewerBackend,
+      model: reviewerBackend === "codex" ? "gpt-6.2-sol" : "grok-4",
+      workspace_mode: "inherit", workspace_path: repo, review_of: "dev",
+    });
+  }
+
+  it("blocks a pre-existing policy-level verifier after the strict policy is enabled, including retries", async () => {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-sandbox-existing-");
+    const db = new PolySwarmDB(dataDir);
+    const { config, marker } = makeFakeBackends(dataDir);
+    const engine = new PolySwarmEngine({ db, config });
+    try {
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({ title: "existing seat", repo_root: repo });
+      addExistingSeats(db, swarm.id, repo, "grok");
+
+      // The seat predates the strict policy: it was never rejected by addWorker/switchWorkerBackend.
+      const strict = await engine.updateDispatchPolicy({
+        scope: "session",
+        swarm_id: swarm.id,
+        patch: { require_os_sandbox_for_formal_merge: true },
+      });
+      assert.equal(strict.require_os_sandbox_for_formal_merge, true);
+
+      await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", channel: "main", tag: "brief",
+        text: "@rev [brief] review the current work",
+      });
+      await waitForCondition(() => db.listBoardMessagesByFilter(swarm.id, { sender: "rev", tags: ["blocked"] })
+        .some((message) => /Strict OS sandbox policy/.test(message.text)));
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "rev"), null, "a blocked review must not create a turn");
+      assert.equal(fs.existsSync(marker), false, "a blocked review must not launch the adapter");
+
+      const since = db.listBoardMessagesByFilter(swarm.id, { sender: "rev" }).at(-1)?.seq ?? 0;
+      await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", channel: "main", tag: "brief",
+        text: "@rev [brief] retry the review",
+      });
+      await waitForCondition(() => db.listBoardMessagesByFilter(swarm.id, {
+        sender: "rev", tags: ["blocked"], sinceSeq: since,
+      }).some((message) => /Strict OS sandbox policy/.test(message.text)));
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "rev"), null, "a retry must still be blocked");
+      assert.equal(fs.existsSync(marker), false, "a retry must not launch the adapter");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("blocks a recovered queued review dispatch for an existing policy-level verifier", async () => {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-sandbox-recovery-");
+    const { config, marker } = makeFakeBackends(dataDir);
+    let db = new PolySwarmDB(dataDir);
+    let engine = new PolySwarmEngine({ db, config });
+    let swarmId = "";
+    try {
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({ title: "recovered seat", repo_root: repo });
+      swarmId = swarm.id;
+      addExistingSeats(db, swarmId, repo, "grok");
+      await engine.updateDispatchPolicy({
+        scope: "session",
+        swarm_id: swarmId,
+        patch: { require_os_sandbox_for_formal_merge: true },
+      });
+
+      // Simulate a restart with an unclaimed formal review dispatch already queued.
+      engine.shutdown();
+      const posted = db.postBoardMessage({
+        swarm_id: swarmId, sender: "coordinator", channel: "main", tag: "brief",
+        text: "@rev [brief] resume the review",
+      });
+      db.enqueuePendingDispatch(swarmId, "rev", posted.message.seq);
+      db.close();
+
+      db = new PolySwarmDB(dataDir);
+      engine = new PolySwarmEngine({ db, config });
+      await waitForCondition(() => db.listBoardMessagesByFilter(swarmId, { sender: "rev", tags: ["blocked"] })
+        .some((message) => /Strict OS sandbox policy/.test(message.text)));
+      assert.equal(db.getLatestWorkerTurn(swarmId, "rev"), null, "recovery dispatch must not create a turn");
+      assert.equal(fs.existsSync(marker), false, "recovery dispatch must not launch the adapter");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("still starts an eligible OS sandbox verifier under the strict policy", async () => {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-sandbox-eligible-");
+    const db = new PolySwarmDB(dataDir);
+    const { config, marker } = makeFakeBackends(dataDir);
+    const engine = new PolySwarmEngine({ db, config });
+    try {
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({
+        title: "eligible seat", repo_root: repo,
+        policy: { require_os_sandbox_for_formal_merge: true },
+      });
+      addExistingSeats(db, swarm.id, repo, "codex");
+      await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", channel: "main", tag: "brief",
+        text: "@rev [brief] review the current work",
+      });
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "rev") !== null);
+      try {
+        await waitForCondition(() => fs.existsSync(marker), 5_000);
+      } catch {
+        throw new Error(
+          `the OS sandbox verifier must actually start the adapter ${JSON.stringify({
+            turn: db.getLatestWorkerTurn(swarm.id, "rev"),
+            messages: db.listBoardMessagesByFilter(swarm.id, {})
+              .map((message) => `${message.sender}:${message.tag}:${message.text.slice(0, 160)}`),
+          })}`,
+        );
+      }
+    } finally {
+      engine.shutdown();
       db.close();
     }
   });

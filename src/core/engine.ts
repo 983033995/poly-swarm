@@ -1903,7 +1903,11 @@ export class PolySwarmEngine extends EventEmitter {
     repoRoot?: string | null;
     /** Extra per-candidate check, used to keep G6 consistent with resolvable vendor families. */
     candidateAllowed?: (backend: BackendId, model: string | null) => boolean;
-    /** Formal-review selection under `require_os_sandbox_for_formal_merge`. */
+    /**
+     * Formal-review selection under `require_os_sandbox_for_formal_merge`.
+     * When omitted, a strict effective policy infers this for verifier
+     * capability in readonly mode, so a new call site cannot silently skip it.
+     */
     requireOsSandbox?: boolean;
   }): Promise<BackendId> {
     const healthList = await this.ensureHealthChecked();
@@ -1911,7 +1915,9 @@ export class PolySwarmEngine extends EventEmitter {
     const exclude = new Set(params.excludeBackends);
     const excludeFamilies = new Set(params.excludeVendorFamilies);
     const policy = params.policy ?? this.resolvePolicy();
-    const requireOsSandbox = params.requireOsSandbox === true;
+    const requireOsSandbox = params.requireOsSandbox ??
+      (policy.require_os_sandbox_for_formal_merge === true &&
+        params.capability === "verifier" && (params.requireReadonly ?? false));
     const candidates = this.backendCandidates(policy, params.capability, params.preferredBackends);
     const now = Date.now();
     const sandboxBlocked = new Set<BackendId>();
@@ -5457,6 +5463,26 @@ export class PolySwarmEngine extends EventEmitter {
       usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: null },
       durationMs: 0, toolCallsCount: 0, exitCode: 1, turnProtocol: "headless_cli",
     });
+    // Enforce the strict sandbox tier at the moment the review actually starts,
+    // not only when the seat is created or switched. Seats created before the
+    // policy was enabled, queued retries and recovery dispatches must never
+    // launch a policy-level readonly reviewer or let it touch review evidence.
+    if (worker.role === "verifier" && policy.require_os_sandbox_for_formal_merge === true &&
+        this.sandboxTierFor(worker.backend) !== "os_sandbox") {
+      const tier = this.sandboxTierFor(worker.backend);
+      const reason = `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) blocked verifier @${worker.name} before formal review: backend '${worker.backend}' only provides ${this.describeSandboxTier(tier)}. Bind an adapter with hasOsReadonlySandbox.`;
+      if (this.isSwarmOpen(swarmId) && this.isSeatActive(worker)) {
+        await this.postMessage({
+          swarm_id: swarmId,
+          sender: worker.name,
+          channel: parseChannelsJson(worker.channels_json)[0] || "main",
+          tag: "blocked",
+          text: `[blocked] @coordinator ${reason}`,
+          suppressWake: true,
+        });
+      }
+      return unavailableReview(reason);
+    }
     if (scheduled?.phase === "review" && !scheduledRevision && !pinnedReview) {
       return unavailableReview("No current clean Git revision is available for scheduled review.");
     }
