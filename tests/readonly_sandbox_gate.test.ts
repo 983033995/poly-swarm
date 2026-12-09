@@ -66,6 +66,15 @@ async function waitForCondition(check: () => boolean, timeoutMs = 8_000): Promis
   }
 }
 
+async function shutdownAndClose(engine: PolySwarmEngine, db: PolySwarmDB): Promise<void> {
+  engine.shutdown();
+  const active = (engine as unknown as { activeTurnPromises?: Map<string, Promise<unknown>> }).activeTurnPromises;
+  while (active && active.size > 0) {
+    await Promise.allSettled([...active.values()]);
+  }
+  db.close();
+}
+
 function addSeat(
   db: PolySwarmDB,
   swarmId: string,
@@ -428,10 +437,14 @@ describe("formal review startup gate for existing seats", () => {
       });
       await waitForCondition(() => fs.existsSync(marker), 8_000);
       assert.equal(db.getLatestWorkerTurn(swarm.id, "rev")?.backend, "codex");
+      await waitForCondition(() => {
+        const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+        return latest !== null && latest.backend === "codex" && latest.status !== "running"
+          && db.getWorker(swarm.id, "rev")?.state !== "working";
+      }, 10_000);
     } finally {
       releaseSnapshot?.();
-      engine.shutdown();
-      db.close();
+      await shutdownAndClose(engine, db);
     }
   });
 
@@ -455,6 +468,11 @@ describe("formal review startup gate for existing seats", () => {
       await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "rev") !== null);
       try {
         await waitForCondition(() => fs.existsSync(marker), 5_000);
+        await waitForCondition(() => {
+          const latest = db.getLatestWorkerTurn(swarm.id, "rev");
+          return latest !== null && latest.status !== "running"
+            && db.getWorker(swarm.id, "rev")?.state !== "working";
+        }, 10_000);
       } catch {
         throw new Error(
           `the OS sandbox verifier must actually start the adapter ${JSON.stringify({
@@ -465,8 +483,7 @@ describe("formal review startup gate for existing seats", () => {
         );
       }
     } finally {
-      engine.shutdown();
-      db.close();
+      await shutdownAndClose(engine, db);
     }
   });
 });
