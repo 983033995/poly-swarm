@@ -976,9 +976,14 @@ describe("company HTTP gate", () => {
       assert.equal(agents.status, 200);
 
       // New East Asian avatars are accepted by HTTP staff-roster validation while unknown ones are rejected.
+      assert.equal((await post("/api/staff-roster", {
+        op: "upsert",
+        member: { id: "http-ruolan", name: "若岚", avatar: "ruolan", backend: "codex", role: "author" },
+      }, { Origin: origin })).status, 403);
       const staffRes = await post("/api/staff-roster", {
         op: "upsert",
         member: { id: "http-ruolan", name: "若岚", avatar: "ruolan", backend: "codex", role: "author" },
+        action_token: engine.getUiActionToken(),
       }, { Origin: origin });
       assert.equal(staffRes.status, 200);
       const staffBody = (await staffRes.json()) as { staff_roster: Array<{ id: string; avatar: string }> };
@@ -986,6 +991,7 @@ describe("company HTTP gate", () => {
       const badAvatarRes = await post("/api/staff-roster", {
         op: "upsert",
         member: { id: "http-bad", name: "Bad", avatar: "not-a-valid-avatar", backend: "codex", role: "author" },
+        action_token: engine.getUiActionToken(),
       }, { Origin: origin });
       assert.equal(badAvatarRes.status, 400);
     } finally {

@@ -754,17 +754,27 @@ function extractStructured<T>(result: unknown): T | null {
 
 function readHttpActionToken(): string | null {
   const key = "poly-swarm.ui-action-token";
-  const url = new URL(window.location.href);
-  const token = new URLSearchParams(url.hash.slice(1)).get("action_token");
-  if (token !== null) {
-    url.hash = "";
-    window.history.replaceState(window.history.state, "", url);
-    if (/^[a-f0-9]{48}$/.test(token)) {
-      try { window.sessionStorage.setItem(key, token); } catch { /* this page still has the token */ }
-      return token;
+  const loc = window.location;
+  let token: string | null = null;
+  if (loc?.href) {
+    try {
+      const url = new URL(loc.href);
+      token = new URLSearchParams(url.hash.slice(1)).get("action_token");
+      if (token !== null) {
+        url.hash = "";
+        window.history?.replaceState?.(window.history.state, "", url);
+      }
+    } catch {
+      // Ignore malformed or synthetic URLs without a valid href.
     }
+  } else if (typeof loc?.hash === "string" && loc.hash) {
+    token = new URLSearchParams(loc.hash.replace(/^#/, "")).get("action_token");
   }
-  try { return window.sessionStorage.getItem(key); } catch { return null; }
+  if (token !== null && /^[a-f0-9]{48}$/.test(token)) {
+    try { window.sessionStorage?.setItem(key, token); } catch { /* this page still has the token */ }
+    return token;
+  }
+  try { return window.sessionStorage?.getItem(key) ?? null; } catch { return null; }
 }
 
 async function callBackendTool<T>(
