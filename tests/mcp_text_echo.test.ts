@@ -118,7 +118,7 @@ describe("buildModelText budget and prefix", () => {
   it("truncates oversized summaries to the 16 KiB serialized budget, keeps leading ids and marks omission", () => {
     const lines: string[] = ["- staff_id=first-seat · state=working"];
     for (let i = 0; i < 4000; i++) lines.push(`- 中文行 ${i} ${"内容".repeat(20)}`);
-    const text = buildModelText("Prefix survives.", [{ title: "Dump:", lines }]);
+    const text = buildModelText("Prefix survives.", [{ title: "Dump:", critical: true, lines }]);
     assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES, `serialized=${Buffer.byteLength(JSON.stringify(text), "utf8")}`);
     assert.ok(text.startsWith("Prefix survives."), text.slice(0, 80));
     assert.ok(text.includes("staff_id=first-seat"), "leading seat id must be kept");
@@ -128,7 +128,7 @@ describe("buildModelText budget and prefix", () => {
   it("decouples the text budget from structuredContent (a large structured payload never drops seats)", () => {
     const structuredContent = { blob: "x".repeat(40 * 1024), keep: "unchanged" };
     const before = JSON.stringify(structuredContent);
-    const text = buildModelText("Prefix.", [{ title: "Seats:", lines: ["- staff_id=st-author · state=working"] }], { structuredContent });
+    const text = buildModelText("Prefix.", [{ title: "Seats:", critical: true, lines: ["- staff_id=st-author · state=working"] }], { structuredContent });
     assert.equal(JSON.stringify(structuredContent), before, "structuredContent contract must not be mutated");
     assert.ok(text.includes("staff_id=st-author"), text);
     assert.ok(text.includes("state=working"), text);
@@ -148,7 +148,7 @@ describe("buildModelText budget and prefix", () => {
       i++;
     }
     assert.ok(i > 50, "test must build a near-ceiling list");
-    const text = buildModelText("Prefix.", [{ lines }]);
+    const text = buildModelText("Prefix.", [{ critical: true, lines }]);
     assert.equal(text, `Prefix.\n${lines.join("\n")}`, "complete text at the ceiling must be returned verbatim");
     assert.ok(!/omitted/.test(text));
     for (let k = 0; k < i; k++) assert.ok(text.includes(`staff_id=seat-${k}`), `seat-${k} dropped`);
@@ -163,9 +163,70 @@ describe("buildModelText budget and prefix", () => {
     assert.ok(/omitted \d+ line|prefix truncated/.test(text), "must disclose prefix/line truncation");
   });
 
+  it("yields a long prefix so main and review seats survive (dispatch receipt, 16,150/16,100 B)", () => {
+    const ser = (value: string) => Buffer.byteLength(JSON.stringify(value), "utf8");
+    for (const n of [16150, 16100]) {
+      const sections = formatScheduleReceiptText({
+        status: "dispatched", swarm_id: "sw-1",
+        plan: {
+          strategy: "auto", effective_strategy: "balanced", task: "write", risk: "normal",
+          primary: { staff_id: "primary-1", name: "Writer", backend: "codex", model: "m", company_id: "c", role: "author" },
+          reviewer: { staff_id: "review-1", name: "Reviewer", backend: "grok", model: "g", company_id: "c2", role: "verifier" },
+          reasons: [],
+        },
+        workers: ["w-1", "w-2"],
+      }, { workers: [{ name: "w-1", state: "working" }, { name: "w-2", state: "working" }] });
+      const text = buildModelText("B".repeat(n), sections);
+      assert.ok(ser(text) <= MCP_TEXT_SUMMARY_MAX_BYTES, `${n}: ${ser(text)}`);
+      assert.ok(/prefix truncated/.test(text), `${n}: long prefix must yield`);
+      for (const needle of ["status=dispatched", "swarm_id=sw-1", "staff_id=primary-1", "staff_id=review-1"]) {
+        assert.ok(text.includes(needle), `${n} missing ${needle}: ${text.slice(-200)}`);
+      }
+    }
+  });
+
+  it("yields a long prefix so council and development key blocks survive", () => {
+    const ser = (value: string) => Buffer.byteLength(JSON.stringify(value), "utf8");
+    const councilText = buildModelText("B".repeat(16210), formatCouncilPlanText({
+      plan_id: "plan-1", revision: 2, swarm_id: "sw-9", summary: "S".repeat(20000),
+      acceptance: ["A".repeat(4000)], council_workers: ["review-a", "review-b"], host_vendor_family: "openai",
+    }));
+    assert.ok(ser(councilText) <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    assert.ok(/prefix truncated/.test(councilText), "council long prefix must yield");
+    for (const needle of ["plan_id=plan-1", "swarm_id=sw-9", "council_workers=review-a"]) {
+      assert.ok(councilText.includes(needle), `council missing ${needle}: ${councilText.slice(-200)}`);
+    }
+
+    const devText = buildModelText("B".repeat(16210), formatDevelopmentPlanText({
+      state: "running", preview_id: "preview-9", run_id: "run-9", swarm_id: "sw-9",
+      candidate_sha: "c".repeat(40), title: "T".repeat(20000),
+      tasks: [{ id: "task-9", state: "integrated", sha: "d".repeat(40), reviews: [{ staff_id: "rev-9", required: true, state: "passed", sha: "d".repeat(40) }] }],
+      integration_reviews: [{ staff_id: "rev-int", required: true, state: "passed", sha: "e".repeat(40) }],
+    }));
+    assert.ok(ser(devText) <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    assert.ok(/prefix truncated/.test(devText), "development long prefix must yield");
+    for (const needle of ["preview_id=preview-9", "run_id=run-9", "swarm_id=sw-9", "task_id=task-9", "rev-9:passed"]) {
+      assert.ok(devText.includes(needle), `development missing ${needle}: ${devText.slice(-200)}`);
+    }
+
+    const previewText = buildModelText("B".repeat(16210), formatCouncilPreviewText({
+      routing_enabled: true, mode: "balanced",
+      council: {
+        enabled: true, mode: "dual_external", host_context: { host: "codex", vendor_family: "openai" },
+        primary_external: { staff_id: "st-p", name: "Primary", backend: "codex", model: "m", vendor_family: "openai" },
+        secondary_external: { staff_id: "st-s", name: "Second", backend: "grok", model: "g", vendor_family: "xai" },
+      },
+    }));
+    assert.ok(ser(previewText) <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    assert.ok(/prefix truncated/.test(previewText), "council preview long prefix must yield");
+    for (const needle of ["routing_enabled=true", "staff_id=st-p", "staff_id=st-s"]) {
+      assert.ok(previewText.includes(needle), `preview missing ${needle}: ${previewText.slice(-200)}`);
+    }
+  });
+
   it("counts JSON escaping toward the 16 KiB serialized text budget and keeps key IDs", () => {
     const backslashLine = `- blob=${"\\".repeat(10000)}`;
-    const text = buildModelText("Prefix.", [{ lines: ["- staff_id=st-author", backslashLine] }]);
+    const text = buildModelText("Prefix.", [{ critical: true, lines: ["- staff_id=st-author", backslashLine] }]);
     assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES, `serialized=${Buffer.byteLength(JSON.stringify(text), "utf8")}`);
     assert.ok(text.includes("staff_id=st-author"), "high-priority ID line must survive");
     assert.ok(/omitted \d+ line/.test(text), "escaping overflow must be disclosed");
@@ -173,7 +234,7 @@ describe("buildModelText budget and prefix", () => {
 
   it("truncates multibyte UTF-8 without splitting code points", () => {
     const lines = Array.from({ length: 3000 }, (_, i) => `- staff_id=席-${i} · 状态=运行中 · 说明=${"多字节".repeat(10)}`);
-    const text = buildModelText("前缀", [{ lines }]);
+    const text = buildModelText("前缀", [{ critical: true, lines }]);
     assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
     assert.equal(JSON.parse(JSON.stringify(text)), text, "no lone surrogates");
     assert.ok(text.includes("staff_id=席-0"), "leading multibyte id must be kept");
@@ -181,7 +242,7 @@ describe("buildModelText budget and prefix", () => {
   });
 
   it("skips an over-long line and keeps later short ids instead of stopping", () => {
-    const text = buildModelText("Prefix.", [{ lines: [
+    const text = buildModelText("Prefix.", [{ critical: true, lines: [
       `- summary=${"S".repeat(20000)}`,
       "- swarm_id=sw-1 · status=ready",
       "- staff_id=st-1 · state=working",
@@ -197,7 +258,7 @@ describe("buildModelText budget and prefix", () => {
     const base = "B".repeat(16250);
     assert.ok(Buffer.byteLength(JSON.stringify(base), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
     const seatLine = `- staff_id=st-author · name=${"N".repeat(110)} · state=working`;
-    const text = buildModelText(base, [{ title: "Seats:", lines: [seatLine] }]);
+    const text = buildModelText(base, [{ title: "Seats:", critical: true, lines: [seatLine] }]);
     assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
     assert.ok(text.includes("staff_id=st-author"), text.slice(-200));
     assert.ok(/prefix truncated/.test(text), "long prefix must be shortened and disclosed");
