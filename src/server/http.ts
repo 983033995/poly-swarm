@@ -24,6 +24,7 @@ import {
 import type {
   BackendId,
   CapabilityTag,
+  DashboardSnapshot,
   DispatchPolicyLayerConfig,
   RealBackendId,
   StaffAvatarId,
@@ -54,7 +55,6 @@ const APPROVAL_RESPOND_BODY = z.object({
   swarm_id: z.string().min(1),
   approval_id: z.string().min(1),
   decision: z.enum(["allow_once", "reject_once"]),
-  action_token: z.string().optional(),
 });
 
 function originMatchesBoundPort(originHeader: string, boundPort: number): boolean {
@@ -65,10 +65,10 @@ function originMatchesBoundPort(originHeader: string, boundPort: number): boolea
     return false;
   }
   const host = origin.hostname.toLowerCase();
-  return origin.protocol === "http:" && ALLOWED_LOCAL_HOSTS.has(host) && origin.port === String(boundPort);
+  return originHeader === origin.origin && origin.protocol === "http:" && ALLOWED_LOCAL_HOSTS.has(host) &&
+    Number(origin.port || 80) === boundPort;
 }
 
-/** UI mutations share one gate: loopback socket, exact bound-port Origin, then action token. */
 function assertUiOrigin(req: http.IncomingMessage, server: http.Server): void {
   const address = server.address();
   const boundPort = address && typeof address === "object" ? address.port : null;
@@ -78,10 +78,21 @@ function assertUiOrigin(req: http.IncomingMessage, server: http.Server): void {
   }
 }
 
-function assertUiActionToken(engine: PolySwarmEngine, provided: string): void {
+function assertUiActionToken(engine: PolySwarmEngine, provided: unknown): void {
   if (!engine.matchesUiActionToken(provided)) {
     throw new HttpError(403, "Forbidden action token");
   }
+}
+
+function isReadOnlyPost(pathname: string, op: unknown): boolean {
+  // Deliverable-workflow "get" is not exempt: legacy drafts can be persisted on read.
+  return (pathname === "/api/team-workflow-default" && op === "get") ||
+    (pathname === "/api/development-plan" && (op === "preview" || op === "status"));
+}
+
+function publicDashboardSnapshot(snapshot: DashboardSnapshot): Omit<DashboardSnapshot, "ui_action_token"> {
+  const { ui_action_token: _actionToken, ...rest } = snapshot;
+  return rest;
 }
 
 const STAFF_ROSTER_BODY = z.object({
@@ -161,34 +172,26 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         sendJson(res, 403, { error: "Forbidden host header" });
         return;
       }
+      const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+      let postBody: Record<string, unknown> = {};
       if (req.method === "POST") {
         const fetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
         if (fetchSite === "cross-site") {
           sendJson(res, 403, { error: "Forbidden cross-site request" });
           return;
         }
-        const originHeader = String(req.headers.origin || "").trim();
-        if (originHeader) {
-          let originHost = "";
-          try {
-            originHost = new URL(originHeader).hostname.toLowerCase();
-          } catch {
-            sendJson(res, 403, { error: "Forbidden origin header" });
-            return;
-          }
-          if (!ALLOWED_LOCAL_HOSTS.has(originHost)) {
-            sendJson(res, 403, { error: "Forbidden origin header" });
-            return;
-          }
-        }
         const ct = String(req.headers["content-type"] || "").toLowerCase();
         if (!ct.includes("application/json")) {
           sendJson(res, 415, { error: "Unsupported Media Type: expected application/json" });
           return;
         }
+        assertUiOrigin(req, server);
+        const { action_token, ...body } = await readJsonBody(req);
+        if (!isReadOnlyPost(url.pathname, body.op)) {
+          assertUiActionToken(engine, req.headers["x-poly-swarm-action-token"] ?? action_token);
+        }
+        postBody = body;
       }
-
-      const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
 
       if (req.method === "GET" && url.pathname === "/codex") {
         const swarmId = url.searchParams.get("swarm_id")?.trim();
@@ -242,7 +245,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           autoSelectLatest: autoSelect === "1",
           bind: false,
         });
-        sendJson(res, 200, snap);
+        sendJson(res, 200, publicDashboardSnapshot(snap));
         return;
       }
 
@@ -255,40 +258,31 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/team-workflow-default") {
-        assertUiOrigin(req, server);
-        const {action_token, ...raw} = await readJsonBody(req);
-        if (raw.op !== "get") assertUiActionToken(engine, typeof action_token === "string" ? action_token : "");
-        const parsed = TEAM_WORKFLOW_DEFAULT_REQUEST.safeParse(raw);
+        const parsed = TEAM_WORKFLOW_DEFAULT_REQUEST.safeParse(postBody);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         sendJson(res, 200, await teamWorkflowDefaultAction(engine, parsed.data));
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/deliverable-workflow") {
-        assertUiOrigin(req, server);
-        const raw = await readJsonBody(req);
-        if (raw.op !== "get") assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
-        const parsed = DELIVERABLE_REQUEST.safeParse(raw);
+        const parsed = DELIVERABLE_REQUEST.safeParse(postBody);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         sendJson(res, 200, await deliverableAction(engine, parsed.data));
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/development-plan") {
-        assertUiOrigin(req, server);
-        const raw = await readJsonBody(req);
-        if (raw.op !== "preview" && raw.op !== "status") {
-          assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
-        }
-        const { action_token: _actionToken, ...request } = raw;
-        sendJson(res, 200, await developmentPlanAction(engine, request));
+        sendJson(res, 200, await developmentPlanAction(engine, postBody));
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/team-action") {
-        const body = TEAM_ACTION_SCHEMA.safeParse(await readJsonBody(req));
+        const body = TEAM_ACTION_SCHEMA.safeParse(postBody);
         if (!body.success) throw new HttpError(400, z.prettifyError(body.error));
-        sendJson(res, 200, await runTeamAction(engine, body.data));
+        const result = await runTeamAction(engine, body.data);
+        sendJson(res, 200, "snapshot" in result && result.snapshot
+          ? { ...result, snapshot: publicDashboardSnapshot(result.snapshot) }
+          : result);
         return;
       }
 
@@ -298,7 +292,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/preferences") {
-        const body = PREFERENCES_BODY.safeParse(await readJsonBody(req));
+        const body = PREFERENCES_BODY.safeParse(postBody);
         if (!body.success) throw new HttpError(400, z.prettifyError(body.error));
         sendJson(res, 200, { ui_preferences: engine.setUiPreferences(body.data) });
         return;
@@ -306,7 +300,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
 
       if (url.pathname === "/api/agy-companies" && (req.method === "GET" || req.method === "POST")) {
         const parsed = AGY_COMPANY_REQUEST.safeParse(
-          req.method === "GET" ? { op: "list" } : await readJsonBody(req),
+          req.method === "GET" ? { op: "list" } : postBody,
         );
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         sendJson(res, 200, engine.handleAgyCompanies(parsed.data));
@@ -321,10 +315,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           sendJson(res, 200, engine.handleCompaniesRequest(request));
           return;
         }
-        assertUiOrigin(req, server);
-        const raw = await readJsonBody(req);
-        assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
-        const parsed = COMPANY_REQUEST.safeParse(raw);
+        const parsed = COMPANY_REQUEST.safeParse(postBody);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         sendJson(res, 200, engine.handleCompaniesRequest(parsed.data));
         return;
@@ -335,10 +326,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           sendJson(res, 200, engine.handleCustomAgentsRequest({ op: "list" }));
           return;
         }
-        assertUiOrigin(req, server);
-        const raw = await readJsonBody(req);
-        assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
-        const parsed = CUSTOM_AGENT_REQUEST.safeParse(raw);
+        const parsed = CUSTOM_AGENT_REQUEST.safeParse(postBody);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         sendJson(res, 200, engine.handleCustomAgentsRequest(parsed.data));
         return;
@@ -357,10 +345,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/team-flow") {
-        assertUiOrigin(req, server);
-        const raw = await readJsonBody(req);
-        assertUiActionToken(engine, typeof raw.action_token === "string" ? raw.action_token : "");
-        const parsed = TEAM_FLOW_REQUEST.safeParse(raw);
+        const parsed = TEAM_FLOW_REQUEST.safeParse(postBody);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         const { op, mode, enabled, active_mode, modes, expected_revision, swarm_id, repo_root } = parsed.data;
         const target = {
@@ -399,7 +384,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/staff-roster") {
-        const parsed = STAFF_ROSTER_BODY.safeParse(await readJsonBody(req));
+        const parsed = STAFF_ROSTER_BODY.safeParse(postBody);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
         const { op, id, member } = parsed.data;
         if (op === "list") {
@@ -429,7 +414,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/focus") {
-        const body = await readJsonBody(req);
+        const body = postBody;
         const tab = body.tab;
         const focus = engine.setUiFocus({
           ...(typeof body.swarm_id === "string" || body.swarm_id === null
@@ -467,7 +452,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/backend-config") {
-        const body = await readJsonBody(req);
+        const body = postBody;
         const rawUpdates = Array.isArray(body.updates) ? body.updates : [];
         const updates = rawUpdates
           .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
@@ -490,7 +475,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         const backendConfigs = await engine.updateBackendConfigs(updates);
         const swarmId = typeof body.swarm_id === "string" ? body.swarm_id : null;
         const snapshot = await engine.getDashboardSnapshot(swarmId);
-        sendJson(res, 200, { backend_configs: backendConfigs, snapshot });
+        sendJson(res, 200, { backend_configs: backendConfigs, snapshot: publicDashboardSnapshot(snapshot) });
         return;
       }
 
@@ -516,7 +501,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/policy") {
-        const body = await readJsonBody(req);
+        const body = postBody;
         const scope = String(body.scope || "");
         if (!["global_ui", "project", "session"].includes(scope)) {
           throw new HttpError(400, `Unsupported policy scope '${scope}'`);
@@ -539,7 +524,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           reset: Boolean(body.reset),
         });
         const snapshot = await engine.getDashboardSnapshot(swarmId, { surface, repoRoot });
-        sendJson(res, 200, { dispatch_policy: dispatchPolicy, snapshot });
+        sendJson(res, 200, { dispatch_policy: dispatchPolicy, snapshot: publicDashboardSnapshot(snapshot) });
         return;
       }
 
@@ -594,7 +579,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/board") {
-        const body = await readJsonBody(req);
+        const body = postBody;
         const swarmId = String(body.swarm_id || "");
         const suppressWake = Boolean(body.suppress_wake);
         let repairRecovery: z.infer<typeof REPAIR_RECOVERY_INPUT_SCHEMA> | null = null;
@@ -623,10 +608,8 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/approvals/respond") {
-        assertUiOrigin(req, server);
-        const parsed = APPROVAL_RESPOND_BODY.safeParse(await readJsonBody(req));
+        const parsed = APPROVAL_RESPOND_BODY.safeParse(postBody);
         if (!parsed.success) throw new HttpError(400, z.prettifyError(parsed.error));
-        assertUiActionToken(engine, parsed.data.action_token ?? "");
         try {
           const record = engine.respondApproval({
             swarm_id: parsed.data.swarm_id,
@@ -642,7 +625,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
       }
 
       if (req.method === "POST" && url.pathname === "/api/worker-action") {
-        const body = await readJsonBody(req);
+        const body = postBody;
         const action = String(body.action || "");
         try {
           if (action === "refresh_backends") {
@@ -781,12 +764,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
     console.error(`[poly-swarm] HTTP dashboard error on port ${port}:`, err);
   });
 
-  server.listen(port, "127.0.0.1", () => {
-    const address = server.address();
-    if (address && typeof address === "object") {
-      console.error(`[poly-swarm] HTTP dashboard listening at http://127.0.0.1:${address.port}`);
-    }
-  });
+  server.listen(port, "127.0.0.1");
 
   return server;
 }
