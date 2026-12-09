@@ -559,6 +559,7 @@ let lastSyncedDetailKey: string | null = null;
 let lastTrackedWorkerState: WorkerState | null = null;
 const chatEventCursors = new Map<string, number>();
 let workbenchDisposed = false;
+let workbenchEpoch = 0;
 let visibilityListener: (() => void) | null = null;
 let dashboardKeydownListener: ((event: KeyboardEvent) => void) | null = null;
 let dashboardScrollListener: ((event: Event) => void) | null = null;
@@ -1405,58 +1406,76 @@ function isWorkbenchHidden(): boolean {
   return false;
 }
 
-const pollScheduler = createPollScheduler<{
-  snap: DashboardSnapshot;
-  surf: "workbench" | "global";
-  request: number;
-}>({
-  isHidden: isWorkbenchHidden,
-  shouldDeferPoll,
-  getDelay: () =>
-    nextPollDelay(state.snapshot, {
-      hidden: isWorkbenchHidden(),
-      surface: currentSurface(),
-      readOnlyArchive: state.historyBrowsingMode,
-      hasPendingCatchUp: hasPendingLiveTurnRecovery(),
-    }),
-  fetch: async () => {
-    const surf = currentSurface();
-    const request = ++dashboardRequest;
-    const scope =
-      surf === "global" &&
-      state.globalTab === "hr" &&
-      state.selectedSwarmId;
-    const target = dashboardTarget({
-      surface: surf,
-      swarmId: state.selectedSwarmId,
-      teamId: state.selectedTeamId,
-      conversationId: state.conversationId,
-      repoRoot: state.repoRoot,
-      historySwarmId: state.historySwarmId,
-    });
-    if (scope) {
-      target.args.swarm_id = scope;
-      delete target.args.conversation_id;
-      delete target.args.repo_root;
-    }
-    const query = new URLSearchParams(
-      Object.entries(target.args).map(([k, v]) => [k, typeof v === "boolean" ? (v ? "1" : "0") : v]),
-    ).toString();
-    const snap = await callBackendTool<DashboardSnapshot>(
-      "app_get_dashboard",
-      target.args,
-      { method: "GET", url: `/api/dashboard?${query}` },
-    );
-    return { snap, surf, request };
-  },
-  isCurrent: ({ surf, request }) => request === dashboardRequest && surf === currentSurface(),
-  apply: async ({ snap, surf, request }, ctx) => {
-    await applyDashboardPollResult(snap, surf, request, ctx);
-  },
-  onError: (err, ctx) => {
-    if (!ctx.fromPoll) showToast(String(err));
-  },
-});
+function isSessionPollCurrent(expectedSessionEpoch: number, expectedPollEpoch: number): boolean {
+  return (
+    !workbenchDisposed &&
+    expectedSessionEpoch === workbenchEpoch &&
+    expectedPollEpoch === pollScheduler.currentEpoch
+  );
+}
+
+function buildPollScheduler() {
+  return createPollScheduler<{
+    snap: DashboardSnapshot;
+    surf: "workbench" | "global";
+    request: number;
+    sessionEpoch: number;
+  }>({
+    isHidden: isWorkbenchHidden,
+    shouldDeferPoll,
+    getDelay: () =>
+      nextPollDelay(state.snapshot, {
+        hidden: isWorkbenchHidden(),
+        surface: currentSurface(),
+        readOnlyArchive: state.historyBrowsingMode,
+        hasPendingCatchUp: hasPendingLiveTurnRecovery(),
+      }),
+    fetch: async () => {
+      const surf = currentSurface();
+      const request = ++dashboardRequest;
+      const sessionEpoch = workbenchEpoch;
+      const scope =
+        surf === "global" &&
+        state.globalTab === "hr" &&
+        state.selectedSwarmId;
+      const target = dashboardTarget({
+        surface: surf,
+        swarmId: state.selectedSwarmId,
+        teamId: state.selectedTeamId,
+        conversationId: state.conversationId,
+        repoRoot: state.repoRoot,
+        historySwarmId: state.historySwarmId,
+      });
+      if (scope) {
+        target.args.swarm_id = scope;
+        delete target.args.conversation_id;
+        delete target.args.repo_root;
+      }
+      const query = new URLSearchParams(
+        Object.entries(target.args).map(([k, v]) => [k, typeof v === "boolean" ? (v ? "1" : "0") : v]),
+      ).toString();
+      const snap = await callBackendTool<DashboardSnapshot>(
+        "app_get_dashboard",
+        target.args,
+        { method: "GET", url: `/api/dashboard?${query}` },
+      );
+      return { snap, surf, request, sessionEpoch };
+    },
+    isCurrent: ({ surf, request, sessionEpoch }) =>
+      !workbenchDisposed &&
+      sessionEpoch === workbenchEpoch &&
+      request === dashboardRequest &&
+      surf === currentSurface(),
+    apply: async ({ snap, surf, request, sessionEpoch }, ctx) => {
+      await applyDashboardPollResult(snap, surf, request, sessionEpoch, ctx);
+    },
+    onError: (err, ctx) => {
+      if (!ctx.fromPoll) showToast(String(err));
+    },
+  });
+}
+
+let pollScheduler = buildPollScheduler();
 
 async function refreshDashboard(fromPoll = false, forceDetail = false): Promise<void> {
   await pollScheduler.trigger({
@@ -1470,8 +1489,10 @@ async function applyDashboardPollResult(
   snap: DashboardSnapshot,
   surf: "workbench" | "global",
   request: number,
+  sessionEpoch: number,
   ctx: { epoch: number; fromPoll: boolean; forceDetail: boolean; skipNoopRender: boolean },
 ): Promise<void> {
+  if (!isSessionPollCurrent(sessionEpoch, ctx.epoch) || request !== dashboardRequest) return;
   acceptSessionSnapshot(snap);
   void refreshDeliverableWorkflowRun();
 
@@ -1568,10 +1589,12 @@ async function applyDashboardPollResult(
       await refreshWorkerDetail(snap.swarm.id, state.selectedWorkerName, focusChangedWorker, false, {
         detailKey: syncPlan.detailKey,
         expectedEpoch: ctx.epoch,
+        expectedSessionEpoch: sessionEpoch,
       });
     } else if (syncPlan.reloadTurnEvents && syncPlan.turnId && snap.swarm && state.selectedWorkerName) {
       await refreshTurnEvents(syncPlan.turnId, false, {
         expectedEpoch: ctx.epoch,
+        expectedSessionEpoch: sessionEpoch,
         expectedSwarmId: snap.swarm.id,
         expectedWorkerName: state.selectedWorkerName,
         expectedWorkerState: syncPlan.nextWorkerState,
@@ -1580,6 +1603,7 @@ async function applyDashboardPollResult(
       await fetchLiveTurnEventsDelta(syncPlan.turnId, syncPlan.afterEventId, {
         isCatchUp: syncPlan.isCatchUp,
         expectedEpoch: ctx.epoch,
+        expectedSessionEpoch: sessionEpoch,
         expectedSwarmId: snap.swarm.id,
         expectedWorkerName: state.selectedWorkerName,
         expectedWorkerState: syncPlan.nextWorkerState,
@@ -1592,7 +1616,7 @@ async function applyDashboardPollResult(
   if (surf === "global" && state.globalTab === "hr" && !state.modelsLoaded && !state.modelsLoading) {
     void loadBackendModels(false);
   }
-  if (request !== dashboardRequest || ctx.epoch !== pollScheduler.currentEpoch || isWorkbenchHidden()) return;
+  if (request !== dashboardRequest || !isSessionPollCurrent(sessionEpoch, ctx.epoch) || isWorkbenchHidden()) return;
   if (ctx.skipNoopRender && computeRenderDigest() === state.lastRenderDigest) return;
   if (paintedBeforeDetail && computeRenderDigest() === state.lastRenderDigest) return;
   render();
@@ -1601,7 +1625,7 @@ async function applyDashboardPollResult(
 function makeWorkbenchCatchUpController(
   turnId: string,
   req: number,
-  guard: { expectedEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
+  guard: { expectedEpoch: number; expectedSessionEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
 ): TurnCatchUpController {
   return {
     getTurnEvents: () => state.turnEvents,
@@ -1617,9 +1641,8 @@ function makeWorkbenchCatchUpController(
       pendingCatchUp = next;
     },
     isCurrent: () =>
-      !workbenchDisposed &&
+      isSessionPollCurrent(guard.expectedSessionEpoch, guard.expectedEpoch) &&
       req === turnEventsRequest &&
-      guard.expectedEpoch === pollScheduler.currentEpoch &&
       state.selectedSwarmId === guard.expectedSwarmId &&
       state.selectedWorkerName === guard.expectedWorkerName &&
       state.selectedTurnId === turnId &&
@@ -1642,7 +1665,7 @@ async function runBoundedTurnCatchUp(
   turnId: string,
   startAfterId: number,
   targetEventId: number | null,
-  guard: { expectedEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
+  guard: { expectedEpoch: number; expectedSessionEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
 ): Promise<void> {
   if (turnFullLoadInFlightTurnId === turnId) return;
   const req = ++turnEventsRequest;
@@ -1661,20 +1684,21 @@ async function fetchLiveTurnEventsDelta(
   opts: {
     isCatchUp: boolean;
     expectedEpoch: number;
+    expectedSessionEpoch?: number;
     expectedSwarmId: string;
     expectedWorkerName: string;
     expectedWorkerState: WorkerState | null;
   },
 ): Promise<void> {
   if (turnFullLoadInFlightTurnId === turnId) return;
+  const expectedSessionEpoch = opts.expectedSessionEpoch ?? workbenchEpoch;
   if (!opts.isCatchUp) {
     if (turnEventsTurnId !== turnId) return;
     const req = ++turnEventsRequest;
     const data = await fetchTurnEvents(turnId, afterEventId);
     if (
-      workbenchDisposed ||
+      !isSessionPollCurrent(expectedSessionEpoch, opts.expectedEpoch) ||
       req !== turnEventsRequest ||
-      opts.expectedEpoch !== pollScheduler.currentEpoch ||
       state.selectedSwarmId !== opts.expectedSwarmId ||
       state.selectedWorkerName !== opts.expectedWorkerName ||
       turnFullLoadInFlightTurnId === turnId ||
@@ -1705,12 +1729,12 @@ async function fetchLiveTurnEventsDelta(
   const targetEventId = pendingCatchUp?.turnId === turnId ? pendingCatchUp.targetEventId : null;
   await runBoundedTurnCatchUp(turnId, afterEventId, targetEventId, {
     expectedEpoch: opts.expectedEpoch,
+    expectedSessionEpoch,
     expectedSwarmId: opts.expectedSwarmId,
     expectedWorkerName: opts.expectedWorkerName,
   });
   if (
-    !workbenchDisposed &&
-    opts.expectedEpoch === pollScheduler.currentEpoch &&
+    isSessionPollCurrent(expectedSessionEpoch, opts.expectedEpoch) &&
     state.selectedSwarmId === opts.expectedSwarmId &&
     state.selectedWorkerName === opts.expectedWorkerName &&
     opts.expectedWorkerState
@@ -1724,10 +1748,11 @@ async function refreshWorkerDetail(
   name: string,
   forceResetTurn = false,
   _explicitTrigger = false,
-  syncMeta?: { detailKey?: string | null; expectedEpoch?: number },
+  syncMeta?: { detailKey?: string | null; expectedEpoch?: number; expectedSessionEpoch?: number },
 ): Promise<void> {
   const req = ++workerDetailRequest;
   const expectedEpoch = syncMeta?.expectedEpoch ?? pollScheduler.currentEpoch;
+  const expectedSessionEpoch = syncMeta?.expectedSessionEpoch ?? workbenchEpoch;
   const prevState = lastTrackedWorkerState;
   const detail = await callBackendTool<WorkerDetailPayload>(
     "app_get_worker_detail",
@@ -1738,9 +1763,8 @@ async function refreshWorkerDetail(
     },
   );
   if (
-    workbenchDisposed ||
+    !isSessionPollCurrent(expectedSessionEpoch, expectedEpoch) ||
     req !== workerDetailRequest ||
-    expectedEpoch !== pollScheduler.currentEpoch ||
     state.selectedSwarmId !== swarmId ||
     state.selectedWorkerName !== name
   ) {
@@ -1771,6 +1795,7 @@ async function refreshWorkerDetail(
     await reconcilePostDetailTurnEvents(
       makeWorkbenchCatchUpController("", ++turnEventsRequest, {
         expectedEpoch,
+        expectedSessionEpoch,
         expectedSwarmId: swarmId,
         expectedWorkerName: name,
       }),
@@ -1791,6 +1816,7 @@ async function refreshWorkerDetail(
   await reconcilePostDetailTurnEvents(
     makeWorkbenchCatchUpController(selectedTurnId, eventsReq, {
       expectedEpoch,
+      expectedSessionEpoch,
       expectedSwarmId: swarmId,
       expectedWorkerName: name,
     }),
@@ -1823,6 +1849,7 @@ async function refreshTurnEvents(
   incremental: boolean,
   recoveryOpts?: {
     expectedEpoch: number;
+    expectedSessionEpoch?: number;
     expectedSwarmId: string;
     expectedWorkerName: string;
     expectedWorkerState: WorkerState | null;
@@ -1830,6 +1857,7 @@ async function refreshTurnEvents(
 ): Promise<void> {
   const req = ++turnEventsRequest;
   const expectedEpoch = recoveryOpts?.expectedEpoch ?? pollScheduler.currentEpoch;
+  const expectedSessionEpoch = recoveryOpts?.expectedSessionEpoch ?? workbenchEpoch;
   const expectedSwarm = recoveryOpts?.expectedSwarmId ?? state.selectedSwarmId;
   const expectedWorker = recoveryOpts?.expectedWorkerName ?? state.selectedWorkerName;
   if (!incremental) {
@@ -1842,9 +1870,8 @@ async function refreshTurnEvents(
   try {
     const data = await fetchTurnEvents(turnId, after);
     if (
-      workbenchDisposed ||
+      !isSessionPollCurrent(expectedSessionEpoch, expectedEpoch) ||
       req !== turnEventsRequest ||
-      expectedEpoch !== pollScheduler.currentEpoch ||
       state.selectedSwarmId !== expectedSwarm ||
       state.selectedWorkerName !== expectedWorker ||
       state.selectedTurnId !== turnId
@@ -1909,6 +1936,7 @@ async function refreshTurnEvents(
     if (gap.catchUpAfterId !== null) {
       await runBoundedTurnCatchUp(turnId, gap.catchUpAfterId, gap.targetEventId, {
         expectedEpoch,
+        expectedSessionEpoch,
         expectedSwarmId: expectedSwarm,
         expectedWorkerName: expectedWorker,
       });
@@ -1925,6 +1953,7 @@ async function loadTraceEvents(turnId: string): Promise<void> {
   const req = ++turnEventsRequest;
   const expectedSwarm = state.selectedSwarmId;
   const expectedEpoch = pollScheduler.currentEpoch;
+  const expectedSessionEpoch = workbenchEpoch;
   const seeded =
     detail.events_by_turn?.[turnId] ??
     (detail.turns[0]?.id === turnId ? detail.latest_turn_events : []);
@@ -1943,9 +1972,8 @@ async function loadTraceEvents(turnId: string): Promise<void> {
         state.tracePage = next;
       },
       isCurrent: (page) =>
-        !workbenchDisposed &&
+        isSessionPollCurrent(expectedSessionEpoch, expectedEpoch) &&
         req === turnEventsRequest &&
-        expectedEpoch === pollScheduler.currentEpoch &&
         state.selectedSwarmId === expectedSwarm &&
         state.selectedWorkerName === detail.worker.name &&
         state.selectedTurnId === turnId &&
@@ -1967,13 +1995,13 @@ async function loadChatEvents(turnId: string): Promise<void> {
   const initialEvents = existingPage ? existingPage.events : getChatEventsForTurn(state, detail, turn);
   const expectedSwarm = state.selectedSwarmId;
   const expectedEpoch = pollScheduler.currentEpoch;
+  const expectedSessionEpoch = workbenchEpoch;
   await executeChatEventsLoad(
     {
       pages: state.chatEventPages,
       cursors: chatEventCursors,
       isCurrent: (page) =>
-        !workbenchDisposed &&
-        expectedEpoch === pollScheduler.currentEpoch &&
+        isSessionPollCurrent(expectedSessionEpoch, expectedEpoch) &&
         state.selectedSwarmId === expectedSwarm &&
         state.chatEventPages.get(turnId) === page &&
         state.selectedWorkerName === detail.worker.name,
@@ -7375,8 +7403,10 @@ function cleanupGraphObservers(): void {
 
 export function disposeEmbeddedWorkbench(): void {
   workbenchDisposed = true;
+  workbenchEpoch += 1;
   connected = false;
   embeddedSwarmId = null;
+  mcpApp = null;
   pollScheduler.dispose();
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
@@ -7424,6 +7454,9 @@ export function disposeEmbeddedWorkbench(): void {
   }
   dashboardRequest += 1;
   candidateRequest += 1;
+  state.snapshot = null;
+  state.lastRenderDigest = "";
+  resetWorkerSelection();
   resetDetailSyncState();
 }
 
@@ -7444,7 +7477,7 @@ type EmbeddedWorkbench = { app: App; rootId: string; swarmId: string };
 
 export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<void> {
   const firstOpen = embeddedSwarmId === null;
-  if (!firstOpen && embeddedSwarmId !== input.swarmId) {
+  if ((!firstOpen && embeddedSwarmId !== input.swarmId) || (firstOpen && state.selectedSwarmId !== input.swarmId)) {
     pollScheduler.bumpEpoch();
     ++dashboardRequest;
     state.selectedSwarmId = input.swarmId;
@@ -7452,7 +7485,9 @@ export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<v
     state.historyBrowsingMode = state.historyDrawerOpen = state.globalOverride = false;
     state.surfaceMode = "workbench";
     state.snapshot = null;
+    state.lastRenderDigest = "";
     resetWorkerSelection();
+    resetDetailSyncState();
   }
   embeddedSwarmId = input.swarmId;
   workbenchDisposed = false;
@@ -7465,6 +7500,12 @@ export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<v
 
 export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void> {
   if (embedded) dashboardRootId = embedded.rootId;
+  // Dispose any prior scheduler instance and rebuild a fresh active one so re-entry after
+  // disposeEmbeddedWorkbench() restores full refresh + periodic polling.
+  pollScheduler.dispose();
+  pollScheduler = buildPollScheduler();
+  workbenchEpoch += 1;
+  const sessionEpoch = workbenchEpoch;
   workbenchDisposed = false;
   applyPreferences();
   if (!visibilityListener) {
@@ -7692,12 +7733,15 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
       const result = await callBackendTool<{ ui_preferences: UiPreferencesRecord }>(
         "app_preferences", { op: "get" }, { method: "GET", url: "/api/preferences" },
       );
+      if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
       applyServerPreferences(result.ui_preferences);
     } catch (err) {
       console.error("[poly-swarm ui] preferences:", err);
     }
   }
+  if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
   await refreshDashboard(false, true).catch((err) => showToast(String(err)));
+  if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
   pollScheduler.scheduleNext();
 }
 

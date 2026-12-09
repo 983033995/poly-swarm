@@ -298,6 +298,23 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       clearTimeout: globalThis.clearTimeout,
     };
 
+    const realSetTimeout = saved.setTimeout;
+    const realClearTimeout = saved.clearTimeout;
+    const timers = new Map<number, { delay: number; fn: () => void }>();
+    let nextTimerId = 1;
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => realSetTimeout(r, 0));
+      }
+    };
+    const firePollTimer = async () => {
+      const entry = [...timers.entries()].find(([, t]) => t.delay >= 500);
+      assert.ok(entry, "expected an armed poll timer");
+      timers.delete(entry[0]);
+      entry[1].fn();
+      await flushMicrotasks();
+    };
+
     const docListeners = new Map<string, Array<{ fn: unknown; capture: boolean }>>();
     const mediaListeners = new Map<string, Set<unknown>>();
     const makeMediaList = (query: string) => {
@@ -320,6 +337,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
 
     const mockRoot = {
       innerHTML: "",
+      hidden: false,
       dataset: {} as Record<string, string>,
       querySelectorAll: () => [],
     };
@@ -348,19 +366,33 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       },
     };
 
+    const mockSetTimeout = ((fn: () => void, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { delay: ms, fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const mockClearTimeout = ((id: unknown) => {
+      timers.delete(Number(id));
+    }) as typeof clearTimeout;
+
     const mockWindow: Record<string, unknown> = {
       location: { origin: "http://127.0.0.1:4100", search: "?surface=global" },
       matchMedia: (q: string) => makeMediaList(q),
-      setTimeout: globalThis.setTimeout.bind(globalThis),
-      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setTimeout: mockSetTimeout,
+      clearTimeout: mockClearTimeout,
       requestAnimationFrame: () => 0,
       cancelAnimationFrame: () => {},
     };
     mockWindow.parent = mockWindow;
 
+    let dashboardFetchCount = 0;
+    const dashboardTitles: string[] = [];
+
     try {
       g.window = mockWindow;
       g.document = mockDocument;
+      globalThis.setTimeout = mockSetTimeout;
+      globalThis.clearTimeout = mockClearTimeout;
       g.fetch = async (url: unknown) => {
         const u = String(url);
         if (u.startsWith("/api/preferences")) {
@@ -371,17 +403,35 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
             text: async () => "{}",
           };
         }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => makeDummySnapshot({ ui_build_id: "20261209010101" }),
-          text: async () => "{}",
-        };
+        if (u.startsWith("/api/backend-models")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ models: {} }),
+            text: async () => "{}",
+          };
+        }
+        if (u.startsWith("/api/dashboard")) {
+          dashboardFetchCount += 1;
+          const title = dashboardTitles.shift() ?? `Global Fetch #${dashboardFetchCount}`;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => makeDummySnapshot({
+              surface: "global",
+              ui_build_id: `build-dash-${dashboardFetchCount}`,
+              swarms: [{ id: `sw-${dashboardFetchCount}`, title, repo_root: "/tmp", base_branch: "main", status: "active", plan_json: null, wave_index: 1, created_at: 1, updated_at: 1 }],
+            }),
+            text: async () => "{}",
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}), text: async () => "{}" };
       };
 
       const {
         shouldHandleDialogScrimClick,
         startDashboard,
+        openEmbeddedWorkbench,
         disposeEmbeddedWorkbench,
         formatBuildMismatchBanner,
       } = await import("../src/ui/app.js");
@@ -413,7 +463,9 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       const panelNewerEn = formatBuildMismatchBanner("20261209000000", "20261209000001", "en");
       assert.ok(panelNewerEn && panelNewerEn.includes("Restart"));
 
+      dashboardTitles.push("Session1-Initial", "Session1-Poll", "Session2-Initial", "Session2-Poll");
       await startDashboard();
+      assert.equal(dashboardFetchCount, 1);
       assert.equal(docListeners.get("visibilitychange")?.length, 1);
       assert.equal(docListeners.get("keydown")?.length, 1);
       assert.equal(docListeners.get("wheel")?.length, 1);
@@ -424,8 +476,11 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       assert.equal(mediaListeners.get("(min-width: 960px)")?.size, 1);
       assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size, 1);
       assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size, 1);
+      await firePollTimer();
+      assert.equal(dashboardFetchCount, 2);
 
       disposeEmbeddedWorkbench();
+      assert.equal(timers.size, 0, "dispose must cancel active poll timers");
       assert.equal(docListeners.get("visibilitychange")?.length ?? 0, 0);
       assert.equal(docListeners.get("keydown")?.length ?? 0, 0);
       assert.equal(docListeners.get("wheel")?.length ?? 0, 0);
@@ -436,19 +491,137 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size ?? 0, 0);
       assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size ?? 0, 0);
 
-      // Verify re-entrant start + second dispose leaves 0 leaked listeners.
+      // Re-enter startDashboard after dispose: scheduler must rebuild, fetch fresh snapshot,
+      // keep periodic polling alive, and register exactly 1 copy of each listener.
       await startDashboard();
+      assert.equal(dashboardFetchCount, 3);
+      assert.ok(mockRoot.innerHTML.includes("build-dash-3"), "re-entered startDashboard must render fresh snapshot");
       assert.equal(docListeners.get("keydown")?.length, 1);
+      assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size, 1);
+      await firePollTimer();
+      assert.equal(dashboardFetchCount, 4);
+      assert.ok(mockRoot.innerHTML.includes("build-dash-4"), "re-entered startDashboard follow-up poll must render updated snapshot");
       disposeEmbeddedWorkbench();
+      assert.equal(timers.size, 0);
+
+      // Embedded workbench reentry + swarm switch + stale in-flight isolation:
+      // 1) Start embedded open on sw-old with an unresolved in-flight dashboard call.
+      // 2) Dispose while sw-old is still in flight.
+      // 3) Reopen embedded on sw-new -> must fetch & render sw-new immediately.
+      // 4) Resolve stale sw-old response -> must NOT overwrite sw-new!
+      // 5) Fire follow-up poll timer -> must continue polling sw-new and update UI.
+      let resolveStaleOld!: (res: unknown) => void;
+      const staleOldPromise = new Promise((resolve) => { resolveStaleOld = resolve; });
+      const embeddedCalls: Array<{ name: string; swarm_id?: string }> = [];
+      let swNewPolls = 0;
+
+      const makeMockEmbeddedApp = () => ({
+        getHostContext: () => ({ theme: "dark" as const }),
+        callServerTool: async ({ name, arguments: args }: { name: string; arguments?: Record<string, unknown> }) => {
+          if (name === "app_preferences") {
+            return {
+              isError: false,
+              content: [],
+              structuredContent: {
+                ui_preferences: {
+                  language: "zh-CN", theme: "dark", animatedAvatars: true,
+                  showOfficeBanner: true, autoCollapseBannerNarrow: true,
+                },
+              },
+            };
+          }
+          if (name === "app_get_dashboard") {
+            const targetSwarm = typeof args?.swarm_id === "string" ? args.swarm_id : undefined;
+            embeddedCalls.push({ name, swarm_id: targetSwarm });
+            if (targetSwarm === "sw-old") {
+              return await staleOldPromise;
+            }
+            swNewPolls += 1;
+            const title = swNewPolls === 1 ? "Swarm New Initial" : `Swarm New Poll ${swNewPolls}`;
+            return {
+              isError: false,
+              content: [],
+              structuredContent: makeDummySnapshot({
+                surface: "workbench",
+                swarm: {
+                  id: "sw-new",
+                  title,
+                  repo_root: "/tmp",
+                  base_branch: "main",
+                  status: "active",
+                  plan_json: null,
+                  wave_index: 1,
+                  created_at: 1,
+                  updated_at: 1,
+                },
+              }),
+            };
+          }
+          return { isError: false, content: [], structuredContent: {} };
+        },
+      });
+
+      const mockApp = makeMockEmbeddedApp() as unknown as Parameters<typeof openEmbeddedWorkbench>[0]["app"];
+      const openOldPromise = openEmbeddedWorkbench({ app: mockApp, rootId: "root", swarmId: "sw-old" });
+      await flushMicrotasks();
+      assert.ok(embeddedCalls.some((c) => c.swarm_id === "sw-old"));
+
+      disposeEmbeddedWorkbench();
+      assert.equal(timers.size, 0);
+
+      await openEmbeddedWorkbench({ app: mockApp, rootId: "root", swarmId: "sw-new" });
+      assert.equal(swNewPolls, 1);
+      assert.ok(mockRoot.innerHTML.includes("Swarm New Initial"), "Re-entered embedded workbench must render sw-new snapshot");
+      assert.equal(docListeners.get("keydown")?.length, 1);
+      assert.equal(docListeners.get("scroll")?.length, 1);
+      assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size, 1);
+
+      // Late stale response from sw-old must be dropped cleanly.
+      resolveStaleOld({
+        isError: false,
+        content: [],
+        structuredContent: makeDummySnapshot({
+          surface: "workbench",
+          swarm: {
+            id: "sw-old",
+            title: "Stale Old Swarm Should Never Render",
+            repo_root: "/tmp",
+            base_branch: "main",
+            status: "active",
+            plan_json: null,
+            wave_index: 1,
+            created_at: 1,
+            updated_at: 1,
+          },
+        }),
+      });
+      await openOldPromise;
+      await flushMicrotasks();
+      assert.equal(mockRoot.innerHTML.includes("Stale Old Swarm Should Never Render"), false);
+      assert.ok(mockRoot.innerHTML.includes("Swarm New Initial"));
+
+      // Follow-up polling continues for sw-new after reentry.
+      await firePollTimer();
+      assert.equal(swNewPolls, 2);
+      assert.ok(mockRoot.innerHTML.includes("Swarm New Poll 2"));
+
+      disposeEmbeddedWorkbench();
+      assert.equal(timers.size, 0);
+      assert.equal(docListeners.get("visibilitychange")?.length ?? 0, 0);
       assert.equal(docListeners.get("keydown")?.length ?? 0, 0);
+      assert.equal(docListeners.get("wheel")?.length ?? 0, 0);
+      assert.equal(docListeners.get("touchmove")?.length ?? 0, 0);
       assert.equal(docListeners.get("scroll")?.length ?? 0, 0);
+      assert.equal(mediaListeners.get("(max-width: 479px)")?.size ?? 0, 0);
+      assert.equal(mediaListeners.get("(min-width: 960px)")?.size ?? 0, 0);
       assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size ?? 0, 0);
+      assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size ?? 0, 0);
     } finally {
       g.window = saved.window;
       g.document = saved.document;
       g.fetch = saved.fetch;
-      globalThis.setTimeout = saved.setTimeout;
-      globalThis.clearTimeout = saved.clearTimeout;
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
     }
   });
 
