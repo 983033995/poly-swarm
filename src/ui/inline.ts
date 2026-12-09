@@ -331,6 +331,8 @@ let inlineDisposed = false;
 let inlineConnected = false;
 let hydrationBlocked = false;
 let staticReceipt: InlineStaticReceipt | null = null;
+const INLINE_ACTION_TOKEN_STORAGE_KEY = "poly-swarm:action_token";
+let cachedInlineActionToken: string | null = null;
 let visibilityListener: (() => void) | null = null;
 let workbenchBridge: {
   openEmbeddedWorkbench: typeof import("./app.js").openEmbeddedWorkbench;
@@ -377,6 +379,69 @@ function elapsed(w: WorkerSummary): string {
   return seconds >= 60 ? `${Math.floor(seconds / 60)}m${seconds % 60}s` : `${seconds}s`;
 }
 
+function readInlineSessionStorage(): Storage | null {
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) return window.sessionStorage;
+  } catch {
+    // Private host or disabled storage.
+  }
+  try {
+    if (typeof sessionStorage !== "undefined") return sessionStorage;
+  } catch {
+    // Private host or disabled storage.
+  }
+  return null;
+}
+
+export function consumeInlineActionTokenFromHash(): string | null {
+  if (typeof window === "undefined") return null;
+  const rawHash = typeof window.location?.hash === "string" ? window.location.hash : "";
+  if (!rawHash || rawHash === "#") return null;
+  const fragment = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
+  const params = new URLSearchParams(fragment);
+  if (!params.has("action_token")) return null;
+  const token = params.get("action_token")?.trim() || null;
+  params.delete("action_token");
+  const remaining = params.toString();
+  const nextHash = remaining ? `#${remaining}` : "";
+  try {
+    if (typeof window.history?.replaceState === "function") {
+      const nextUrl = `${window.location.pathname ?? ""}${window.location.search ?? ""}${nextHash}`;
+      window.history.replaceState(null, "", nextUrl);
+    } else if (window.location) {
+      window.location.hash = nextHash;
+    }
+  } catch {
+    // Restricted frames may block history/location mutations.
+  }
+  if (token) {
+    cachedInlineActionToken = token;
+    try {
+      readInlineSessionStorage()?.setItem(INLINE_ACTION_TOKEN_STORAGE_KEY, token);
+    } catch {
+      // Fall back to in-memory token when sessionStorage is unavailable.
+    }
+  }
+  return token;
+}
+
+export function resolveInlineActionToken(): string | null {
+  const fromHash = consumeInlineActionTokenFromHash();
+  if (fromHash) return fromHash;
+  if (cachedInlineActionToken) return cachedInlineActionToken;
+  try {
+    const stored = readInlineSessionStorage()?.getItem(INLINE_ACTION_TOKEN_STORAGE_KEY)?.trim() || null;
+    if (stored) {
+      cachedInlineActionToken = stored;
+      return stored;
+    }
+  } catch {
+    // Ignore storage read errors.
+  }
+  const fromSnap = (snapshot as { ui_action_token?: unknown } | null)?.ui_action_token;
+  return typeof fromSnap === "string" && fromSnap.trim() ? fromSnap.trim() : null;
+}
+
 async function call<T>(
   name: string,
   args: Record<string, unknown>,
@@ -390,9 +455,15 @@ async function call<T>(
     const message = result.content.find((item) => item.type === "text")?.text;
     throw new Error(message ?? `Tool ${name} failed`);
   }
+  const headers: Record<string, string> = {};
+  if (method === "POST") {
+    headers["Content-Type"] = "application/json";
+    const actionToken = resolveInlineActionToken();
+    if (actionToken) headers["X-Poly-Swarm-Action-Token"] = actionToken;
+  }
   const response = await fetch(url, {
     method, ...(method === "POST" ? {
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify(httpBody ?? args),
+      headers, body: JSON.stringify(httpBody ?? args),
     } : {}),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
@@ -1649,6 +1720,7 @@ function renderTeamTask(task: NonNullable<ReturnType<typeof projectTeamTaskCard>
 
 function disposeInline(): void {
   inlineDisposed = true;
+  cachedInlineActionToken = null;
   inlineScheduler.dispose();
   if (elapsedTimer !== null) {
     window.clearInterval(elapsedTimer);
@@ -1684,6 +1756,7 @@ async function loadSnapshot(): Promise<void> {
 
 async function main(injectedMcpApp?: App | null): Promise<void> {
   inlineDisposed = false;
+  consumeInlineActionTokenFromHash();
   const browser = readBrowserWorkbench();
   const query = new URLSearchParams(window.location.search);
   if (query.get("collapsed") === "1" || query.get("mode") === "recap") {

@@ -1,0 +1,664 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { REAL_BACKEND_IDS } from "../src/core/adapters/registry.js";
+import type { DashboardSnapshot } from "../src/shared/types.js";
+import {
+  registerStudioAssets,
+  renderEmployeeAvatarSvg,
+  renderMiniOfficeSvg,
+} from "../src/ui/avatars_3d.js";
+import {
+  renderAgyCompanyImport,
+  renderAdvancedRulesModal,
+  renderCompanyEditorModal,
+  renderCustomAgentEditorModal,
+  renderStaffEditorModal,
+} from "../src/ui/views_global.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const tmpDirs: string[] = [];
+
+function makeShortTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join("/tmp", prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+class MiniMcpClient {
+  private readonly proc: ChildProcess;
+  private nextId = 1;
+  private buffer = "";
+  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+
+  constructor(bundle: string, args: string[], env: NodeJS.ProcessEnv = process.env) {
+    this.proc = spawn(process.execPath, [bundle, ...args], { stdio: ["pipe", "pipe", "pipe"], env });
+    this.proc.stdout?.setEncoding("utf8");
+    this.proc.stdout?.on("data", (chunk: string) => {
+      this.buffer += chunk;
+      let idx: number;
+      while ((idx = this.buffer.indexOf("\n")) !== -1) {
+        const line = this.buffer.slice(0, idx).trim();
+        this.buffer = this.buffer.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: { message: string } };
+        if (msg.id !== undefined && this.pending.has(msg.id)) {
+          const entry = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message));
+          else entry.resolve(msg.result);
+        }
+      }
+    });
+  }
+
+  request(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP request '${method}' timed out`));
+      }, 10_000);
+      this.pending.set(id, {
+        resolve: (value) => { clearTimeout(timer); resolve(value); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
+      });
+      this.proc.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
+
+  notify(method: string, params: Record<string, unknown> = {}): void {
+    this.proc.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  }
+
+  async close(): Promise<void> {
+    if (this.proc.exitCode === null && this.proc.signalCode === null) {
+      this.proc.kill("SIGTERM");
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  }
+}
+
+function makeDummySnapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot {
+  return {
+    surface: "global",
+    swarm: null,
+    swarms: [],
+    plan: null,
+    channels: [],
+    workers: [],
+    board_tail: [],
+    backends: [],
+    workflows: [],
+    usage_totals: {
+      key: "total",
+      turns: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      total_tokens: 0,
+      cost_usd: 0,
+      duration_ms: 0,
+      tool_calls_count: 0,
+      exact_turns: 0,
+      hook_turns: 0,
+      estimated_turns: 0,
+    },
+    usage_by_backend: [],
+    usage_by_worker: [],
+    ui_focus: { swarm_id: null, worker_name: null, tab: "overview", seq: 0, updated_at: 0, workbench_alive: false },
+    effective_defaults: {},
+    backend_configs: {},
+    staff_roster: [],
+    companies: [],
+    custom_agents: [],
+    agy_companies: [],
+    generated_at: Date.now(),
+    ...overrides,
+  };
+}
+
+describe("Stage 0 Wave 2 host & UI hardening", () => {
+  it("parses explicit --host values, keeps --mcp-socket backward-compatible as codex, and builds host-scoped workbench URLs", async () => {
+    const g = globalThis as { __POLY_SWARM_DEFER_SERVER_BOOT__?: boolean };
+    const prevDefer = g.__POLY_SWARM_DEFER_SERVER_BOOT__;
+    g.__POLY_SWARM_DEFER_SERVER_BOOT__ = true;
+    try {
+      const { parseCliFlags, buildWorkbenchUrl } = await import("../src/server/index.js");
+
+      assert.equal(parseCliFlags([]).host, "generic");
+      assert.equal(parseCliFlags(["--http-port", "18799"]).host, "generic");
+      assert.equal(parseCliFlags(["--mcp-socket", "/tmp/a.sock", "--http-port", "18799"]).host, "codex");
+      assert.equal(parseCliFlags(["--mcp-socket", "/tmp/a.sock", "--http-port", "18801", "--host", "workbuddy"]).host, "workbuddy");
+      assert.equal(parseCliFlags(["--host=antigravity"]).host, "antigravity");
+      assert.equal(parseCliFlags(["--host", "codex"]).host, "codex");
+      assert.equal(parseCliFlags(["--host=generic", "--mcp-socket", "/tmp/b.sock", "--http-port", "0"]).host, "generic");
+
+      assert.throws(() => parseCliFlags(["--host", "unknown"]), /--host must be one of/);
+      assert.throws(() => parseCliFlags(["--host"]), /--host must be one of/);
+      assert.throws(() => parseCliFlags(["--host="]), /--host must be one of/);
+
+      assert.equal(buildWorkbenchUrl(18799, "codex", "sw-1"), "http://127.0.0.1:18799/codex?swarm_id=sw-1");
+      assert.equal(buildWorkbenchUrl(18801, "workbuddy", "sw-1"), "http://127.0.0.1:18801/?swarm_id=sw-1");
+      assert.equal(buildWorkbenchUrl(18802, "antigravity", "sw-1"), "http://127.0.0.1:18802/?swarm_id=sw-1");
+      assert.equal(buildWorkbenchUrl(18803, "generic", "sw-1"), "http://127.0.0.1:18803/?swarm_id=sw-1");
+      assert.equal(buildWorkbenchUrl(18801, "workbuddy"), "http://127.0.0.1:18801/?surface=global");
+
+      const installScript = fs.readFileSync(path.join(ROOT, "scripts", "install-workbuddy-plugin.mjs"), "utf8");
+      assert.ok(installScript.includes('"--host", "workbuddy"'), "WorkBuddy installer must pass --host workbuddy");
+    } finally {
+      g.__POLY_SWARM_DEFER_SERVER_BOOT__ = prevDefer;
+    }
+  });
+
+  it("serves non-codex inline UI and root workbench URL when server runs with --host workbuddy and --mcp-socket", async () => {
+    const bundle = path.join(ROOT, "dist", "server.mjs");
+    assert.ok(fs.existsSync(bundle), "dist/server.mjs must exist before running host hardening tests");
+
+    const dir = makeShortTempDir("psw-wb-");
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    const config = path.join(dir, "backends.json");
+    fs.writeFileSync(config, JSON.stringify({
+      backends: Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
+    }));
+    const socket = path.join(dir, "m.sock");
+
+    const daemon = spawn(
+      process.execPath,
+      [bundle, "--mcp-socket", socket, "--http-port", "0", "--data-dir", dir, "--config", config, "--host", "workbuddy"],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    let client: MiniMcpClient | null = null;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      let stderr = "";
+      try {
+        while (!stderr.includes("workbuddy service ready")) {
+          const [chunk] = await once(daemon.stderr!, "data", { signal: controller.signal });
+          stderr += chunk.toString();
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+
+      client = new MiniMcpClient(bundle, ["--mcp-connect", socket]);
+      await client.request("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "workbuddy-test", version: "1.0.0" },
+      });
+      client.notify("notifications/initialized");
+
+      const inlineRes = await client.request("resources/read", {
+        uri: "ui://poly-swarm/inline-nodes.html",
+      }) as { contents: Array<{ text: string }> };
+      assert.equal(inlineRes.contents[0]!.text.includes('id="inline-workbench" hidden'), false);
+
+      const dispatchRes = await client.request("tools/call", {
+        name: "poly_swarm_dispatch",
+        arguments: {
+          conversation_id: "wb-chat-1",
+          repo_root: repo,
+          title: "wb-test",
+          workers: [{
+            name: "alpha",
+            backend: "mock",
+            role: "verifier",
+            workspace_mode: "inherit",
+            auto_fallback: false,
+            brief: '[MOCK:{"text":"ok"}]',
+          }],
+        },
+      }) as { structuredContent?: { workbench_url?: string } };
+      const wbUrl = new URL(dispatchRes.structuredContent!.workbench_url!);
+      assert.equal(wbUrl.pathname, "/");
+      assert.ok(wbUrl.searchParams.get("swarm_id"));
+    } finally {
+      await client?.close();
+      if (daemon.exitCode === null && daemon.signalCode === null) {
+        const exited = once(daemon, "exit");
+        daemon.kill("SIGTERM");
+        await exited;
+      }
+    }
+  });
+
+  it("removes all inline onclick handlers from views_global modals and delegates scrim hits cleanly", async () => {
+    const viewsGlobalSrc = fs.readFileSync(path.join(ROOT, "src", "ui", "views_global.ts"), "utf8");
+    assert.equal(/\bon[a-z]+\s*=/.test(viewsGlobalSrc), false, "views_global.ts must contain zero inline on*= handlers");
+
+    const snap = makeDummySnapshot();
+    const renderedAll = [
+      renderCompanyEditorModal(snap, {
+        mode: "create", id: "", backend: "codex", name: "Co", profile_dir: "", env_file: "",
+        default_model: "", default_effort: "", enabled: true, clearProfileDir: false, clearEnvFile: false,
+      }),
+      renderCustomAgentEditorModal({
+        mode: "create", id: "custom:demo", label: "Demo", command: "demo", args: "", env: "",
+        default_model: "", default_effort: "", supports_strict_readonly: true, enabled: true,
+        clearArgs: false, clearEnv: false,
+      }),
+      renderAgyCompanyImport({
+        open: true, loading: false, failed: false, saving: false, accounts: [], companies: [], picked: new Set(),
+      }),
+      renderStaffEditorModal({
+        draft: {
+          mode: "create", id: "", name: "Aria", title: "Dev", avatar: "aria", backend: "codex",
+          model: "", effort: "", role: "author", capability: "author", identity_id: "", bio: "", enabled: true,
+        },
+        catalog: {},
+        busy: false,
+        loadingModels: false,
+      }),
+      renderAdvancedRulesModal(snap, {
+        policyEditScope: "global_ui",
+        historyBrowsingMode: false,
+        savingPolicy: false,
+        newIdentityOpen: false,
+        expandedIdentityId: null,
+        savingBackends: new Set(),
+        savingAllConfigs: false,
+        backendModels: {},
+        modelsLoading: false,
+        modelsLoaded: true,
+        draft: () => ({ enabled: true, defaultModel: "", defaultEffort: "", customMode: false }),
+        saved: () => ({ enabled: true, defaultModel: "", defaultEffort: "", customMode: false }),
+        isDirty: () => false,
+      }, true),
+    ].join("\n");
+    assert.equal(renderedAll.includes("onclick="), false);
+    assert.ok(renderedAll.includes('data-action="close-company-editor"'));
+    assert.ok(renderedAll.includes('data-action="close-custom-agent-editor"'));
+    assert.ok(renderedAll.includes('data-action="close-agy-company-import"'));
+    assert.ok(renderedAll.includes('data-action="close-staff-modal"'));
+    assert.ok(renderedAll.includes('data-action="close-advanced-rules"'));
+
+    // Verify shouldHandleDialogScrimClick + listener lifecycle using one shared app.ts module initialization.
+    // (app.ts captures narrow/wide/reducedMotionMedia at module load, so media tracking is installed first.)
+    const g = globalThis as Record<string, unknown>;
+    const saved = {
+      window: g.window,
+      document: g.document,
+      fetch: g.fetch,
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+    };
+
+    const docListeners = new Map<string, Array<{ fn: unknown; capture: boolean }>>();
+    const mediaListeners = new Map<string, Set<unknown>>();
+    const makeMediaList = (query: string) => {
+      let set = mediaListeners.get(query);
+      if (!set) {
+        set = new Set<unknown>();
+        mediaListeners.set(query, set);
+      }
+      return {
+        matches: false,
+        media: query,
+        addEventListener: (type: string, fn: unknown) => {
+          if (type === "change") set.add(fn);
+        },
+        removeEventListener: (type: string, fn: unknown) => {
+          if (type === "change") set.delete(fn);
+        },
+      };
+    };
+
+    const mockRoot = {
+      innerHTML: "",
+      dataset: {} as Record<string, string>,
+      querySelectorAll: () => [],
+    };
+    const mockDocument = {
+      visibilityState: "visible",
+      activeElement: null,
+      documentElement: {
+        dataset: {} as Record<string, string>,
+        lang: "",
+        classList: { toggle: () => {}, contains: () => false },
+        toggleAttribute: () => {},
+      },
+      getElementById: (id: string) => (id === "root" ? mockRoot : null),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: (type: string, fn: unknown, opts?: boolean | { capture?: boolean }) => {
+        const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
+        const list = docListeners.get(type) ?? [];
+        list.push({ fn, capture });
+        docListeners.set(type, list);
+      },
+      removeEventListener: (type: string, fn: unknown, opts?: boolean | { capture?: boolean }) => {
+        const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
+        const list = docListeners.get(type) ?? [];
+        docListeners.set(type, list.filter((entry) => !(entry.fn === fn && entry.capture === capture)));
+      },
+    };
+
+    const mockWindow: Record<string, unknown> = {
+      location: { origin: "http://127.0.0.1:4100", search: "?surface=global" },
+      matchMedia: (q: string) => makeMediaList(q),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame: () => {},
+    };
+    mockWindow.parent = mockWindow;
+
+    try {
+      g.window = mockWindow;
+      g.document = mockDocument;
+      g.fetch = async (url: unknown) => {
+        const u = String(url);
+        if (u.startsWith("/api/preferences")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ui_preferences: { language: "zh-CN", theme: "dark", animatedAvatars: true, showOfficeBanner: true, autoCollapseBannerNarrow: true } }),
+            text: async () => "{}",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => makeDummySnapshot({ ui_build_id: "20261209010101" }),
+          text: async () => "{}",
+        };
+      };
+
+      const {
+        shouldHandleDialogScrimClick,
+        startDashboard,
+        disposeEmbeddedWorkbench,
+        formatBuildMismatchBanner,
+      } = await import("../src/ui/app.js");
+
+      const makeEl = (classes: string[], closestMatch: unknown) => ({
+        classList: { contains: (c: string) => classes.includes(c) },
+        closest: () => closestMatch,
+      }) as unknown as Element;
+
+      const scrim = makeEl(["drawer-scrim", "staff-modal-scrim"], null);
+      const insideModal = makeEl(["input-sm"], { role: "dialog" });
+      const closeBtn = makeEl(["btn", "btn-icon"], { role: "dialog" });
+      const textInsideModal = { parentElement: insideModal } as unknown as EventTarget;
+
+      assert.equal(shouldHandleDialogScrimClick(scrim, scrim), true);
+      assert.equal(shouldHandleDialogScrimClick(scrim, insideModal), false);
+      assert.equal(shouldHandleDialogScrimClick(scrim, textInsideModal), false);
+      assert.equal(shouldHandleDialogScrimClick(scrim, closeBtn), false);
+      assert.equal(shouldHandleDialogScrimClick(closeBtn, closeBtn), true);
+
+      // Version mismatch checks (!== in both directions)
+      assert.equal(formatBuildMismatchBanner("20261209000001", "20261209000001", "zh-CN"), null);
+      assert.equal(formatBuildMismatchBanner("20261209000001", "dev", "zh-CN"), null);
+      assert.equal(formatBuildMismatchBanner(undefined, "20261209000001", "zh-CN"), null);
+      const serverNewer = formatBuildMismatchBanner("20261209000002", "20261209000001", "zh-CN");
+      assert.ok(serverNewer && serverNewer.includes("重新打开面板"));
+      const panelNewer = formatBuildMismatchBanner("20261209000000", "20261209000001", "zh-CN");
+      assert.ok(panelNewer && panelNewer.includes("重启"));
+      const panelNewerEn = formatBuildMismatchBanner("20261209000000", "20261209000001", "en");
+      assert.ok(panelNewerEn && panelNewerEn.includes("Restart"));
+
+      await startDashboard();
+      assert.equal(docListeners.get("visibilitychange")?.length, 1);
+      assert.equal(docListeners.get("keydown")?.length, 1);
+      assert.equal(docListeners.get("wheel")?.length, 1);
+      assert.equal(docListeners.get("touchmove")?.length, 1);
+      assert.equal(docListeners.get("scroll")?.length, 1);
+      assert.equal(docListeners.get("scroll")?.[0]?.capture, true);
+      assert.equal(mediaListeners.get("(max-width: 479px)")?.size, 1);
+      assert.equal(mediaListeners.get("(min-width: 960px)")?.size, 1);
+      assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size, 1);
+      assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size, 1);
+
+      disposeEmbeddedWorkbench();
+      assert.equal(docListeners.get("visibilitychange")?.length ?? 0, 0);
+      assert.equal(docListeners.get("keydown")?.length ?? 0, 0);
+      assert.equal(docListeners.get("wheel")?.length ?? 0, 0);
+      assert.equal(docListeners.get("touchmove")?.length ?? 0, 0);
+      assert.equal(docListeners.get("scroll")?.length ?? 0, 0);
+      assert.equal(mediaListeners.get("(max-width: 479px)")?.size ?? 0, 0);
+      assert.equal(mediaListeners.get("(min-width: 960px)")?.size ?? 0, 0);
+      assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size ?? 0, 0);
+      assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size ?? 0, 0);
+
+      // Verify re-entrant start + second dispose leaves 0 leaked listeners.
+      await startDashboard();
+      assert.equal(docListeners.get("keydown")?.length, 1);
+      disposeEmbeddedWorkbench();
+      assert.equal(docListeners.get("keydown")?.length ?? 0, 0);
+      assert.equal(docListeners.get("scroll")?.length ?? 0, 0);
+      assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size ?? 0, 0);
+    } finally {
+      g.window = saved.window;
+      g.document = saved.document;
+      g.fetch = saved.fetch;
+      globalThis.setTimeout = saved.setTimeout;
+      globalThis.clearTimeout = saved.clearTimeout;
+    }
+  });
+
+  it("decouples avatars_3d from assets_studio.generated.ts with safe inline SVG fallbacks", async () => {
+    const avatarsSrc = fs.readFileSync(path.join(ROOT, "src", "ui", "avatars_3d.ts"), "utf8");
+    assert.equal(
+      /from\s+["'][^"']*assets_studio\.generated/.test(avatarsSrc),
+      false,
+      "avatars_3d.ts must not import assets_studio.generated.ts",
+    );
+
+    const inlineHtml = fs.readFileSync(path.join(ROOT, "dist", "inline-nodes.html"), "utf8");
+    const dashboardHtml = fs.readFileSync(path.join(ROOT, "dist", "dashboard.html"), "utf8");
+    const studioSrc = fs.readFileSync(path.join(ROOT, "src", "ui", "assets_studio.generated.ts"), "utf8");
+    for (const key of ["STUDIO_BG_URI", "STUDIO_DESK_GIFS", "STUDIO_DESK_STATIC_URIS", "STUDIO_AVATAR_URIS"]) {
+      const m = studioSrc.slice(studioSrc.indexOf(key)).match(/data:image\/\w+;base64,([A-Za-z0-9+/=]{24})/);
+      assert.ok(m, `Expected ${key} base64 snippet in assets_studio.generated.ts`);
+      assert.equal(inlineHtml.includes(m[1]!), false, `dist/inline-nodes.html must not embed ${key}`);
+      assert.equal(dashboardHtml.includes(m[1]!), true, `dist/dashboard.html must retain ${key}`);
+    }
+
+    const prevStudio = registerStudioAssets(null);
+    try {
+      const fallbackAvatar = renderEmployeeAvatarSvg({ backend: "codex", name: "backend-dev", role: "author", size: 40 });
+      assert.ok(fallbackAvatar.includes("data:image/svg+xml,"), "Classic avatar must fall back to inline SVG data URI");
+      assert.equal(fallbackAvatar.includes("undefined"), false);
+      assert.equal(fallbackAvatar.includes("http://") || fallbackAvatar.includes("https://"), false);
+
+      const fallbackEmptyOffice = renderMiniOfficeSvg([], { empty: true });
+      assert.ok(fallbackEmptyOffice.includes("data:image/svg+xml,"));
+      assert.equal(fallbackEmptyOffice.includes("undefined"), false);
+
+      const fallbackWorkersOffice = renderMiniOfficeSvg([
+        { name: "alpha", backend: "codex", model: "gpt-6.2-sol", role: "author", state: "working" },
+        { name: "beta", backend: "agy", model: "gemini-4-pro", role: "verifier", state: "waiting" },
+      ], { animated: false });
+      assert.ok(fallbackWorkersOffice.includes("data:image/svg+xml,"));
+      assert.equal(fallbackWorkersOffice.includes("undefined"), false);
+    } finally {
+      registerStudioAssets(prevStudio);
+    }
+  });
+
+  it("extracts #action_token= preserving other hash params, persists to sessionStorage, and attaches X-Poly-Swarm-Action-Token on HTTP POST", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const saved = {
+      defer: g.__POLY_SWARM_DEFER_INLINE_BOOT__,
+      embedWorkbench: g.__POLY_SWARM_EMBED_WORKBENCH__,
+      window: g.window,
+      document: g.document,
+      fetch: g.fetch,
+      sessionStorage: g.sessionStorage,
+      HTMLButtonElement: g.HTMLButtonElement,
+      HTMLInputElement: g.HTMLInputElement,
+    };
+
+    const storageMap = new Map<string, string>();
+    const mockStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+      clear: () => { storageMap.clear(); },
+      key: (i: number) => [...storageMap.keys()][i] ?? null,
+      get length() { return storageMap.size; },
+    };
+
+    const rootListeners = new Map<string, Array<(ev: unknown) => void>>();
+    class MockEl {
+      dataset: Record<string, string> = {};
+      id = "";
+      hidden = false;
+      select(): void {}
+      focus(): void {}
+      closest(): MockEl | null { return null; }
+    }
+    class MockBtn extends MockEl {}
+    class MockInp extends MockEl {}
+
+    const root = {
+      innerHTML: "",
+      contains: () => false,
+      querySelectorAll: () => [],
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const list = rootListeners.get(type) ?? [];
+        list.push(fn);
+        rootListeners.set(type, list);
+      },
+    };
+
+    const replaceCalls: string[] = [];
+    const postHeaders: Array<Record<string, string>> = [];
+    const mockWindow: Record<string, unknown> = {
+      location: {
+        origin: "http://127.0.0.1:4100",
+        pathname: "/inline",
+        search: "?swarm_id=sw-inline-tok",
+        hash: "#keep=yes&action_token=tok-from-hash&tail=2",
+      },
+      history: {
+        replaceState: (_state: unknown, _title: string, nextUrl: string) => {
+          replaceCalls.push(nextUrl);
+          const hashIdx = nextUrl.indexOf("#");
+          (mockWindow.location as { hash: string }).hash = hashIdx >= 0 ? nextUrl.slice(hashIdx) : "";
+        },
+      },
+      sessionStorage: mockStorage,
+      frameElement: null,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    };
+    mockWindow.parent = mockWindow;
+
+    const mockDocument = {
+      visibilityState: "visible",
+      activeElement: null,
+      documentElement: { dataset: {}, lang: "", classList: { toggle: () => {} }, toggleAttribute: () => {} },
+      getElementById: (id: string) => (id === "root" ? root : null),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    g.__POLY_SWARM_DEFER_INLINE_BOOT__ = true;
+    g.__POLY_SWARM_EMBED_WORKBENCH__ = false;
+    g.HTMLButtonElement = MockBtn;
+    g.HTMLInputElement = MockInp;
+    g.window = mockWindow;
+    g.document = mockDocument;
+    g.sessionStorage = mockStorage;
+    g.fetch = async (_url: unknown, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        postHeaders.push((init.headers as Record<string, string>) ?? {});
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ui_preferences: { language: "en", theme: "dark", animatedAvatars: true, showOfficeBanner: true, autoCollapseBannerNarrow: true } }),
+          text: async () => "{}",
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => makeDummySnapshot({ swarm: { id: "sw-inline-tok", title: "Inline", repo_root: "/tmp", base_branch: "main", status: "active", plan_json: null, wave_index: 1, created_at: 1, updated_at: 1 } }),
+        text: async () => "{}",
+      };
+    };
+
+    const { bootInlineUiForTest, disposeInlineUiForTest, resolveInlineActionToken } = await import("../src/ui/inline.js");
+    try {
+      await bootInlineUiForTest();
+      assert.equal(replaceCalls.length, 1);
+      assert.equal(replaceCalls[0], "/inline?swarm_id=sw-inline-tok#keep=yes&tail=2");
+      assert.equal((mockWindow.location as { hash: string }).hash, "#keep=yes&tail=2");
+      assert.equal(storageMap.get("poly-swarm:action_token"), "tok-from-hash");
+      assert.equal(resolveInlineActionToken(), "tok-from-hash");
+
+      const clickLang = () => {
+        const btn = new MockBtn();
+        btn.dataset.action = "language";
+        for (const fn of rootListeners.get("click") ?? []) {
+          fn({ target: { closest: (sel: string) => (sel === "[data-action]" ? btn : null) } });
+        }
+      };
+      clickLang();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(postHeaders.length, 1);
+      assert.equal(postHeaders[0]!["X-Poly-Swarm-Action-Token"], "tok-from-hash");
+
+      // Reload without hash token: sessionStorage fallback supplies the header.
+      disposeInlineUiForTest();
+      rootListeners.clear();
+      storageMap.set("poly-swarm:action_token", "tok-from-session");
+      (mockWindow.location as { hash: string }).hash = "";
+      await bootInlineUiForTest();
+      assert.equal(resolveInlineActionToken(), "tok-from-session");
+      clickLang();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(postHeaders.length, 2);
+      assert.equal(postHeaders[1]!["X-Poly-Swarm-Action-Token"], "tok-from-session");
+
+      // Hash with only action_token clears completely without leaving a trailing '#'.
+      disposeInlineUiForTest();
+      rootListeners.clear();
+      (mockWindow.location as { hash: string }).hash = "#action_token=tok-solo";
+      await bootInlineUiForTest();
+      assert.equal((mockWindow.location as { hash: string }).hash, "");
+      assert.equal(resolveInlineActionToken(), "tok-solo");
+    } finally {
+      disposeInlineUiForTest();
+      g.__POLY_SWARM_DEFER_INLINE_BOOT__ = saved.defer;
+      g.__POLY_SWARM_EMBED_WORKBENCH__ = saved.embedWorkbench;
+      g.window = saved.window;
+      g.document = saved.document;
+      g.fetch = saved.fetch;
+      g.sessionStorage = saved.sessionStorage;
+      g.HTMLButtonElement = saved.HTMLButtonElement;
+      g.HTMLInputElement = saved.HTMLInputElement;
+    }
+  });
+
+  it("enforces <= 2 MiB budget in CI workflow and built UI artifacts", () => {
+    const ciYml = fs.readFileSync(path.join(ROOT, ".github", "workflows", "ci.yml"), "utf8");
+    assert.ok(ciYml.includes("dist/dashboard.html"), "CI must check dist/dashboard.html size");
+    assert.ok(ciYml.includes("dist/codex-inline-nodes.html"), "CI must check dist/codex-inline-nodes.html size");
+    assert.ok(ciYml.includes("2097152"), "CI budget must be 2 MiB (2097152 bytes)");
+
+    for (const file of ["dashboard.html", "codex-inline-nodes.html", "inline-nodes.html"]) {
+      const bytes = fs.statSync(path.join(ROOT, "dist", file)).size;
+      assert.ok(bytes > 0 && bytes <= 2 * 1024 * 1024, `${file} size (${bytes}) must be <= 2 MiB`);
+    }
+  });
+});

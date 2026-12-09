@@ -63,11 +63,25 @@ import {
   type DevelopmentPlanDraft, type DevelopmentPlanReceipt, type DevelopmentReviewPlan,
 } from "./development_plan.js";
 import {
+  STUDIO_AVATAR_URIS,
+  STUDIO_BG_URI,
+  STUDIO_DESK_GIFS,
+  STUDIO_DESK_STATIC_URIS,
+} from "./assets_studio.generated.js";
+import {
   BACKEND_COLORS,
+  registerStudioAssets,
   renderBrandLogoSvg,
   renderChatIdentityAvatar,
   renderEmployeeAvatarSvg,
 } from "./avatars_3d.js";
+
+registerStudioAssets({
+  bgUri: STUDIO_BG_URI,
+  avatars: STUDIO_AVATAR_URIS,
+  deskGifs: STUDIO_DESK_GIFS,
+  deskStaticUris: STUDIO_DESK_STATIC_URIS,
+});
 import { applyPreferences, getLanguage, getPreferences, t, hydratePreferences } from "./i18n.js";
 import { esc, isSafeRenderedImageUrl, isSafeWorkspaceImageRef, renderMarkdown } from "./markdown.js";
 import {
@@ -546,6 +560,13 @@ let lastTrackedWorkerState: WorkerState | null = null;
 const chatEventCursors = new Map<string, number>();
 let workbenchDisposed = false;
 let visibilityListener: (() => void) | null = null;
+let dashboardKeydownListener: ((event: KeyboardEvent) => void) | null = null;
+let dashboardScrollListener: ((event: Event) => void) | null = null;
+let narrowMediaListener: (() => void) | null = null;
+let wideMediaListener: (() => void) | null = null;
+let colorSchemeMedia: MediaQueryList | null = null;
+let colorSchemeMediaListener: (() => void) | null = null;
+let reducedMotionMediaListener: (() => void) | null = null;
 let preferencesBusy = false;
 let teamBusy = false;
 let pendingHandoff: string | null = null;
@@ -651,6 +672,32 @@ function ensureGraphViewportObserver(): void {
 function avatarFor(backend: string): { letter: string; bg: string } {
   const current = AVATAR_META[backend] ?? AVATAR_META.mock!;
   return { ...current, bg: BACKEND_COLORS[backend] ?? current.bg };
+}
+
+export function formatBuildMismatchBanner(
+  serverBuildId: string | null | undefined,
+  localBuildId: string,
+  lang: "zh-CN" | "en" = getLanguage(),
+): string | null {
+  if (!serverBuildId || localBuildId === "dev" || serverBuildId === localBuildId) return null;
+  const en = lang === "en";
+  if (serverBuildId > localBuildId) {
+    return en
+      ? `Service updated (${serverBuildId} vs panel ${localBuildId}). Reopen this panel.`
+      : `服务版本已更新（服务 ${serverBuildId}，面板 ${localBuildId}），请重新打开面板。`;
+  }
+  return en
+    ? `Panel is newer than running service (panel ${localBuildId} vs service ${serverBuildId}). Restart the Poly Swarm service.`
+    : `面板版本高于运行中服务（面板 ${localBuildId}，服务 ${serverBuildId}），请重启 Poly Swarm 服务。`;
+}
+
+export function shouldHandleDialogScrimClick(btn: Element, target: EventTarget | null): boolean {
+  if (!btn.classList?.contains("drawer-scrim")) return true;
+  const el = target && typeof (target as Element).closest === "function"
+    ? (target as Element)
+    : (target as Node | null)?.parentElement ?? null;
+  if (!el) return false;
+  return !el.closest('.staff-editor-modal, .rules-drawer-modal, [role="dialog"]');
 }
 
 function showToast(msg: string): void {
@@ -4014,7 +4061,10 @@ function render(boardJumpSeq?: number): void {
         </div>
       </div>${mainNav}
     </header>
-    ${snap.ui_build_id && localBuildId !== "dev" && snap.ui_build_id > localBuildId ? `<div class="update-banner">${tr("插件已更新，请重新打开面板。", "Plugin updated. Reopen this panel.")} ${esc(snap.ui_build_id)}</div>` : ""}
+    ${(() => {
+      const mismatch = formatBuildMismatchBanner(snap.ui_build_id, localBuildId);
+      return mismatch ? `<div class="update-banner" role="status">${esc(mismatch)}</div>` : "";
+    })()}
     ${readonly ? `<div class="readonly-banner">${esc(t("readonly"))}${snap.read_only_reason ? ` · ${esc(snap.read_only_reason)}` : ""}</div>` : ""}
     ${view}${renderTeamDrawer(snap)}${renderCandidateDrawer()}${renderStaffEditorModal({
       draft: state.staffEditorDraft,
@@ -5336,7 +5386,8 @@ function bindDomEvents(): void {
         }
       });
     }
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", async (event) => {
+      if (!shouldHandleDialogScrimClick(btn, event.target)) return;
       const action = btn.dataset.action;
       if (action === "copy-first-dispatch-preview") { await copyText(firstDispatchPreviewPrompt()); return; }
       const worker = btn.dataset.worker;
@@ -7324,6 +7375,8 @@ function cleanupGraphObservers(): void {
 
 export function disposeEmbeddedWorkbench(): void {
   workbenchDisposed = true;
+  connected = false;
+  embeddedSwarmId = null;
   pollScheduler.dispose();
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
@@ -7341,6 +7394,33 @@ export function disposeEmbeddedWorkbench(): void {
   if (visibilityListener) {
     document.removeEventListener("visibilitychange", visibilityListener);
     visibilityListener = null;
+  }
+  if (dashboardKeydownListener) {
+    document.removeEventListener("keydown", dashboardKeydownListener);
+    dashboardKeydownListener = null;
+  }
+  if (dashboardScrollListener) {
+    document.removeEventListener("wheel", dashboardScrollListener);
+    document.removeEventListener("touchmove", dashboardScrollListener);
+    document.removeEventListener("scroll", dashboardScrollListener, { capture: true });
+    dashboardScrollListener = null;
+  }
+  if (narrowMediaListener) {
+    narrow.removeEventListener("change", narrowMediaListener);
+    narrowMediaListener = null;
+  }
+  if (wideMediaListener) {
+    wide.removeEventListener("change", wideMediaListener);
+    wideMediaListener = null;
+  }
+  if (colorSchemeMedia && colorSchemeMediaListener) {
+    colorSchemeMedia.removeEventListener("change", colorSchemeMediaListener);
+  }
+  colorSchemeMedia = null;
+  colorSchemeMediaListener = null;
+  if (reducedMotionMediaListener) {
+    reducedMotionMedia.removeEventListener("change", reducedMotionMediaListener);
+    reducedMotionMediaListener = null;
   }
   dashboardRequest += 1;
   candidateRequest += 1;
@@ -7396,44 +7476,62 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     };
     document.addEventListener("visibilitychange", visibilityListener);
   }
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !state.blackboardOpen || !(event.target instanceof Element)
-      || !event.target.closest("#coordination-board")) return;
-    event.preventDefault();
-    state.blackboardOpen = false;
-    render();
-    document.querySelector<HTMLElement>(".blackboard-toggle")?.focus({ preventScroll: true });
-  });
-  const noteUserScroll = (event: Event) => {
-    if (isRestoringScroll) return;
-    const t = event.target;
-    if (
-      t === document ||
-      t === window ||
-      (t instanceof Element && (t.matches(ALL_SCROLL_SELECTOR) || Boolean(t.closest(ALL_SCROLL_SELECTOR))))
-    ) {
-      lastUserScrollAt = Date.now();
-    }
-  };
-  document.addEventListener("wheel", noteUserScroll, { passive: true });
-  document.addEventListener("touchmove", noteUserScroll, { passive: true });
-  document.addEventListener("scroll", noteUserScroll, { capture: true, passive: true });
-  state.officeBannerExpanded = !getPreferences().autoCollapseBannerNarrow || !narrow.matches;
-  narrow.addEventListener("change", () => {
-    if (getPreferences().autoCollapseBannerNarrow) {
-      state.officeBannerExpanded = !narrow.matches;
+  if (!dashboardKeydownListener) {
+    dashboardKeydownListener = (event) => {
+      if (event.key !== "Escape" || !state.blackboardOpen || !(event.target instanceof Element)
+        || !event.target.closest("#coordination-board")) return;
+      event.preventDefault();
+      state.blackboardOpen = false;
       render();
-    }
-  });
-  wide.addEventListener("change", () => {
-    if (isWorkbenchHidden()) return;
-    render();
-    void refreshDashboard(false, false).catch((err) => showToast(String(err)));
-  });
-  window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => applyPreferences(hostTheme));
-  reducedMotionMedia.addEventListener("change", () => {
-    if (state.activeTab === "graph" && state.flowSection === "graph") render();
-  });
+      document.querySelector<HTMLElement>(".blackboard-toggle")?.focus({ preventScroll: true });
+    };
+    document.addEventListener("keydown", dashboardKeydownListener);
+  }
+  if (!dashboardScrollListener) {
+    dashboardScrollListener = (event: Event) => {
+      if (isRestoringScroll) return;
+      const t = event.target;
+      if (
+        t === document ||
+        t === window ||
+        (t instanceof Element && (t.matches(ALL_SCROLL_SELECTOR) || Boolean(t.closest(ALL_SCROLL_SELECTOR))))
+      ) {
+        lastUserScrollAt = Date.now();
+      }
+    };
+    document.addEventListener("wheel", dashboardScrollListener, { passive: true });
+    document.addEventListener("touchmove", dashboardScrollListener, { passive: true });
+    document.addEventListener("scroll", dashboardScrollListener, { capture: true, passive: true });
+  }
+  state.officeBannerExpanded = !getPreferences().autoCollapseBannerNarrow || !narrow.matches;
+  if (!narrowMediaListener) {
+    narrowMediaListener = () => {
+      if (getPreferences().autoCollapseBannerNarrow) {
+        state.officeBannerExpanded = !narrow.matches;
+        render();
+      }
+    };
+    narrow.addEventListener("change", narrowMediaListener);
+  }
+  if (!wideMediaListener) {
+    wideMediaListener = () => {
+      if (isWorkbenchHidden()) return;
+      render();
+      void refreshDashboard(false, false).catch((err) => showToast(String(err)));
+    };
+    wide.addEventListener("change", wideMediaListener);
+  }
+  if (!colorSchemeMediaListener) {
+    colorSchemeMedia = window.matchMedia("(prefers-color-scheme: light)");
+    colorSchemeMediaListener = () => applyPreferences(hostTheme);
+    colorSchemeMedia.addEventListener("change", colorSchemeMediaListener);
+  }
+  if (!reducedMotionMediaListener) {
+    reducedMotionMediaListener = () => {
+      if (state.activeTab === "graph" && state.flowSection === "graph") render();
+    };
+    reducedMotionMedia.addEventListener("change", reducedMotionMediaListener);
+  }
   const browser = embedded ? null : readBrowserWorkbench();
   isMcpMode = browser?.isMcp ?? true;
   if (browser && !browser.isMcp) {
