@@ -11,13 +11,28 @@ import { startDashboardHttpServer } from "./http.js";
 import { createPolySwarmMcpServer } from "./mcp.js";
 import { bridgeCodexMcp, listenForCodexMcp } from "./codex_socket.js";
 
-function parseCliFlags(argv: string[]): {
+export type McpHost = "antigravity" | "codex" | "workbuddy" | "generic";
+const VALID_MCP_HOSTS = new Set<McpHost>(["antigravity", "codex", "workbuddy", "generic"]);
+
+export function resolveMcpHost(explicitHost: McpHost | undefined, mcpSocket?: string): McpHost {
+  if (explicitHost) return explicitHost;
+  return mcpSocket ? "codex" : "generic";
+}
+
+export function buildWorkbenchUrl(port: number, host: McpHost, swarmId?: string): string {
+  if (!swarmId) return `http://127.0.0.1:${port}/?surface=global`;
+  const pathname = host === "codex" ? "/codex" : "/";
+  return `http://127.0.0.1:${port}${pathname}?${new URLSearchParams({ swarm_id: swarmId })}`;
+}
+
+export function parseCliFlags(argv: string[]): {
   dataDir: string;
   configPath?: string;
   httpPort?: number;
   mcpSocket?: string;
   mcpConnect?: string;
   shareTalent: boolean;
+  host: McpHost;
 } {
   let dataDir = path.join(os.homedir(), ".poly-swarm", "data");
   let configPath: string | undefined;
@@ -25,6 +40,7 @@ function parseCliFlags(argv: string[]): {
   let mcpSocket: string | undefined;
   let mcpConnect: string | undefined;
   let shareTalent = false;
+  let explicitHost: McpHost | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -38,6 +54,18 @@ function parseCliFlags(argv: string[]): {
       configPath = arg.slice("--config=".length);
     } else if (arg === "--share-talent") {
       shareTalent = true;
+    } else if (arg === "--host") {
+      const value = argv[++i];
+      if (!value || !VALID_MCP_HOSTS.has(value as McpHost)) {
+        throw new Error("--host must be one of: antigravity, codex, workbuddy, generic");
+      }
+      explicitHost = value as McpHost;
+    } else if (arg.startsWith("--host=")) {
+      const value = arg.slice("--host=".length);
+      if (!VALID_MCP_HOSTS.has(value as McpHost)) {
+        throw new Error("--host must be one of: antigravity, codex, workbuddy, generic");
+      }
+      explicitHost = value as McpHost;
     } else if (arg === "--http-port" && argv[i + 1]) {
       httpPort = Number(argv[++i]!);
     } else if (arg.startsWith("--http-port=")) {
@@ -56,7 +84,15 @@ function parseCliFlags(argv: string[]): {
   if (mcpSocket && (mcpConnect || httpPort === undefined)) {
     throw new Error("--mcp-socket requires --http-port and cannot be combined with --mcp-connect");
   }
-  return { dataDir, configPath, httpPort, mcpSocket, mcpConnect, shareTalent };
+  return {
+    dataDir,
+    configPath,
+    httpPort,
+    mcpSocket,
+    mcpConnect,
+    shareTalent,
+    host: resolveMcpHost(explicitHost, mcpSocket),
+  };
 }
 
 async function main(): Promise<void> {
@@ -88,15 +124,14 @@ async function main(): Promise<void> {
       ? startDashboardHttpServer(engine, flags.httpPort)
       : null;
 
+  const isCodexHost = flags.host === "codex";
   const workbenchUrl = (swarmId?: string | null) => {
     const address = httpServer?.address();
     return typeof address === "object" && address
-      ? `http://127.0.0.1:${address.port}${swarmId
-        ? `/codex?${new URLSearchParams({ swarm_id: swarmId })}`
-        : "/?surface=global"}#${new URLSearchParams({ action_token: engine.getUiActionToken() })}`
+      ? `${buildWorkbenchUrl(address.port, flags.host, swarmId ?? undefined)}#${new URLSearchParams({ action_token: engine.getUiActionToken() })}`
       : undefined;
   };
-  const createMcpServer = () => createPolySwarmMcpServer(engine, workbenchUrl, Boolean(flags.mcpSocket));
+  const createMcpServer = () => createPolySwarmMcpServer(engine, workbenchUrl, isCodexHost);
   let socketServer: net.Server | undefined;
 
   const cleanup = () => {
@@ -131,7 +166,8 @@ async function main(): Promise<void> {
     }
     if (flags.mcpSocket) {
       socketServer = await listenForCodexMcp(flags.mcpSocket, createMcpServer);
-      console.error(`[poly-swarm] Codex service ready (${flags.mcpSocket})`);
+      const serviceLabel = flags.host === "codex" ? "Codex" : flags.host;
+      console.error(`[poly-swarm] ${serviceLabel} service ready (${flags.mcpSocket})`);
     } else {
       await createMcpServer().connect(new StdioServerTransport());
       console.error(`[poly-swarm] MCP server started (dataDir=${flags.dataDir})`);
@@ -142,7 +178,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error("[poly-swarm] fatal error:", err);
-  process.exit(1);
-});
+if (!(globalThis as { __POLY_SWARM_DEFER_SERVER_BOOT__?: boolean }).__POLY_SWARM_DEFER_SERVER_BOOT__) {
+  main().catch((err) => {
+    console.error("[poly-swarm] fatal error:", err);
+    process.exit(1);
+  });
+}

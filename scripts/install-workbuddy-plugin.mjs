@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 // 安装脚本为 .mjs，内联实现以避免运行时依赖 TS 编译，纯函数本身有单测覆盖。
 function buildWorkbuddyServerArgs({ node, bundle, socket, dataDir, configPath, httpPort }) {
   return [node, bundle, "--mcp-socket", socket, "--http-port", String(httpPort),
-    "--data-dir", dataDir, "--config", configPath, "--share-talent"];
+    "--data-dir", dataDir, "--config", configPath, "--share-talent", "--host", "workbuddy"];
 }
 const staleAgyModels = new Set(["gemini-3.8-flash-low", "gemini-3.8-flash-high", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"]);
 function canonicalizeBackends(current) {
@@ -149,7 +149,7 @@ async function main() {
   const configPath = path.join(base, "backends.json");
   json(configPath, canonicalBackends(configPath));
 
-  // parseCliFlags 要求 --mcp-socket 必须配 --http-port；--host 不被解析故不传。
+  // parseCliFlags 要求 --mcp-socket 必须配 --http-port；显式传入 --host workbuddy 区分 Codex 宿主。
   // --share-talent 让 server 打开共享 talent.db，三端花名册一致。
   const argv = buildWorkbuddyServerArgs({
     node: process.execPath, bundle,
