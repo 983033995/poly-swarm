@@ -92,6 +92,7 @@ function agyModelOwnsEffort(model?: string | null): boolean {
 
 export class AgyAdapter extends BaseCliAdapter {
   readonly id = "agy" as const;
+  protected override readonly guardReadonlyExtraArgs = true;
   readonly capabilities: AdapterCapabilities = {
     supportsAcp: false,
     cliSupportsAcp: true,

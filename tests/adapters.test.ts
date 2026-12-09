@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   mergeModelOptions,
   parseAgyModelsOutput,
@@ -1178,6 +1179,89 @@ process.stdin.on("end", () => { process.stdout.write(String(Buffer.byteLength(da
     assert.equal(Number(lines.join("")), Buffer.byteLength(largeText, "utf8"));
   });
 
+  it("classifies E2BIG and ENOENT spawn failures as adapter results", async () => {
+    const dir = makeTempDir("poly-spawn-error-");
+    const missingInterpreter = path.join(dir, "missing-interpreter");
+    const fixture = path.join(dir, "spawn-error-fixture");
+    fs.writeFileSync(fixture, `#!${missingInterpreter}\n`, { mode: 0o755 });
+    const cases = [
+      { command: process.execPath, prompt: "x".repeat(4 * 1024 * 1024), code: "E2BIG", kind: "config_error" },
+      { command: fixture, prompt: "read", code: "ENOENT", kind: "binary_missing" },
+    ] as const;
+    for (const { command, prompt, code, kind } of cases) {
+      const errors: string[] = [];
+      const result = await new QoderAdapter().runTurn({
+        cwd: dir, prompt, mode: "readonly", sessionId: "prior-session", timeoutMs: 5000,
+        hookMetricsDir: dir, override: { command },
+        onEvent: (event) => { if (event.kind === "error") errors.push(event.content); },
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.errorKind, kind);
+      assert.equal(result.exitCode, null);
+      assert.equal(result.sessionId, "prior-session");
+      assert.match(result.errorMessage ?? "", new RegExp(code));
+      assert.deepEqual(errors, [result.errorMessage]);
+    }
+  });
+
+  for (const shutdown of ["abort", "hard", "idle"] as const) {
+    it(`reaps a SIGTERM-resistant CLI descendant after ${shutdown} and leader exit`, {
+      skip: process.platform === "win32", timeout: 10_000,
+    }, async () => {
+      const dir = makeTempDir("poly-cli-group-");
+      const fixture = path.join(dir, "group-fixture.cjs");
+      fs.writeFileSync(fixture, `
+const { spawn } = require("node:child_process");
+const child = spawn(process.execPath, ["-e", ${JSON.stringify(`
+  process.on("SIGTERM", () => {});
+  setTimeout(() => process.exit(0), 9000);
+  process.stdout.write("ready\\n");
+`)}], { stdio: ["ignore", "pipe", process.argv[2]] });
+child.stdout.once("data", () => process.stdout.write(String(child.pid) + "\\n"));
+`);
+      const controller = new AbortController();
+      let descendant = 0;
+      try {
+        const result = await spawnStreamingCli({
+          command: process.execPath,
+          args: [fixture, shutdown === "idle" ? "inherit" : "ignore"],
+          cwd: dir, timeoutMs: shutdown === "hard" ? 1000 : 6000,
+          idleTimeoutMs: shutdown === "idle" ? 1000 : undefined,
+          signal: controller.signal,
+          onLine: (stream, line) => {
+            if (stream !== "stdout") return;
+            descendant = Number(line);
+            if (shutdown === "abort") controller.abort();
+          },
+        });
+        assert.ok(descendant > 0, "the SIGTERM handler must be installed before shutdown");
+        assert.equal(result.cancelled, shutdown === "abort");
+        assert.equal(result.timeoutReason, shutdown === "abort" ? null : shutdown);
+        // SIGKILL delivery is asynchronous; a zombie is already stopped.
+        let running = true;
+        for (let attempt = 0; running && attempt < 20; attempt++) {
+          try {
+            process.kill(descendant, 0);
+            if (process.platform === "linux") {
+              const stat = fs.readFileSync(`/proc/${descendant}/stat`, "utf8");
+              running = stat[stat.lastIndexOf(")") + 2] !== "Z";
+            }
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code !== "ESRCH" && code !== "ENOENT") throw err;
+            running = false;
+          }
+          if (running) await delay(10);
+        }
+        assert.equal(running, false, "turn settled while its descendant was still running");
+      } finally {
+        if (descendant > 0) {
+          try { process.kill(descendant, "SIGKILL"); } catch { /* already gone */ }
+        }
+      }
+    });
+  }
+
   it("mounts git common dir on Codex write worktrees and tracks file_change events", () => {
     const repo = makeTempDir("poly-codex-wt-");
     execFileSync("git", ["init", "-b", "main"], { cwd: repo });
@@ -1632,6 +1716,60 @@ console.log("ok");
     const allowed = await run(["--sandbox", "enabled"]);
     assert.equal(allowed.ok, true);
     assert.equal(fs.existsSync(started), true);
+  });
+
+  it("rejects readonly permission, sandbox and tool overrides before CLI or ACP launch", async () => {
+    const dir = makeTempDir("poly-cli-readonly-");
+    const started = path.join(dir, "started");
+    const fake = path.join(dir, "readonly-fixture");
+    fs.writeFileSync(fake, `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(started)}, "1");
+process.stdout.write("fixture reply\\n");
+`, { mode: 0o755 });
+    const input = {
+      cwd: dir, prompt: "read", mode: "readonly" as const, timeoutMs: 3000,
+      hookMetricsDir: dir, onEvent: () => {},
+    };
+    const cases = [
+      { adapter: new AgyAdapter(), flags: [["--mode", "configured"], ["--dangerously-skip-permissions"]] },
+      { adapter: new GrokAdapter(), flags: [["--sandbox=configured"], ["--deny", "configured"], ["--allow=configured"], ["--subagents"]] },
+      { adapter: new QoderAdapter(), flags: [["--disallowed-tools=configured"], ["--yolo"]] },
+      { adapter: new CodeBuddyAdapter(), flags: [["--disallowedTools", "configured"], ["--allowedTools=configured"], ["-y"], ["-vy"]] },
+      { adapter: new CodeBuddyAdapter(), protocol: "acp" as const, flags: [["--mcp-config=configured"]] },
+    ];
+    for (const { adapter, protocol, flags } of cases) {
+      for (const extraArgs of [...flags, ["--permission-mode=configured"], ["--"]]) {
+        const label = `${adapter.id} ${protocol ?? "headless"} ${extraArgs.join(" ")}`;
+        const result = await adapter.runTurn({ ...input, override: { command: fake, protocol, extraArgs } });
+        assert.equal(result.ok, false, label);
+        assert.equal(result.errorKind, "config_error", label);
+        assert.match(result.errorMessage ?? "", /readonly.*extraArgs/i, label);
+        assert.equal(fs.existsSync(started), false, label);
+      }
+    }
+    for (const { adapter, protocol, flags } of cases) {
+      if (protocol) continue;
+      const readonly = await adapter.runTurn({ ...input, override: { command: fake, extraArgs: ["--max-turns", "3"] } });
+      assert.equal(readonly.ok, true, adapter.id);
+      const write = await adapter.runTurn({ ...input, mode: "write", override: { command: fake, extraArgs: flags[0] } });
+      assert.equal(write.ok, true, adapter.id);
+    }
+  });
+
+  it("passes a Qoder readonly prompt after the option terminator and disallows Bash", async () => {
+    const dir = makeTempDir("poly-qoder-argv-");
+    const fake = path.join(dir, "qoder-argv-fixture");
+    fs.writeFileSync(fake, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({ type: "result", result: JSON.stringify(process.argv.slice(2)) }) + "\\n");
+`, { mode: 0o755 });
+    const result = await new QoderAdapter().runTurn({
+      cwd: dir, prompt: "--fixture-text", mode: "readonly", timeoutMs: 3000,
+      hookMetricsDir: dir, override: { command: fake, extraArgs: ["--max-turns", "3"] }, onEvent: () => {},
+    });
+    assert.equal(result.ok, true);
+    const args = JSON.parse(result.outputText) as string[];
+    assert.equal(args[args.indexOf("--disallowed-tools") + 1], "Write,Edit,MultiEdit,NotebookEdit,Bash");
+    assert.deepEqual(args.slice(-4), ["--max-turns", "3", "--", "--fixture-text"]);
   });
 
   it("classifies a Cursor quota signature through the adapter process", async () => {
