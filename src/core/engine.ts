@@ -1999,6 +1999,21 @@ export class PolySwarmEngine extends EventEmitter {
     return tier === "os_sandbox" ? "OS 级只读沙箱" : "策略级只读（非 OS 沙箱）";
   }
 
+  /**
+   * Re-reads the currently effective policy and returns the strict OS sandbox
+   * rejection for a verifier that may only provide policy-level readonly.
+   * Used at every pre-launch boundary so a policy change during async turn
+   * preparation cannot launch a non-OS reviewer.
+   */
+  private strictSandboxLaunchError(swarmId: string, swarm: SwarmRecord, worker: WorkerRecord): string | null {
+    if (worker.role !== "verifier") return null;
+    const livePolicy = this.resolvePolicy({ swarmId, repoRoot: swarm.repo_root });
+    if (livePolicy.require_os_sandbox_for_formal_merge !== true) return null;
+    const tier = this.sandboxTierFor(worker.backend);
+    if (tier === "os_sandbox") return null;
+    return `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) blocked verifier @${worker.name} before formal review: backend '${worker.backend}' only provides ${this.describeSandboxTier(tier)}. Bind an adapter with hasOsReadonlySandbox.`;
+  }
+
   private reviewAuthor(swarmId: string | null | undefined, reviewOf: string): WorkerRecord {
     const name = reviewOf.trim().toLowerCase().replace(/^@/, "");
     const author = swarmId ? this.db.getWorker(swarmId, name) : null;
@@ -5467,22 +5482,8 @@ export class PolySwarmEngine extends EventEmitter {
     // not only when the seat is created or switched. Seats created before the
     // policy was enabled, queued retries and recovery dispatches must never
     // launch a policy-level readonly reviewer or let it touch review evidence.
-    if (worker.role === "verifier" && policy.require_os_sandbox_for_formal_merge === true &&
-        this.sandboxTierFor(worker.backend) !== "os_sandbox") {
-      const tier = this.sandboxTierFor(worker.backend);
-      const reason = `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) blocked verifier @${worker.name} before formal review: backend '${worker.backend}' only provides ${this.describeSandboxTier(tier)}. Bind an adapter with hasOsReadonlySandbox.`;
-      if (this.isSwarmOpen(swarmId) && this.isSeatActive(worker)) {
-        await this.postMessage({
-          swarm_id: swarmId,
-          sender: worker.name,
-          channel: parseChannelsJson(worker.channels_json)[0] || "main",
-          tag: "blocked",
-          text: `[blocked] @coordinator ${reason}`,
-          suppressWake: true,
-        });
-      }
-      return unavailableReview(reason);
-    }
+    const earlySandboxError = this.strictSandboxLaunchError(swarmId, swarm, worker);
+    if (earlySandboxError) return unavailableReview(earlySandboxError);
     if (scheduled?.phase === "review" && !scheduledRevision && !pinnedReview) {
       return unavailableReview("No current clean Git revision is available for scheduled review.");
     }
@@ -6111,6 +6112,23 @@ export class PolySwarmEngine extends EventEmitter {
       if (controller.signal.aborted || staleClaim) {
         return Promise.resolve(cancelledTurn());
       }
+      // Last-moment boundary before the adapter is launched: re-read policy so
+      // a change after the outer pre-launch check (write-lock waits, scheduler
+      // wakeups) cannot start a policy-level readonly reviewer.
+      const launchSandboxError = this.strictSandboxLaunchError(swarmId, swarm, worker);
+      if (launchSandboxError) {
+        return Promise.resolve<AdapterRunResult>({
+          ok: false,
+          outputText: "",
+          actualModel: null,
+          errorKind: "config_error",
+          errorMessage: launchSandboxError,
+          usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, cost_usd: null },
+          durationMs: 0,
+          toolCallsCount: 0,
+          exitCode: 1,
+        });
+      }
       let agyProfile: AgyLaunchProfile | undefined;
       if (worker.agy_account_id) {
         try {
@@ -6185,6 +6203,8 @@ export class PolySwarmEngine extends EventEmitter {
         },
       } as AdapterRunInput & { companyProfile?: CompanyRunProfile };
       return runWithWorkerMaterials(adapter, runInput, inputs?.on_request, () => {
+        // Also gate material-continuation runs on the then-effective policy.
+        if (this.strictSandboxLaunchError(swarmId, swarm, worker)) return false;
         if (!this.isSwarmOpen(swarmId) || !this.isSeatActive(worker) ||
           (claimEpoch !== undefined && !this.claimStillCurrent(swarmId,claimEpoch))) return false;
         if (!pinnedReview) return true;
@@ -6244,7 +6264,44 @@ export class PolySwarmEngine extends EventEmitter {
           console.error(`[poly-swarm] pre-turn readonly audit failed for ${worker.name}:`, auditErr);
         }
       }
-      if (staleTargetAbortReason) {
+      // The strict policy may have been enabled while the async preparation
+      // above (pinned target validation / workspace snapshot) was in flight.
+      // Re-read it here so no non-OS verifier starts after that window.
+      const lateSandboxError = !staleTargetAbortReason && !preTurnAuditError
+        ? this.strictSandboxLaunchError(swarmId, swarm, worker)
+        : null;
+      if (lateSandboxError) {
+        // No adapter ran, so the post-turn workspace audit must not attribute
+        // external changes to this turn.
+        beforeSnapshot = null;
+        noAutoFallback = true;
+        seqInTurn += 1;
+        this.db.insertEvent({
+          turn_id: turn.id,
+          swarm_id: swarmId,
+          worker_name: worker.name,
+          seq_in_turn: seqInTurn,
+          kind: "error",
+          title: "Strict OS Sandbox Gate Blocked Launch",
+          content: lateSandboxError,
+        });
+        res = {
+          ok: false,
+          outputText: "",
+          actualModel: null,
+          errorKind: "config_error",
+          errorMessage: lateSandboxError,
+          usage: {
+            accuracy: "estimated",
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: null,
+          },
+          durationMs: 0,
+          toolCallsCount: 0,
+          exitCode: 1,
+        };
+      } else if (staleTargetAbortReason) {
         res = {
           ok: false,
           outputText: "",

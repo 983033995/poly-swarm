@@ -367,6 +367,73 @@ describe("formal review startup gate for existing seats", () => {
     }
   });
 
+  it("re-checks the policy after async preparation and never launches a hung policy-level verifier", async () => {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-sandbox-toctou-");
+    const db = new PolySwarmDB(dataDir);
+    const { config, marker } = makeFakeBackends(dataDir);
+    const workspace = new WorkspaceManager();
+    const originalSnapshot = workspace.snapshotStatus.bind(workspace);
+    let snapshotEntered = false;
+    let releaseSnapshot!: () => void;
+    const snapshotGate = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+    workspace.snapshotStatus = async (target: string) => {
+      snapshotEntered = true;
+      await snapshotGate;
+      return originalSnapshot(target);
+    };
+    const engine = new PolySwarmEngine({ db, config, workspace });
+    try {
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({ title: "toctou", repo_root: repo });
+      addExistingSeats(db, swarm.id, repo, "grok");
+      await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", channel: "main", tag: "brief",
+        text: "@rev [brief] review the current work",
+      });
+      // The turn exists and its readonly preparation is suspended mid-flight.
+      await waitForCondition(() => snapshotEntered);
+      assert.notEqual(db.getLatestWorkerTurn(swarm.id, "rev"), null);
+      assert.equal(fs.existsSync(marker), false);
+
+      // Enable the strict policy during the suspended preparation window.
+      const strict = await engine.updateDispatchPolicy({
+        scope: "session",
+        swarm_id: swarm.id,
+        patch: { require_os_sandbox_for_formal_merge: true },
+      });
+      assert.equal(strict.require_os_sandbox_for_formal_merge, true);
+      releaseSnapshot?.();
+
+      await waitForCondition(() => {
+        const turn = db.getLatestWorkerTurn(swarm.id, "rev");
+        return turn !== null && turn.status !== "running";
+      });
+      const turn = db.getLatestWorkerTurn(swarm.id, "rev")!;
+      assert.equal(turn.status, "failed");
+      assert.equal(turn.error_kind, "config_error");
+      assert.match(turn.error_message ?? "", /Strict OS sandbox policy/);
+      assert.equal(fs.existsSync(marker), false, "the adapter must not launch after the policy changed");
+      await waitForCondition(() => db.listBoardMessagesByFilter(swarm.id, { sender: "rev", tags: ["blocked"] })
+        .some((message) => /Strict OS sandbox policy/.test(message.text)));
+      await waitForCondition(() => db.getWorker(swarm.id, "rev")?.state === "error");
+      assert.equal(db.listSwarmAssignments(swarm.id).some((assignment) => assignment.state === "active"), false);
+
+      // The blocked seat stays usable after switching to an OS sandbox backend.
+      await engine.switchWorkerBackend({ swarm_id: swarm.id, name: "rev", backend: "codex" });
+      await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", channel: "main", tag: "brief",
+        text: "@rev [brief] retry the review with the OS sandbox backend",
+      });
+      await waitForCondition(() => fs.existsSync(marker), 8_000);
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "rev")?.backend, "codex");
+    } finally {
+      releaseSnapshot?.();
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   it("still starts an eligible OS sandbox verifier under the strict policy", async () => {
     const repo = await initTempRepo();
     const dataDir = makeTempDir("poly-sandbox-eligible-");
