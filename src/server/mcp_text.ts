@@ -31,10 +31,54 @@ export interface TextSection {
 
 const OPTION_COUNT = 3;
 
+/** Serialized (JSON-escaped) UTF-8 byte size of a text block, as the host receives it. */
+function serializedTextBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), "utf8");
+}
+
+/** Byte budget reserved so an explicit omission marker can always be appended. */
+const OMISSION_MARKER_RESERVE = 200;
+const STRUCTURED_OVERFLOW_MARKER =
+  "\n…[structured payload alone exceeds the 28 KiB MCP budget; keeping key identifiers only. Open the workbench for the full view]";
+
+const omissionMarker = (n: number): string =>
+  `\n…[text summary omitted ${n} line${n === 1 ? "" : "s"}; narrow the request or open the workbench for the full view]`;
+
+/** Truncate on code-point boundaries until the JSON-serialized size fits. */
+function clampSerializedText(text: string, maxBytes: number, suffix = "\n…[truncated]"): string {
+  if (serializedTextBytes(text) <= maxBytes) return text;
+  const chars = Array.from(text);
+  let lo = 0;
+  let hi = chars.length;
+  let best = "";
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = `${chars.slice(0, mid).join("")}${suffix}`;
+    if (serializedTextBytes(candidate) <= maxBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best || safeTruncateUtf8(suffix, maxBytes, "");
+}
+
 /**
  * Append a whitelisted, byte-bounded text summary to an existing compatibility
- * prefix. Lines are added in priority order; once the budget is reached the rest
- * are dropped and an explicit omission marker is appended.
+ * prefix.
+ *
+ * Budget is measured on the serialized (JSON-escaped) payload, not raw code
+ * points: escaping backslashes/quotes doubles their wire size. The summary is
+ * capped at `maxBytes` (16 KiB) of serialized text and, when structuredContent
+ * is also returned, the combined payload stays within the shared 28 KiB MCP
+ * result budget whenever the structuredContent itself leaves room for it.
+ *
+ * When structuredContent alone already consumes the 28 KiB budget, the total
+ * cap cannot be met without mutating that contract, which this helper never
+ * does. That boundary is handled explicitly: the compatibility prefix plus a
+ * visible structured-overflow marker is returned instead of silently emitting
+ * an over-budget result with no disclosure.
  */
 export function buildModelText(
   baseText: string,
@@ -43,12 +87,20 @@ export function buildModelText(
 ): string {
   const maxBytes = opts.maxBytes ?? MCP_TEXT_SUMMARY_MAX_BYTES;
   const structured = opts.structuredContent;
+  const structuredAloneOverBudget =
+    Boolean(structured) && measureMcpPayloadBytes("", structured) > DEFAULT_MCP_RESULT_MAX_BYTES;
+  const combinedFits = (text: string): boolean =>
+    !structured || measureMcpPayloadBytes(text, structured) <= DEFAULT_MCP_RESULT_MAX_BYTES;
+  const reserve = "x".repeat(OMISSION_MARKER_RESERVE);
   const fits = (text: string): boolean => {
-    if (Buffer.byteLength(text, "utf8") > maxBytes) return false;
-    if (structured && measureMcpPayloadBytes(text, structured) > DEFAULT_MCP_RESULT_MAX_BYTES) {
-      return false;
-    }
-    return true;
+    if (serializedTextBytes(text) > maxBytes) return false;
+    if (!structured) return true;
+    // structuredContent alone already consumes the combined cap: the cap is
+    // unattainable without mutating that contract. Keep key identifiers within
+    // the serialized text budget and disclose the boundary explicitly below.
+    if (structuredAloneOverBudget) return serializedTextBytes(`${text}${reserve}`) <= maxBytes;
+    // Keep room for the omission marker in the combined budget.
+    return combinedFits(`${text}${reserve}`);
   };
 
   const base = baseText.trimEnd();
@@ -70,29 +122,47 @@ export function buildModelText(
     kept.push(blocks[i]!);
   }
 
-  let body = kept.join("\n");
-  let text = base && body ? `${base}\n${body}` : base || body;
+  const renderKept = (): string => {
+    const body = kept.join("\n");
+    return base && body ? `${base}\n${body}` : base || body;
+  };
+
+  if (structuredAloneOverBudget && blocks.length > 0) {
+    // StructuredContent is preserved; show the key identifiers we kept plus an
+    // explicit boundary marker instead of silently exceeding the combined cap.
+    return clampSerializedText(`${renderKept()}${STRUCTURED_OVERFLOW_MARKER}`, maxBytes);
+  }
+
+  let text = renderKept();
   if (omitted > 0) {
-    const footer = `\n…[text summary omitted ${omitted} line${omitted === 1 ? "" : "s"}; narrow the request or open the workbench for the full view]`;
-    let marked = false;
-    while (true) {
-      if (fits(`${text}${footer}`)) {
-        text = `${text}${footer}`;
-        marked = true;
+    let count = omitted;
+    let settled = false;
+    while (!settled) {
+      const candidate = `${text}${omissionMarker(count)}`;
+      if (serializedTextBytes(candidate) <= maxBytes && combinedFits(candidate)) {
+        text = candidate;
+        settled = true;
         break;
       }
-      // Free space for the marker by shedding the lowest-priority kept lines.
-      if (kept.length === 0) break;
-      kept.pop();
-      omitted += 1;
-      body = kept.join("\n");
-      text = base && body ? `${base}\n${body}` : base || body;
+      if (kept.length > 0) {
+        kept.pop();
+        count += 1;
+        text = renderKept();
+        continue;
+      }
+      // No content lines left: try the marker without the base prefix.
+      const markerOnly = omissionMarker(count);
+      if (serializedTextBytes(markerOnly) <= maxBytes && combinedFits(markerOnly)) {
+        text = markerOnly;
+        settled = true;
+        break;
+      }
+      // Last resort: keep the explicit marker (never go silent) and clamp text.
+      text = clampSerializedText(`${text}${omissionMarker(count)}`, maxBytes);
+      settled = true;
     }
-    if (!marked && Buffer.byteLength(text, "utf8") > maxBytes) {
-      text = safeTruncateUtf8(text, maxBytes, "\n…[truncated]");
-    }
-  } else if (Buffer.byteLength(text, "utf8") > maxBytes) {
-    text = safeTruncateUtf8(text, maxBytes, "\n…[truncated]");
+  } else {
+    text = clampSerializedText(text, maxBytes);
   }
   return text;
 }
@@ -246,7 +316,13 @@ export interface TeamBindingTextInput {
   team?: { id: string; name: string; repo_root: string; status?: string; active_swarm_id?: string | null } | null;
   swarm?: { id: string; status?: string; base_branch?: string | null } | null;
   binding?: { conversation_id?: string; team_id?: string } | null;
-  handoff_context?: string | null;
+  // Deliberately does NOT consume handoff_context: it embeds raw blackboard
+  // messages and acceptance text and may contain secrets/materials. The safe
+  // digest below is reconstructed from structured snapshot fields only.
+  snapshot?: {
+    workers?: Array<{ state?: string }>;
+    team_task?: { template?: string; stage?: string; next_actor?: string | null } | null;
+  } | null;
 }
 
 export function formatTeamBindingText(input: TeamBindingTextInput): TextSection[] {
@@ -259,8 +335,17 @@ export function formatTeamBindingText(input: TeamBindingTextInput): TextSection[
     lines.push(`- swarm_id=${input.swarm.id} · swarm_status=${dash(input.swarm.status)} · base_branch=${dash(input.swarm.base_branch)}`);
   }
   if (input.binding?.conversation_id) lines.push(`- bound_conversation_id=${input.binding.conversation_id}`);
-  const handoff = input.handoff_context?.trim();
-  if (handoff) lines.push(`- handoff_summary=${safeTruncateUtf8(handoff, 600, "…")}`);
+  const workers = input.snapshot?.workers ?? [];
+  if (input.snapshot) {
+    const stateOf = (state: string) => workers.filter((w) => w.state === state).length;
+    lines.push(
+      `- member_count=${workers.length} · working=${stateOf("working")} · done=${stateOf("done")} · blocked=${stateOf("blocked")}`,
+    );
+  }
+  const task = input.snapshot?.team_task;
+  if (task) {
+    lines.push(`- team_task=${dash(task.template)}/${dash(task.stage)} · next_actor=${dash(task.next_actor)}`);
+  }
   if (lines.length === 0) lines.push("- (no team binding details)");
   return [{ title: "Team binding:", lines }];
 }
@@ -501,22 +586,32 @@ export interface ScheduleReceiptTextInput {
   error?: string;
   plan: SchedulePlanTextInput;
   workers?: string[];
-  snapshot?: { workers?: Array<{ name?: string; state?: string }> } | null;
+  // Optional fallback; callers should pass the actually-fetched snapshot to the
+  // second argument. The dispatch receipt itself never carries a snapshot.
+  snapshot?: ScheduleSnapshotText | null;
 }
 
-function workerStateFor(snapshot: ScheduleReceiptTextInput["snapshot"], workerName: string | undefined): string | undefined {
+export interface ScheduleSnapshotText {
+  workers?: Array<{ name?: string; state?: string }>;
+}
+
+function workerStateFor(snapshot: ScheduleSnapshotText | null | undefined, workerName: string | undefined): string | undefined {
   if (!workerName || !snapshot?.workers) return undefined;
   return snapshot.workers.find((w) => w.name === workerName)?.state;
 }
 
-export function formatScheduleReceiptText(receipt: ScheduleReceiptTextInput): TextSection[] {
+export function formatScheduleReceiptText(
+  receipt: ScheduleReceiptTextInput,
+  snapshot?: ScheduleSnapshotText | null,
+): TextSection[] {
+  const resolvedSnapshot = snapshot ?? receipt.snapshot;
   const header = [`- status=${receipt.status}`];
   if (receipt.swarm_id) header.push(`- swarm_id=${receipt.swarm_id}`);
   if (receipt.error) header.push(`- error=${receipt.error}`);
   const seats: string[] = [];
   const [primaryWorker, reviewerWorker] = receipt.workers ?? [];
-  if (receipt.plan.primary) seats.push(scheduleSeatLine("primary", receipt.plan.primary, workerStateFor(receipt.snapshot, primaryWorker)));
-  if (receipt.plan.reviewer) seats.push(scheduleSeatLine("reviewer", receipt.plan.reviewer, workerStateFor(receipt.snapshot, reviewerWorker)));
+  if (receipt.plan.primary) seats.push(scheduleSeatLine("primary", receipt.plan.primary, workerStateFor(resolvedSnapshot, primaryWorker)));
+  if (receipt.plan.reviewer) seats.push(scheduleSeatLine("reviewer", receipt.plan.reviewer, workerStateFor(resolvedSnapshot, reviewerWorker)));
   if (seats.length === 0) seats.push("- seats: (none)");
   return [
     { title: "Schedule dispatch:", lines: header },

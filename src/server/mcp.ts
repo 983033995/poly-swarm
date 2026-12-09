@@ -870,7 +870,7 @@ export function createPolySwarmMcpServer(
             ...okJson(
               buildModelText(
                 `${description}${workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`,
-                formatScheduleReceiptText(receipt as unknown as ScheduleReceiptTextInput),
+                formatScheduleReceiptText(receipt as unknown as ScheduleReceiptTextInput, modelSnapshot ?? null),
                 { structuredContent: structured },
               ),
               structured,

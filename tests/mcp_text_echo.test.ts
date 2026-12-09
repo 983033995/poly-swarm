@@ -8,6 +8,7 @@ import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
 import { runGit } from "../src/core/worktree.js";
+import { STAFF_SCHEDULE_SCHEMA } from "../src/core/staff_scheduler.js";
 import { createPolySwarmMcpServer } from "../src/server/mcp.js";
 import { measureMcpPayloadBytes } from "../src/server/mcp_budget.js";
 import {
@@ -132,6 +133,31 @@ describe("buildModelText budget and prefix", () => {
     assert.ok(measureMcpPayloadBytes(text, structuredContent) <= 28 * 1024, "combined payload must fit 28 KiB");
     assert.ok(Buffer.byteLength(text, "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
   });
+
+  it("counts JSON escaping toward the 16 KiB serialized text budget and keeps key IDs", () => {
+    const backslashLine = `- blob=${"\\".repeat(10000)}`;
+    const text = buildModelText("Prefix.", [{ lines: ["- staff_id=st-author", backslashLine] }]);
+    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES, `serialized=${Buffer.byteLength(JSON.stringify(text), "utf8")}`);
+    assert.ok(text.includes("staff_id=st-author"), "high-priority ID line must survive");
+    assert.ok(/omitted \d+ line|structured payload alone exceeds/.test(text), "escaping overflow must be disclosed");
+  });
+
+  it("discloses when structuredContent alone exceeds the 28 KiB budget without mutating it", () => {
+    const structuredContent = { blob: "x".repeat(30 * 1024), keep: "unchanged" };
+    const before = JSON.stringify(structuredContent);
+    const text = buildModelText("Prefix survives.", [{ title: "Seats:", lines: ["- staff_id=st-author"] }], { structuredContent });
+    assert.equal(JSON.stringify(structuredContent), before, "structuredContent contract must not be mutated");
+    assert.ok(text.includes("structured payload alone exceeds"), `explicit overflow marker missing: ${text.slice(-160)}`);
+    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
+  });
+
+  it("still discloses omission when only marker space remains under 28 KiB", () => {
+    // ~28.5 KiB of structuredContent leaves less than the reserved marker room.
+    const structuredContent = { blob: "x".repeat(28500) };
+    const text = buildModelText("Prefix.", [{ title: "Seats:", lines: ["- staff_id=st-author"] }], { structuredContent });
+    assert.ok(/omitted \d+ line|structured payload alone exceeds/.test(text), `explicit omission marker missing: ${text.slice(-160)}`);
+    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
+  });
 });
 
 describe("per-operation text summaries expose core fields and stay whitelisted", () => {
@@ -209,12 +235,22 @@ describe("per-operation text summaries expose core fields and stay whitelisted",
       team: { id: "team-1", name: "Echo Team", repo_root: "/repo/echo", status: "active", active_swarm_id: "sw-1" },
       swarm: { id: "sw-1", status: "active", base_branch: "main" },
       binding: { conversation_id: "chat-echo", team_id: "team-1" },
-      handoff_context: "Members: @a; Conclusions: ready",
+      snapshot: {
+        workers: [{ state: "working" }, { state: "done" }, { state: "blocked" }],
+        team_task: { template: "reviewed_change", stage: "review", next_actor: "reviewer" },
+      },
+      // handoff_context is free text from blackboard/acceptance and may carry secrets.
+      ...{ handoff_context: "Recent board: SECRET-TOKEN /root/profile_path" },
       ...poison,
     }));
-    for (const needle of ["team_id=team-1", "swarm_id=sw-1", "base_branch=main", "bound_conversation_id=chat-echo", "handoff_summary="]) {
+    for (const needle of [
+      "team_id=team-1", "swarm_id=sw-1", "base_branch=main", "bound_conversation_id=chat-echo",
+      "member_count=3", "working=1", "done=1", "blocked=1",
+      "team_task=reviewed_change/review · next_actor=reviewer",
+    ]) {
       assert.ok(binding.includes(needle), `missing ${needle}: ${binding}`);
     }
+    assert.ok(!binding.includes("handoff_summary"), "raw handoff text must not be copied into the first block");
     assertWhitelisted(binding);
   });
 
@@ -293,13 +329,21 @@ describe("per-operation text summaries expose core fields and stay whitelisted",
       status: "dispatched", swarm_id: "sw-1",
       plan: { strategy: "auto", effective_strategy: "balanced", task: "write", risk: "normal", primary: seat, reviewer: null, reasons: [] },
       workers: ["dev-1"],
-      snapshot: { workers: [{ name: "dev-1", state: "working" }] },
-    });
+    }, { workers: [{ name: "dev-1", state: "working" }] });
     const receiptText = textOfSections(receipt);
     for (const needle of ["status=dispatched", "swarm_id=sw-1", "primary: staff_id=st-author", "backend=codex", "company_id=cmp-codex", "state=working"]) {
       assert.ok(receiptText.includes(needle), `missing ${needle}: ${receiptText}`);
     }
     assertWhitelisted(receiptText);
+
+    // A real dispatch receipt carries no snapshot; without one, seats render without state.
+    const noSnapshot = textOfSections(formatScheduleReceiptText({
+      status: "dispatched", swarm_id: "sw-1",
+      plan: { strategy: "auto", effective_strategy: "balanced", task: "write", risk: "normal", primary: seat, reviewer: null, reasons: [] },
+      workers: ["dev-1"],
+    }));
+    assert.ok(noSnapshot.includes("primary: staff_id=st-author"), noSnapshot);
+    assert.ok(!noSnapshot.includes("state="), noSnapshot);
   });
 });
 
@@ -375,8 +419,127 @@ describe("MCP tool content[0].text exposes core fields end-to-end", () => {
       const devPlan = await callTool(h, "poly_development_plan", { op: "status", conversation_id: "chat-echo" });
       const devPlanText = devPlan.content[0]?.text ?? "";
       assert.ok(devPlanText.includes("state="), devPlanText);
+
+      // Finding MCP-HANDOFF-RAW-CONTENT: attach must not copy raw blackboard text.
+      h.db.postBoardMessage({
+        swarm_id: h.swarmId, sender: "main", tag: "done",
+        text: "Conclusion contains SECRET-TOKEN /root/profile_path and approval material",
+      });
+      const attach = await callTool(h, "poly_swarm", {
+        action: "attach", team_id: h.teamId, swarm_id: h.swarmId, conversation_id: "chat-attach",
+      });
+      const attachText = attach.content[0]?.text ?? "";
+      assert.ok(!attachText.includes("SECRET-TOKEN"), `raw handoff leaked into first block: ${attachText}`);
+      assert.ok(!attachText.includes("profile_path"), attachText);
+      assert.ok(attachText.includes(`team_id=${h.teamId}`), attachText);
+      assert.ok(attachText.includes("member_count="), attachText);
+      // The structuredContent contract is preserved as-is (handoff_context still present).
+      assert.ok(Object.prototype.hasOwnProperty.call(attach.structuredContent ?? {}, "handoff_context"));
     } finally {
       h.db.close();
+    }
+  });
+});
+
+describe("poly_swarm_schedule dispatch surfaces real seat state", () => {
+  it("uses the fetched snapshot for content[0].text state and survives snapshot failure on replay", async () => {
+    const dataDir = makeTempDir("poly-mcp-text-sched-");
+    const repo = fs.realpathSync(makeTempDir("poly-mcp-text-sched-repo-"));
+    await runGit(repo, ["init", "-b", "main"]);
+    await runGit(repo, ["config", "user.name", "Poly Test"]);
+    await runGit(repo, ["config", "user.email", "poly@example.com"]);
+    fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+    await runGit(repo, ["add", "-A"]);
+    await runGit(repo, ["commit", "-m", "init"]);
+
+    const configPath = path.join(dataDir, "backends.json");
+    fs.writeFileSync(configPath, JSON.stringify({
+      backends: {
+        ...Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
+        codex: { enabled: true },
+        grok: { enabled: true },
+      },
+    }));
+    const db = new PolySwarmDB(dataDir);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(configPath) });
+    const registry = (engine as unknown as { registry: { adapters: Map<string, unknown> } }).registry;
+    const makeFakeAdapter = (id: "codex" | "grok") => ({
+      id,
+      capabilities: {
+        supportsAcp: false, cliSupportsAcp: false, activeProtocol: "headless_cli",
+        supportsHeadless: true, supportsResume: true, supportsExactUsage: true,
+        supportsStrictReadonly: true, defaultBinaryCandidates: ["fake-cli"], versionArgs: ["--version"],
+      },
+      buildCommand: () => ({ args: [] }),
+      checkHealth: async () => ({
+        backend: id, installed: 1, binary_path: "/bin/fake", version: "1.0",
+        supports_acp: 0, cli_supports_acp: 0, active_protocol: "headless_cli",
+        supports_headless: 1, supports_resume: 1, supports_exact_usage: 1,
+        supports_strict_readonly: 1, last_checked_at: Date.now(),
+      }),
+      runTurn: async () => ({
+        ok: true, outputText: "[done] ok", sessionId: `s-${id}`, actualModel: `${id}-m`,
+        errorKind: "none",
+        usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: null },
+        durationMs: 5, toolCallsCount: 0, exitCode: 0,
+      }),
+    });
+    registry.adapters.set("codex", makeFakeAdapter("codex"));
+    registry.adapters.set("grok", makeFakeAdapter("grok"));
+    db.upsertCompany({ id: "cmp-codex", backend: "codex", name: "Codex Account" });
+    db.upsertCompany({ id: "cmp-grok", backend: "grok", name: "Grok Account" });
+    db.setAppKv("staff_roster", [
+      { id: "w1", name: "Writer", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "cmp-codex" },
+      { id: "v1", name: "Reviewer", role: "verifier", backend: "grok", model: "grok-4.7", company_id: "cmp-grok" },
+    ]);
+    const server = createPolySwarmMcpServer(engine, (id) => `http://127.0.0.1:0/?swarm_id=${id ?? ""}`, false);
+    const tools = (server as unknown as { _registeredTools: Record<string, { handler: ToolHandler }> })._registeredTools;
+    const handler = tools.poly_swarm_schedule!.handler;
+    const dispatchArgs = {
+      title: "Echo Dispatch",
+      repo_root: repo,
+      schedule: STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write", brief: "Implement the echo fix", request_id: "echo-disp-1",
+        template: "reviewed_change", acceptance: ["Tests pass"],
+      }),
+    };
+    try {
+      const first = await handler(dispatchArgs, {});
+      assert.notEqual(first.isError, true, first.content[0]?.text);
+      const sc = first.structuredContent as {
+        status?: string; swarm_id?: string; workers?: string[];
+        snapshot?: { workers?: Array<{ name?: string; state?: string }> };
+      };
+      assert.equal(sc.status, "dispatched", JSON.stringify(sc));
+      assert.ok(sc.swarm_id);
+      const text = first.content[0]?.text ?? "";
+      assert.ok(text.includes(`swarm_id=${sc.swarm_id}`), text);
+      assert.ok(text.includes("primary: staff_id=w1"), text);
+      assert.ok(text.includes("backend=codex"), text);
+      assert.ok(text.includes("model=gpt-6.2-sol"), text);
+      assert.ok(text.includes("company_id=cmp-codex"), text);
+      const primaryWorker = sc.workers?.[0];
+      const expectedState = sc.snapshot?.workers?.find((w) => w.name === primaryWorker)?.state;
+      assert.ok(expectedState, "dispatched snapshot must carry the primary worker state");
+      assert.ok(text.includes(`state=${expectedState}`), `first block missing real seat state: ${text}`);
+
+      // Snapshot failure on idempotent replay: still dispatch-consistent, no state, no crash.
+      const engineAny = engine as unknown as { getModelSnapshot: (...args: unknown[]) => Promise<unknown> };
+      const originalSnapshot = engineAny.getModelSnapshot.bind(engine);
+      engineAny.getModelSnapshot = async () => { throw new Error("transient snapshot failure"); };
+      let replay: ToolResult;
+      try {
+        replay = await handler(dispatchArgs, {});
+      } finally {
+        engineAny.getModelSnapshot = originalSnapshot;
+      }
+      assert.notEqual(replay.isError, true, replay.content[0]?.text);
+      assert.equal((replay.structuredContent as { swarm_id?: string }).swarm_id, sc.swarm_id);
+      const replayText = replay.content[0]?.text ?? "";
+      assert.ok(replayText.includes("primary: staff_id=w1"), replayText);
+      assert.ok(!replayText.includes("state="), "no snapshot means no fabricated state");
+    } finally {
+      db.close();
     }
   });
 });
