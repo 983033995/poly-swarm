@@ -30,6 +30,7 @@ import type {
   PolicyLayer,
   ProviderCreditsScope,
   ProviderCreditsStatus,
+  SandboxTier,
   SeatLifecycleState,
   SessionBindingRecord,
   StaffPerformance,
@@ -350,12 +351,45 @@ function writeKv(db: DatabaseSync, key: string, value: unknown): void {
   `).run(key, JSON.stringify(value), Date.now());
 }
 
+/**
+ * Read-only probe used before taking the talent write lock. `null` means the
+ * shared talent schema is missing and a write transaction is required; an empty
+ * array means schema is present and no listed legacy source still needs import.
+ */
+function sharedTalentPendingSources(db: DatabaseSync, legacyFiles: string[]): string[] | null {
+  const hasTable = (table: string) =>
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table) !== undefined;
+  if (!hasTable("agy_companies") || !hasTable("app_kv") || !hasTable("companies")) return null;
+  const storedSources = readKv(db, TALENT_IMPORTED_SOURCES_KEY);
+  const importedSources = new Set<string>(
+    Array.isArray(storedSources) ? storedSources.filter((s): s is string => typeof s === "string") : [],
+  );
+  if (importedSources.size === 0 && readKv(db, TALENT_IMPORTED_KEY)) {
+    for (const legacyFile of legacyFiles.slice(0, 2)) importedSources.add(path.resolve(legacyFile));
+  }
+  const pending: string[] = [];
+  for (const legacyFile of new Set(legacyFiles.map((item) => path.resolve(item)))) {
+    if (importedSources.has(legacyFile)) continue;
+    try {
+      fs.statSync(legacyFile);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    pending.push(legacyFile);
+  }
+  return pending;
+}
+
 function openSharedTalent(file: string, legacyFiles: string[]): DatabaseSync {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.closeSync(fs.openSync(file, "a", 0o600));
   const db = new DatabaseSync(file);
   try {
     db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    // Fast path: an initialized catalog with no pending legacy import needs no
+    // write lock. Avoid BEGIN IMMEDIATE so another running host keeps writing.
+    if (sharedTalentPendingSources(db, legacyFiles)?.length === 0) return db;
     immediateTransaction(db, () => {
       db.exec(TALENT_SCHEMA);
       syncAgyCompaniesIntoCompanies(db);
@@ -1086,6 +1120,7 @@ export class PolySwarmDB {
         turn_id TEXT,
         board_seq INTEGER UNIQUE,
         applied_to_state INTEGER NOT NULL DEFAULT 1,
+        sandbox_tier TEXT,
         verification_json TEXT,
         created_at INTEGER NOT NULL
       );
@@ -1096,6 +1131,7 @@ export class PolySwarmDB {
     const addedAppliedToState = !this.hasColumn("worker_delivery_reviews", "applied_to_state");
     this.ensureColumn("worker_deliverables", "origin", "TEXT NOT NULL DEFAULT 'live'");
     this.ensureColumn("worker_delivery_reviews", "applied_to_state", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("worker_delivery_reviews", "sandbox_tier", "TEXT");
     if (addedAppliedToState) {
       this.backfillMigratedReviewAppliedState();
     }
@@ -1294,6 +1330,7 @@ export class PolySwarmDB {
     this.ensureColumn("workers", "resolved_policy_json", "TEXT");
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_workers_staff ON workers(staff_id) WHERE staff_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_swarms_status_updated ON swarms(status, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_swarms_team ON swarms(team_id, wave_index DESC, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_swarms_conversation ON swarms(conversation_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_teams_repo_updated ON teams(repo_root, status, updated_at DESC);
@@ -2089,6 +2126,19 @@ export class PolySwarmDB {
     const rows = this.db
       .prepare(`SELECT * FROM swarms ORDER BY updated_at DESC LIMIT ?`)
       .all(limit);
+    return normalizeRows<SwarmRecord>(rows);
+  }
+
+  /**
+   * Active swarms only. Same set and ordering as
+   * `listSwarms(-1).filter((s) => s.status === "active")`, but backed by
+   * `idx_swarms_status_updated` so background reconcile/watchdog scans never
+   * page through (or get truncated by) closed history.
+   */
+  listActiveSwarms(): SwarmRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM swarms WHERE status = 'active' ORDER BY updated_at DESC, rowid ASC`)
+      .all();
     return normalizeRows<SwarmRecord>(rows);
   }
 
@@ -5087,6 +5137,7 @@ export class PolySwarmDB {
     reviewer_worker_id: string;
     turn_id?: string | null;
     board_seq?: number | null;
+    sandbox_tier?: SandboxTier | null;
     verification_json?: string | null;
     created_at?: number;
     forceAppliedToState?: boolean;
@@ -5434,8 +5485,9 @@ export class PolySwarmDB {
         .prepare(
           `INSERT INTO worker_delivery_reviews (
              id, swarm_id, deliverable_id, assignment_id, reviewed_oid, review_epoch,
-             decision, reviewer_worker_id, turn_id, board_seq, applied_to_state, verification_json, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             decision, reviewer_worker_id, turn_id, board_seq, applied_to_state, sandbox_tier,
+             verification_json, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -5449,6 +5501,7 @@ export class PolySwarmDB {
           effectiveTurnId,
           input.board_seq ?? null,
           appliedToStateInt,
+          input.sandbox_tier ?? null,
           input.verification_json ?? null,
           createdAt,
         );
