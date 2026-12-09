@@ -25,6 +25,31 @@ import {
   UI_PREFERENCES_PATCH,
 } from "../core/engine.js";
 import { packBoardMessagesWithinBudget, packWorkerInspectWithinBudget } from "./mcp_budget.js";
+import {
+  buildModelText,
+  formatCompaniesText,
+  formatCouncilPlanText,
+  formatCouncilPreviewText,
+  formatDeliverableWorkflowText,
+  formatDevelopmentPlanText,
+  formatSchedulePlanText,
+  formatScheduleReceiptText,
+  formatStaffText,
+  formatTeamBindingText,
+  formatTeamsListText,
+  formatTeamWorkflowDefaultText,
+  formatWorkflowRouteText,
+} from "./mcp_text.js";
+import type {
+  DeliverableWorkflowTextInput,
+  DevelopmentPlanTextInput,
+  SchedulePlanTextInput,
+  ScheduleReceiptTextInput,
+  TeamBindingTextInput,
+  TeamListRow,
+  TeamWorkflowDefaultTextInput,
+  WorkflowRouteTextInput,
+} from "./mcp_text.js";
 import { runTeamAction, SESSION_FIELDS, SURFACE, TEAM_ACTION_SCHEMA } from "./team_actions.js";
 import { formatDispatchGraphSummary } from "../core/graph.js";
 import { WORKER_INPUTS } from "../core/worker_inputs.js";
@@ -833,15 +858,23 @@ export function createPolySwarmMcpServer(
             }
           }
 
+          const structured = {
+            ...receipt,
+            inline_mode: "schedule",
+            no_hydrate: receipt.status !== "dispatched",
+            ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+            ...(modelSnapshot ? { snapshot: modelSnapshot } : {}),
+            ...templateMeta,
+          } as Record<string, unknown>;
           return {
-            ...okJson(`${description}${workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`, {
-              ...receipt,
-              inline_mode: "schedule",
-              no_hydrate: receipt.status !== "dispatched",
-              ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
-              ...(modelSnapshot ? { snapshot: modelSnapshot } : {}),
-              ...templateMeta,
-            }),
+            ...okJson(
+              buildModelText(
+                `${description}${workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`,
+                formatScheduleReceiptText(receipt as unknown as ScheduleReceiptTextInput, modelSnapshot ?? null),
+                { structuredContent: structured },
+              ),
+              structured,
+            ),
             ...(receipt.status === "failed" ? { isError: true } : {}),
           };
         };
@@ -861,14 +894,16 @@ export function createPolySwarmMcpServer(
         }
         if (args.schedule.preview) {
           const plan = await engine.planStaffSchedule(args.schedule, target);
+          const structured = {
+            plan,
+            inline_mode: "schedule",
+            no_hydrate: true,
+            ...(args.schedule.template ? { status: "preview", ...templateMeta } : {}),
+          } as Record<string, unknown>;
+          const baseText = plan.primary ? `Preview: ${plan.primary.name}${plan.reviewer ? ` → ${plan.reviewer.name}` : ""}. ${plan.reasons.join(" ")}` : plan.reasons.join(" ");
           return okJson(
-            plan.primary ? `Preview: ${plan.primary.name}${plan.reviewer ? ` → ${plan.reviewer.name}` : ""}. ${plan.reasons.join(" ")}` : plan.reasons.join(" "),
-            {
-              plan,
-              inline_mode: "schedule",
-              no_hydrate: true,
-              ...(args.schedule.template ? { status: "preview", ...templateMeta } : {}),
-            },
+            buildModelText(baseText, formatSchedulePlanText(plan as unknown as SchedulePlanTextInput), { structuredContent: structured }),
+            structured,
           );
         }
         const rawReceipt = await engine.dispatchStaffSchedule(args.schedule, target);
@@ -1060,16 +1095,25 @@ export function createPolySwarmMcpServer(
       try {
         switch (args.action) {
           case "teams": {
-            const result = await runTeamAction(engine, { ...args, action: "list" });
-            return okJson("Team action 'teams' completed.", result);
+            const result = await runTeamAction(engine, { ...args, action: "list" }) as unknown as { teams: TeamListRow[] };
+            const structured = result as unknown as Record<string, unknown>;
+            return okJson(
+              buildModelText("Team action 'teams' completed.", formatTeamsListText(result.teams), { structuredContent: structured }),
+              structured,
+            );
           }
           case "attach":
           case "reopen":
           case "new_wave": {
             const result = await runTeamAction(engine, { ...args, action: args.action });
+            const redacted = redactModelTeamResult(result);
             return okJson(
-              `Team action '${args.action}' completed.`,
-              redactModelTeamResult(result),
+              buildModelText(
+                `Team action '${args.action}' completed.`,
+                formatTeamBindingText(redacted as unknown as TeamBindingTextInput),
+                { structuredContent: redacted },
+              ),
+              redacted,
             );
           }
           case "backends": {
@@ -1097,7 +1141,15 @@ export function createPolySwarmMcpServer(
               company_id: entry.company_id ?? null,
               performance: performance.get(entry.id) ?? null,
             }));
-            return okJson("Enabled Talent Park employees. Dispatch with staff_id to use their configured seat. Performance counts observed turns in this service only, not review or task success.", { staff });
+            const structured = { staff };
+            return okJson(
+              buildModelText(
+                "Enabled Talent Park employees. Dispatch with staff_id to use their configured seat. Performance counts observed turns in this service only, not review or task success.",
+                formatStaffText(staff),
+                { structuredContent: structured },
+              ),
+              structured,
+            );
           }
 
           case "companies": {
@@ -1110,7 +1162,15 @@ export function createPolySwarmMcpServer(
               default_model: company.default_model,
               default_effort: company.default_effort,
             }));
-            return okJson("Registered companies. Use the company ID to dispatch to its account.", { companies });
+            const structured = { companies };
+            return okJson(
+              buildModelText(
+                "Registered companies. Use the company ID to dispatch to its account.",
+                formatCompaniesText(companies),
+                { structuredContent: structured },
+              ),
+              structured,
+            );
           }
 
           case "create": {
@@ -1396,9 +1456,17 @@ export function createPolySwarmMcpServer(
               swarmId, repoRoot: current?.repo_root ?? args.repo_root,
             };
             const { team_flow, mode, council } = engine.previewTeamFlow(args.mode, context);
-            return okJson("Council seat preview only; no workers started.", {
+            const structured = {
               routing_enabled: team_flow.enabled, mode, council,
-            });
+            } as unknown as Record<string, unknown>;
+            return okJson(
+              buildModelText(
+                "Council seat preview only; no workers started.",
+                formatCouncilPreviewText({ routing_enabled: team_flow.enabled, mode, council }),
+                { structuredContent: structured },
+              ),
+              structured,
+            );
           }
 
           case "freeze_plan": {
@@ -1422,9 +1490,15 @@ export function createPolySwarmMcpServer(
           case "get_plan": {
             if (!args.swarm_id) return errJson("get_plan requires 'swarm_id'.");
             const plan = engine.getCouncilPlan(args.swarm_id);
+            const structured = { plan: plan as unknown as Record<string, unknown> | null };
+            if (!plan) return okJson("No frozen council plan.", structured);
             return okJson(
-              plan ? `Council plan ${plan.plan_id} r${plan.revision}` : "No frozen council plan.",
-              { plan: plan as unknown as Record<string, unknown> | null },
+              buildModelText(
+                `Council plan ${plan.plan_id} r${plan.revision}`,
+                formatCouncilPlanText(plan),
+                { structuredContent: structured },
+              ),
+              structured,
             );
           }
         }
@@ -1824,9 +1898,14 @@ export function createPolySwarmMcpServer(
         const url = "swarm_id" in result && typeof result.swarm_id === "string" ? getWorkbenchUrl?.(result.swarm_id) : undefined;
         const label = result.workflow_id ?? "workflow";
         const multiSeat = raw.op === "preview" && result.workflow_id === "reviewed_change" && result.status === "ready";
-        return okJson(`${label}: ${result.status}. ${result.reason}${multiSeat ? "\n需要分配多个执行员工或审核员时，先用 poly_development_plan 预览本次分工。" : ""}${url ? `\n[打开本次工作台](${url})` : ""}`, {
+        const structured = {
           ...result, ...(multiSeat ? { multi_seat_tool: "poly_development_plan" } : {}), ...(url ? { workbench_url: url } : {}),
-        });
+        } as Record<string, unknown>;
+        const baseText = `${label}: ${result.status}. ${result.reason}${multiSeat ? "\n需要分配多个执行员工或审核员时，先用 poly_development_plan 预览本次分工。" : ""}${url ? `\n[打开本次工作台](${url})` : ""}`;
+        return okJson(
+          buildModelText(baseText, formatWorkflowRouteText(result as unknown as WorkflowRouteTextInput), { structuredContent: structured }),
+          structured,
+        );
       } catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
@@ -1845,7 +1924,15 @@ export function createPolySwarmMcpServer(
           return errJson("请在本次工作台登记实际候选验收和确认合入。聊天派单工具不代替这两个操作。");
         }
         const receipt = await runDevelopmentPlan(raw, extra);
-        return okJson(receipt.summary, receipt as unknown as Record<string, unknown>);
+        const structured = receipt as unknown as Record<string, unknown>;
+        return okJson(
+          buildModelText(
+            receipt.summary,
+            formatDevelopmentPlanText(receipt as unknown as DevelopmentPlanTextInput),
+            { structuredContent: structured },
+          ),
+          structured,
+        );
       } catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
@@ -1859,7 +1946,18 @@ export function createPolySwarmMcpServer(
       _meta: { ui: { visibility: ["model", "app"] } },
     },
     async (raw) => {
-      try { return okJson("ok", await teamWorkflowDefaultAction(engine, raw)); }
+      try {
+        const result = await teamWorkflowDefaultAction(engine, raw);
+        const structured = result as unknown as Record<string, unknown>;
+        return okJson(
+          buildModelText(
+            `Team workflow default ${result.workflow_id} (revision ${result.revision}, enabled=${result.enabled}).`,
+            formatTeamWorkflowDefaultText(result as unknown as TeamWorkflowDefaultTextInput),
+            { structuredContent: structured },
+          ),
+          structured,
+        );
+      }
       catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
@@ -1883,7 +1981,26 @@ export function createPolySwarmMcpServer(
           const ownHistory = raw.op === "get" && engine.db.getSwarm(raw.swarm_id)?.conversation_id === conversationId;
           if (!ownHistory) return errJson("Not the active task of this Codex chat.");
         }
-        return okJson("ok", await deliverableAction(engine, {...raw, conversation_id: conversationId}));
+        const result = await deliverableAction(engine, {...raw, conversation_id: conversationId});
+        const textInput: DeliverableWorkflowTextInput = {
+          swarm_id: raw.swarm_id,
+          op: raw.op,
+          revision: result.revision,
+          template_id: result.draft?.template_id,
+          status: result.route?.status ?? result.run?.status,
+          run_id: result.run?.id,
+          route_workflow_id: result.route?.workflow_id,
+          seats: result.seats?.map((seat) => ({ id: seat.id, name: seat.name, backend: seat.backend })),
+        };
+        const structured = result as unknown as Record<string, unknown>;
+        return okJson(
+          buildModelText(
+            `Deliverable workflow ${raw.op} for ${raw.swarm_id}.`,
+            formatDeliverableWorkflowText(textInput),
+            { structuredContent: structured },
+          ),
+          structured,
+        );
       } catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
