@@ -29,7 +29,8 @@ export class StallWatchdog {
 
   async tick(now = Date.now()): Promise<Array<{ swarm_id: string; reason: string }>> {
     const alerts: Array<{ swarm_id: string; reason: string }> = [];
-    const swarms = this.engine.db.listSwarms(50).filter((s) => s.status === "active");
+    // Indexed active-only query: no 50-row cap, so old waves cannot hide a live one.
+    const swarms = this.engine.db.listActiveSwarms();
 
     for (const swarm of swarms) {
       const workers = this.engine.db.listWorkers(swarm.id).filter((w) => w.state !== "killed");

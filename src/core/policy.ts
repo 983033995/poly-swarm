@@ -663,6 +663,16 @@ export function sanitizePolicyLayer(
     }
   }
 
+  if (obj.require_os_sandbox_for_formal_merge === null) {
+    policy.require_os_sandbox_for_formal_merge = null;
+  } else if (typeof obj.require_os_sandbox_for_formal_merge === "boolean") {
+    policy.require_os_sandbox_for_formal_merge = obj.require_os_sandbox_for_formal_merge;
+  } else if (obj.require_os_sandbox_for_formal_merge !== undefined) {
+    warnings.push(
+      `[${opts.layer}] require_os_sandbox_for_formal_merge 必须是布尔值，已忽略。`,
+    );
+  }
+
   return { policy, warnings };
 }
 
@@ -716,6 +726,7 @@ export function countPolicyOverrides(policy: DispatchPolicyLayerConfig | null | 
   if (policy.backends) count += Object.keys(policy.backends).length;
   if (policy.identities) count += Object.keys(policy.identities).length;
   if (policy.topology) count += policy.topology.length;
+  if (policy.require_os_sandbox_for_formal_merge !== undefined) count += 1;
   return count;
 }
 
@@ -827,6 +838,14 @@ export function mergePolicyLayerPatch(
     }
   }
 
+  if (patch.require_os_sandbox_for_formal_merge !== undefined) {
+    if (patch.require_os_sandbox_for_formal_merge === null) {
+      delete next.require_os_sandbox_for_formal_merge;
+    } else {
+      next.require_os_sandbox_for_formal_merge = patch.require_os_sandbox_for_formal_merge;
+    }
+  }
+
   return next;
 }
 
@@ -886,6 +905,9 @@ export function buildEffectiveGlobalUiLayer(config: PolySwarmConfig): DispatchPo
   if (Array.isArray(rawTopology) && rawTopology.length > 0) {
     out.topology = structuredClone(rawTopology);
   }
+  if (raw?.require_os_sandbox_for_formal_merge !== undefined) {
+    out.require_os_sandbox_for_formal_merge = raw.require_os_sandbox_for_formal_merge;
+  }
 
   const { policy } = sanitizePolicyLayer(out, { layer: "global_ui" });
   return policy;
@@ -923,6 +945,19 @@ export function resolveDispatchPolicy(input: {
     : { policy: {}, warnings: [] };
   warnings.push(...sessionSanitized.warnings);
   const sessionLayer = sessionSanitized.policy;
+
+  // Opt-in review hardening: false by default; a higher layer may enable (or clear) it.
+  let requireOsSandboxForFormalMerge = false;
+  let requireOsSandboxSource: FieldProvenance = { layer: "builtin", weight: LAYER_WEIGHTS.builtin };
+  for (const [layer, value] of [
+    ["global_ui", globalLayer.require_os_sandbox_for_formal_merge],
+    ["project", projectLayer.require_os_sandbox_for_formal_merge],
+    ["session", sessionLayer.require_os_sandbox_for_formal_merge],
+  ] as const) {
+    if (value === undefined) continue;
+    requireOsSandboxForFormalMerge = value === true;
+    requireOsSandboxSource = { layer, weight: LAYER_WEIGHTS[layer] };
+  }
 
   // 1. Routes (L1 -> L2 -> L3 -> L4)
   const routes: Record<CapabilityTag, BackendId[]> = structuredClone(DEFAULT_ROUTES);
@@ -1272,6 +1307,8 @@ export function resolveDispatchPolicy(input: {
     warnings,
     project_config_path: projectPath,
     swarm_id: input.swarmId ?? null,
+    require_os_sandbox_for_formal_merge: requireOsSandboxForFormalMerge,
+    require_os_sandbox_for_formal_merge_source: requireOsSandboxSource,
   };
 }
 

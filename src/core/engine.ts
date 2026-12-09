@@ -42,6 +42,7 @@ import type {
   RepairRecoveryDispatchResult,
   RepairRecoveryInput,
   ResolvedDispatchPolicy,
+  SandboxTier,
   SeatLifecycleState,
   SessionMatchReason,
   StaffAvatarId,
@@ -665,8 +666,8 @@ export class PolySwarmEngine extends EventEmitter {
     const startupPromotions: Array<{ swarmId: string; workerName: string; triggerSeq: number }> = [];
     this.db.transaction(() => {
       const host = this.reviewSchedulingHost();
-      for (const s of this.db.listSwarms(-1)) {
-        if (s.status !== "active" || this.db.getAppKv(developmentRunKey(s.id))) continue;
+      for (const s of this.db.listActiveSwarms()) {
+        if (this.db.getAppKv(developmentRunKey(s.id))) continue;
         for (const item of reconcileSwarmReviewSlotsOnStartup(host, s.id)) {
           startupPromotions.push({ swarmId: s.id, ...item });
         }
@@ -706,8 +707,9 @@ export class PolySwarmEngine extends EventEmitter {
 
   private followDevelopmentRuns(): void {
     // Reconcile after interruptions and after another host released a plan lock.
-    for (const swarm of this.db.listSwarms(-1)) {
-      if (swarm.status === "active") followDevelopmentTurn(this, swarm.id);
+    // Indexed active-only query: closed history never pages through this 15s loop.
+    for (const swarm of this.db.listActiveSwarms()) {
+      followDevelopmentTurn(this, swarm.id);
     }
   }
 
@@ -1901,18 +1903,29 @@ export class PolySwarmEngine extends EventEmitter {
     repoRoot?: string | null;
     /** Extra per-candidate check, used to keep G6 consistent with resolvable vendor families. */
     candidateAllowed?: (backend: BackendId, model: string | null) => boolean;
+    /** Formal-review selection under `require_os_sandbox_for_formal_merge`. */
+    requireOsSandbox?: boolean;
   }): Promise<BackendId> {
     const healthList = await this.ensureHealthChecked();
     const healthMap = new Map(healthList.map((h) => [h.backend, h]));
     const exclude = new Set(params.excludeBackends);
     const excludeFamilies = new Set(params.excludeVendorFamilies);
     const policy = params.policy ?? this.resolvePolicy();
+    const requireOsSandbox = params.requireOsSandbox === true;
     const candidates = this.backendCandidates(policy, params.capability, params.preferredBackends);
     const now = Date.now();
+    const sandboxBlocked = new Set<BackendId>();
 
-    const usable = candidates.filter((id) => this.backendGateFailures(
-      id, policy, healthMap.get(id), params.requireReadonly ?? false, now,
-    ).length === 0);
+    const usable = candidates.filter((id) => {
+      if (this.backendGateFailures(
+        id, policy, healthMap.get(id), params.requireReadonly ?? false, now,
+      ).length > 0) return false;
+      if (requireOsSandbox && this.sandboxTierFor(id) !== "os_sandbox") {
+        sandboxBlocked.add(id);
+        return false;
+      }
+      return true;
+    });
 
     const profile = (id: BackendId) => ({
       model: params.modelForBackend ? params.modelForBackend(id) : policy.backends[id]?.defaultModel ?? null,
@@ -1929,6 +1942,11 @@ export class PolySwarmEngine extends EventEmitter {
     if (ordered[0]) return ordered[0];
 
     if (params.allowSameVendorFallback === true && usable[0]) return usable[0];
+    if (sandboxBlocked.size > 0) {
+      throw new Error(
+        `No OS-level readonly sandbox backend found for formal review. Strict policy (require_os_sandbox_for_formal_merge) rejects policy-level readonly: ${[...sandboxBlocked].join(", ")}.`,
+      );
+    }
     if (exclude.size || excludeFamilies.size) {
       throw new Error(
         `No independent cross-vendor CLI backend found for capability '${params.capability}'. Check backend availability, cooldown and vendor exclusions.`,
@@ -1964,6 +1982,15 @@ export class PolySwarmEngine extends EventEmitter {
       failures.push({ gate: "G4", reason: `Backend '${backend}' does not enforce strict readonly mode.` });
     }
     return failures;
+  }
+
+  /** Two-tier readonly grading: OS-level sandbox vs policy/prompt-level readonly. */
+  private sandboxTierFor(backend: BackendId): SandboxTier {
+    return this.registry.get(backend).capabilities.hasOsReadonlySandbox === true ? "os_sandbox" : "policy_readonly";
+  }
+
+  private describeSandboxTier(tier: SandboxTier): string {
+    return tier === "os_sandbox" ? "OS 级只读沙箱" : "策略级只读（非 OS 沙箱）";
   }
 
   private reviewAuthor(swarmId: string | null | undefined, reviewOf: string): WorkerRecord {
@@ -2040,6 +2067,8 @@ export class PolySwarmEngine extends EventEmitter {
     role?: WorkerRole;
     identityId?: string | null;
     reviewOf?: string | null;
+    /** Force the formal-review OS sandbox gate instead of inferring it from the role. */
+    requireOsSandbox?: boolean;
   }): Promise<CandidateEvaluation[]> {
     const policy = this.resolvePolicy(params);
     const defaultRole = params.capability === "verifier" || params.reviewOf ? "verifier"
@@ -2053,17 +2082,27 @@ export class PolySwarmEngine extends EventEmitter {
       ? this.reviewAuthor(params.swarmId, params.reviewOf) : null;
     const healthMap = new Map((await this.ensureHealthChecked()).map((h) => [h.backend, h]));
     const now = Date.now();
+    const formalReview = params.requireOsSandbox ?? (policy.require_os_sandbox_for_formal_merge &&
+      (Boolean(params.reviewOf) || plan.role === "verifier"));
     const candidates = this.backendCandidates(policy, plan.capability, plan.preferred_backends).flatMap((backend) => {
       if (backend === "mock") return [];
       const { model, effort } = resolveEffectiveModelAndEffort({ policy, identity: plan.identity, backend });
       const gate_failures = this.backendGateFailures(backend, policy, healthMap.get(backend), isReadonlyRole(plan.role), now);
+      const sandbox_tier = this.sandboxTierFor(backend);
+      if (formalReview && sandbox_tier !== "os_sandbox") {
+        gate_failures.push({
+          gate: "G4",
+          reason: `Strict OS sandbox policy requires hasOsReadonlySandbox for formal review; backend '${backend}' only provides ${this.describeSandboxTier(sandbox_tier)}.`,
+        });
+      }
       if (author && !this.isIndependentReviewer({ backend, model, company_id: null }, author)) {
         gate_failures.push({ gate: "G6", reason: `Backend '${backend}' is not an independent cross-vendor reviewer for @${author.name}.` });
       }
       const eligible = gate_failures.length === 0;
+      const sandboxNote = `Sandbox: ${this.describeSandboxTier(sandbox_tier)}.`;
       return [{
-        backend, model, effort, vendor_family: inferVendorFamily(backend, model), eligible, recommended: false,
-        reasons: eligible ? ["All required gates passed."] : gate_failures.map((g) => g.reason),
+        backend, model, effort, vendor_family: inferVendorFamily(backend, model), sandbox_tier, eligible, recommended: false,
+        reasons: eligible ? [`All required gates passed. ${sandboxNote}`] : [...gate_failures.map((g) => g.reason), sandboxNote],
         gate_failures,
       }];
     });
@@ -2134,18 +2173,31 @@ export class PolySwarmEngine extends EventEmitter {
     swarmId?: string; repoRoot: string; teamId?: string; cachedOnly?: boolean;
   }): Promise<StaffSchedulePlan> {
     const { profiles, excluded, unbound } = await this.collectScheduledStaff(request.task, target);
+    const strictOsSandbox = this.resolvePolicy(target).require_os_sandbox_for_formal_merge;
     const eligible = profiles.filter(seat => {
       const reviewer = request.task === "write" && seat.role === "verifier";
       const slot = reviewer ? "reviewer" : "author";
       const named = request.staff?.[slot];
       const unavailable = missingOperation(seat.backend, isReadonlyRole(seat.role), request.worker_inputs?.[slot]);
       if (named && seat.staff_id !== named) return false;
+      if (reviewer && strictOsSandbox && this.sandboxTierFor(seat.backend) !== "os_sandbox") {
+        excluded.push({
+          staff_id: seat.staff_id,
+          reason: `Strict OS sandbox policy rejects policy-level readonly reviewer backend '${seat.backend}' (hasOsReadonlySandbox required).`,
+        });
+        return false;
+      }
       if (!unavailable) return true;
       excluded.push({staff_id: seat.staff_id, reason: `Required personal operation unavailable: ${unavailable}.`});
       return false;
     });
     const plan = selectScheduledStaff(request, eligible, (reviewer, author) => this.isIndependentReviewer(reviewer, author),
       excluded, this.getTeamFlowProfile(target));
+    if (plan.reviewer) {
+      plan.reasons.push(
+        `${this.describeSandboxTier(this.sandboxTierFor(plan.reviewer.backend))}：正式审校席位 @${plan.reviewer.name}（${plan.reviewer.backend}）。`,
+      );
+    }
     if (!plan.primary && (request.staff?.author || request.staff?.reviewer)) {
       plan.reasons.push("The named employee or required independent pair is unavailable; no substitute was assigned.");
     }
@@ -2571,6 +2623,7 @@ export class PolySwarmEngine extends EventEmitter {
 
     const role: WorkerRole = plan.role;
     const readonly = isReadonlyRole(role);
+    const requireOsSandboxForReview = policy.require_os_sandbox_for_formal_merge && role === "verifier";
     const capability: CapabilityTag = plan.capability;
     const workspaceMode: WorkspaceMode = plan.workspace_mode;
     const inputs = params.inputs && WORKER_INPUTS.parse(params.inputs);
@@ -2598,8 +2651,14 @@ export class PolySwarmEngine extends EventEmitter {
         candidateAllowed: (id, model) => !missingOperation(id, readonly, inputs) &&
           (!targetAuthor || this.isIndependentReviewer({ backend: id, model, company_id: null }, targetAuthor)),
         repoRoot: swarm.repo_root,
+        requireOsSandbox: requireOsSandboxForReview,
       }));
     // Validate backend exists in registry, supports strict readonly when required, and is enabled
+    if (requireOsSandboxForReview && this.sandboxTierFor(backend) !== "os_sandbox") {
+      throw new Error(
+        `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) rejects verifier backend '${backend}': it only provides ${this.describeSandboxTier(this.sandboxTierFor(backend))}. Bind an adapter with hasOsReadonlySandbox.`,
+      );
+    }
     const unavailable = missingOperation(backend, readonly, inputs);
     if (unavailable) throw new Error("Worker preflight: " + backend + "/" + role + " cannot guarantee " + unavailable + ". Attach frozen sources or choose a compatible seat (Codex read-only for Git).");
     const lookupResults = await prepareWorkerInputs(swarm.repo_root, workspaceMode !== "inherit", inputs);
@@ -4291,6 +4350,7 @@ export class PolySwarmEngine extends EventEmitter {
         reviewer_worker_id: params.reviewer.id,
         turn_id: params.turnId,
         board_seq: params.boardSeq,
+        sandbox_tier: this.sandboxTierFor(turn?.backend ?? params.reviewer.backend),
         ...(effective ? {} : { forceAppliedToState: false }),
       });
       return { recorded: true, appliedToState: saved.review.applied_to_state === 1, reviewId: saved.review.id };
@@ -5204,6 +5264,7 @@ export class PolySwarmEngine extends EventEmitter {
             modelForBackend: (id) => resolveFallback(id).model,
             effortForBackend: (id) => resolveFallback(id).effort,
             repoRoot: this.db.getSwarm(swarmId)?.repo_root,
+            requireOsSandbox: policy.require_os_sandbox_for_formal_merge && worker.role === "verifier",
           });
         } catch (err) {
           fallbackError = err instanceof Error ? err.message : String(err);
@@ -6831,6 +6892,12 @@ export class PolySwarmEngine extends EventEmitter {
         `Backend '${params.backend}' is disabled in policy (${polBackend.enabled_source.layer}).`,
       );
     }
+    if (policy.require_os_sandbox_for_formal_merge && worker.role === "verifier" &&
+        this.sandboxTierFor(params.backend) !== "os_sandbox") {
+      throw new Error(
+        `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) rejects switching verifier '${params.name}' to backend '${params.backend}': it only provides ${this.describeSandboxTier(this.sandboxTierFor(params.backend))}.`,
+      );
+    }
 
     const oldBackend = worker.backend;
     const identityId = worker.identity_id || worker.role;
@@ -7000,7 +7067,12 @@ export class PolySwarmEngine extends EventEmitter {
     }
   }
 
-  private reviewEvidenceError(swarmId: string, author: WorkerRecord, review: BoardMessage): string | null {
+  private reviewEvidenceError(
+    swarmId: string,
+    author: WorkerRecord,
+    review: BoardMessage,
+    policy?: ResolvedDispatchPolicy,
+  ): string | null {
     const reviewer = this.db.getWorker(swarmId, review.sender);
     const turn = review.turn_id ? this.db.getTurn(review.turn_id) : null;
     if (!reviewer || reviewer.role !== "verifier" || reviewer.name === author.name ||
@@ -7008,6 +7080,10 @@ export class PolySwarmEngine extends EventEmitter {
         turn.mode !== "readonly" || turn.status !== "completed" || turn.error_kind !== "none" ||
         turn.backend === "mock" || !this.registry.get(turn.backend).capabilities.supportsStrictReadonly) {
       return "Review must originate from a completed strict-readonly verifier turn.";
+    }
+    const effectivePolicy = policy ?? this.resolvePolicy({ swarmId });
+    if (effectivePolicy.require_os_sandbox_for_formal_merge && this.sandboxTierFor(turn.backend) !== "os_sandbox") {
+      return `Strict OS sandbox policy: formal review evidence must come from an OS-level readonly sandbox (hasOsReadonlySandbox); backend '${turn.backend}' only provides ${this.describeSandboxTier(this.sandboxTierFor(turn.backend))}.`;
     }
     const reviewerTurn = {
       backend: turn.backend,
@@ -7070,6 +7146,15 @@ export class PolySwarmEngine extends EventEmitter {
     if (!isIsolatedWriteSeat(author)) return;
     const open = this.db.getOpenDeliverable(author.id);
     if (!open) return;
+    if (this.resolvePolicy({ swarmId }).require_os_sandbox_for_formal_merge) {
+      const reviewTurn = review.turn_id ? this.db.getTurn(review.turn_id) : null;
+      const reviewerBackend = reviewTurn?.backend ?? this.db.getWorker(swarmId, review.sender)?.backend ?? null;
+      if (!reviewerBackend || this.sandboxTierFor(reviewerBackend) !== "os_sandbox") {
+        throw new Error(
+          "Strict OS sandbox policy blocks merge: the latest formal review did not originate from an OS-level readonly sandbox (hasOsReadonlySandbox).",
+        );
+      }
+    }
     if (open.state === "changes_requested") {
       throw new Error("Deliverable has an active changes_requested review; fix and re-review before merging.");
     }
@@ -9203,6 +9288,7 @@ export class PolySwarmEngine extends EventEmitter {
   ): Promise<Record<string, WorkerDeliverableSummary>> {
     const reviews = new Map(this.db.listLatestDeliverableReviews(swarm.id).map(({ review_of, ...message }) => [review_of, message]));
     const ctx = lifecycle ?? this.loadSwarmLifecycleContext(swarm.id);
+    const policy = this.resolvePolicy({ swarmId: swarm.id, repoRoot: swarm.repo_root });
     return Object.fromEntries(await Promise.all(workers.filter((worker) => worker.workspace_mode !== "inherit").map(async (worker) => {
       const status = await this.workspace.getWorkspaceStatus(worker.workspace_path).catch((err) => {
         console.error(`[poly-swarm] Cannot inspect worktree for @${worker.name}:`, err);
@@ -9213,7 +9299,10 @@ export class PolySwarmEngine extends EventEmitter {
       const head_sha = status?.head_sha ?? null;
       const head_oid = status?.head_oid ?? null;
       const git_unverified = !status || !status.branch_verified || !head_oid;
-      const independent = Boolean(latest_review && !this.reviewEvidenceError(swarm.id, worker, latest_review));
+      const independent = Boolean(latest_review && !this.reviewEvidenceError(swarm.id, worker, latest_review, policy));
+      const latestReviewRecord = latest_review?.seq != null
+        ? ctx.reviews.find((item) => item.board_seq === latest_review.seq) ?? null
+        : null;
       let sha_matches = false;
       if (head_sha && reviewed_sha && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(reviewed_sha) && status?.branch_verified && status?.branch === worker.worktree_branch) {
         const head = head_oid ?? (reviewed_sha.length <= head_sha.length ? head_sha :
@@ -9236,6 +9325,7 @@ export class PolySwarmEngine extends EventEmitter {
       return [worker.name, {
         worker_name: worker.name, branch: status?.branch ?? worker.worktree_branch, target_branch: swarm.base_branch,
         head_sha, head_oid, git_unverified, dirty, dirty_verified, dirty_files: status?.dirty_files ?? [], latest_review, reviewed_sha,
+        latest_review_sandbox_tier: latestReviewRecord?.sandbox_tier ?? null,
         needs_independent_reviewer: swarm.status === "active" && this.isSeatActive(worker, ctx.seatMap) &&
           lifecycleDeliverable?.state !== "merged" && !independent, sha_matches,
         stale: latest_review !== null && (!sha_matches || status?.dirty === true),

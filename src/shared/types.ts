@@ -247,6 +247,8 @@ export interface WorkerDeliveryReviewRecord {
   turn_id: string | null;
   board_seq: number | null;
   applied_to_state?: number;
+  /** Read-only enforcement level actually used by the reviewing turn. */
+  sandbox_tier?: SandboxTier | null;
   verification_json: string | null;
   created_at: number;
 }
@@ -733,6 +735,12 @@ export interface DispatchPolicyLayerConfig {
   backends?: Partial<Record<BackendId, BackendPolicyOverride | null>>;
   identities?: Record<string, DispatchIdentityPatch | null>;
   topology?: PlannedGraphLink[];
+  /**
+   * Opt-in two-tier review gate: when true, formal review selection and formal
+   * deliverable merges only accept adapters with `hasOsReadonlySandbox === true`.
+   * Defaults to false so existing behavior is unchanged.
+   */
+  require_os_sandbox_for_formal_merge?: boolean | null;
 }
 
 export interface FieldProvenance {
@@ -781,6 +789,8 @@ export interface ResolvedDispatchPolicy {
   warnings: string[];
   project_config_path: string | null;
   swarm_id: string | null;
+  require_os_sandbox_for_formal_merge?: boolean;
+  require_os_sandbox_for_formal_merge_source?: FieldProvenance;
 }
 
 export interface WorkerPolicySnapshot {
@@ -922,11 +932,19 @@ export interface CandidateGateFailure {
   reason: string;
 }
 
+/**
+ * How read-only enforcement is achieved for a seat:
+ * - `os_sandbox`: the adapter enforces an OS-level read-only sandbox (`capabilities.hasOsReadonlySandbox`).
+ * - `policy_readonly`: the adapter only promises policy/prompt-level read-only, which a model can violate.
+ */
+export type SandboxTier = "os_sandbox" | "policy_readonly";
+
 export interface CandidateEvaluation {
   backend: RealBackendId;
   model: string | null;
   effort: string | null;
   vendor_family: string;
+  sandbox_tier: SandboxTier;
   eligible: boolean;
   recommended: boolean;
   reasons: string[];
@@ -944,6 +962,7 @@ export interface WorkerDeliverableSummary {
   dirty_verified?: boolean;
   dirty_files: string[];
   latest_review: BoardMessage | null;
+  latest_review_sandbox_tier?: SandboxTier | null;
   reviewed_sha: string | null;
   needs_independent_reviewer: boolean;
   sha_matches: boolean;
