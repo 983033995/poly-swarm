@@ -29,6 +29,38 @@ function assertTeamError(action: () => unknown, status: number) {
   );
 }
 
+it("requires an action token before an HTTP get can seed a legacy workflow draft", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "poly-deliverable-http-auth-"));
+  const db = new PolySwarmDB(root);
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(root, "backends.json")) });
+  const { team, swarm } = makeTeamTask(db, root, "Legacy");
+  db.setAppKv(teamWorkflowDefaultKey(team.id), {
+    revision: 1,
+    template: toProjectWorkflowTemplate(createBuiltinWorkflowDraft("business_decision"), "Legacy default"),
+  });
+  const server = startDashboardHttpServer(engine, 0);
+  try {
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const post = (headers: Record<string, string> = {}) => fetch(`${origin}/api/deliverable-workflow`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: origin, ...headers },
+      body: JSON.stringify({ op: "get", swarm_id: swarm.id }),
+    });
+    const key = deliverableTaskDraftKey(swarm.id);
+    assert.equal(db.getAppKv(key), null);
+    assert.equal((await post()).status, 403);
+    assert.equal(db.getAppKv(key), null);
+    assert.equal((await post({ "X-Poly-Swarm-Action-Token": engine.getUiActionToken() })).status, 200);
+    assert.ok(db.getAppKv(key), "authorized reads still initialize legacy drafts");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    engine.shutdown();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("shares only reusable settings within a project; rejects stale, foreign-origin and historical writes", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "poly-deliverable-actions-"));
   const db = new PolySwarmDB(root);

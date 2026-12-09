@@ -88,14 +88,15 @@ async function main(): Promise<void> {
       ? startDashboardHttpServer(engine, flags.httpPort)
       : null;
 
-  const createMcpServer = () => createPolySwarmMcpServer(engine, (swarmId) => {
+  const workbenchUrl = (swarmId?: string | null) => {
     const address = httpServer?.address();
     return typeof address === "object" && address
       ? `http://127.0.0.1:${address.port}${swarmId
         ? `/codex?${new URLSearchParams({ swarm_id: swarmId })}`
-        : "/?surface=global"}`
+        : "/?surface=global"}#${new URLSearchParams({ action_token: engine.getUiActionToken() })}`
       : undefined;
-  }, Boolean(flags.mcpSocket));
+  };
+  const createMcpServer = () => createPolySwarmMcpServer(engine, workbenchUrl, Boolean(flags.mcpSocket));
   let socketServer: net.Server | undefined;
 
   const cleanup = () => {
@@ -120,7 +121,14 @@ async function main(): Promise<void> {
   });
 
   try {
-    if (httpServer) await once(httpServer, "listening");
+    if (httpServer) {
+      await once(httpServer, "listening");
+      const url = workbenchUrl();
+      if (url) {
+        // The daemon already delivers the full link via MCP. Keep it out of daemon logs.
+        console.error(`[poly-swarm] HTTP dashboard listening at ${flags.mcpSocket ? new URL(url).origin : url}`);
+      }
+    }
     if (flags.mcpSocket) {
       socketServer = await listenForCodexMcp(flags.mcpSocket, createMcpServer);
       console.error(`[poly-swarm] Codex service ready (${flags.mcpSocket})`);

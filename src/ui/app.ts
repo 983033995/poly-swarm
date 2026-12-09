@@ -524,6 +524,7 @@ const state: UiState = {
 
 let mcpApp: App | null = null;
 let isMcpMode = false;
+let httpActionToken: string | null = null;
 let toastTimer: number | null = null;
 let graphReplayTimer: number | null = null;
 let timelineReplayTimer: number | null = null;
@@ -703,6 +704,21 @@ function extractStructured<T>(result: unknown): T | null {
   return null;
 }
 
+function readHttpActionToken(): string | null {
+  const key = "poly-swarm.ui-action-token";
+  const url = new URL(window.location.href);
+  const token = new URLSearchParams(url.hash.slice(1)).get("action_token");
+  if (token !== null) {
+    url.hash = "";
+    window.history.replaceState(window.history.state, "", url);
+    if (/^[a-f0-9]{48}$/.test(token)) {
+      try { window.sessionStorage.setItem(key, token); } catch { /* this page still has the token */ }
+      return token;
+    }
+  }
+  try { return window.sessionStorage.getItem(key); } catch { return null; }
+}
+
 async function callBackendTool<T>(
   toolName: string,
   args: Record<string, unknown>,
@@ -725,8 +741,14 @@ async function callBackendTool<T>(
 
   const resp = await fetch(httpFallback.url, {
     method: httpFallback.method,
-    headers: httpFallback.method === "POST" ? { "Content-Type": "application/json" } : undefined,
-    body: httpFallback.method === "POST" ? JSON.stringify(httpFallback.body ?? args) : undefined,
+    ...(httpFallback.method === "POST" ? {
+      mode: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(httpActionToken ? { "X-Poly-Swarm-Action-Token": httpActionToken } : {}),
+      },
+      body: JSON.stringify(httpFallback.body ?? args),
+    } : {}),
   });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
@@ -795,7 +817,7 @@ async function loadTeamWorkflowDefaults(
     const result = await callBackendTool<TeamWorkflowDefaultsData>(
       "poly_team_workflow_default",
       request,
-      { method: "POST", url: "/api/team-workflow-default", body: { ...request, action_token: snap.ui_action_token } },
+      { method: "POST", url: "/api/team-workflow-default" },
     );
     if (state.teamWorkflowDefaultsTeamId !== teamId || generation !== teamWorkflowDefaultsGeneration ||
         state.teamWorkflowDefaultsWorkflowId !== workflowId ||
@@ -834,7 +856,7 @@ async function saveTeamWorkflowDefaults(): Promise<void> {
     const result = await callBackendTool<TeamWorkflowDefaultsData>(
       "poly_team_workflow_default",
       request,
-      { method: "POST", url: "/api/team-workflow-default", body: { ...request, action_token: snap.ui_action_token } },
+      { method: "POST", url: "/api/team-workflow-default" },
     );
     if (state.teamWorkflowDefaultsTeamId !== teamId || state.teamWorkflowDefaultsWorkflowId !== workflowId ||
         generation !== teamWorkflowDefaultsGeneration) return;
@@ -2464,7 +2486,7 @@ async function callDeliverableWorkflow(
   return callBackendTool<DeliverableWorkflowData>(
     "poly_deliverable_workflow",
     payload,
-    { method: "POST", url: "/api/deliverable-workflow", body: { ...payload, action_token: snap.ui_action_token } },
+    { method: "POST", url: "/api/deliverable-workflow" },
   );
 }
 
@@ -2534,13 +2556,10 @@ async function callDevelopmentPlan(
     ...(op !== "status" && state.developmentPlanReceipt?.run_id ? { run_id: state.developmentPlanReceipt.run_id } : {}),
     ...extra,
   };
-  const body = op === "preview" || op === "status"
-    ? payload
-    : { ...payload, action_token: snap.ui_action_token };
   return callBackendTool<DevelopmentPlanReceipt>(
     "app_development_plan",
-    op === "verify" || op === "confirm" ? body : payload,
-    { method: "POST", url: "/api/development-plan", body },
+    op === "verify" || op === "confirm" ? { ...payload, action_token: snap.ui_action_token } : payload,
+    { method: "POST", url: "/api/development-plan", body: payload },
   );
 }
 
@@ -4573,9 +4592,8 @@ async function mutateCompanies(payload: Record<string, unknown>, onSuccess: (com
   ++dashboardRequest;
   render();
   try {
-    const body = { ...payload, action_token: state.snapshot?.ui_action_token };
     const res = await callBackendTool<{ companies: RegisteredCompanyView[]; agy_companies?: AgyCompanyView[] }>(
-      "app_companies", payload, { method: "POST", url: "/api/companies", body },
+      "app_companies", payload, { method: "POST", url: "/api/companies" },
     );
     if (state.snapshot) {
       if (Array.isArray(res.companies)) state.snapshot.companies = res.companies;
@@ -4596,9 +4614,8 @@ async function mutateCustomAgents(payload: Record<string, unknown>, onSuccess: (
   state.customAgentSaving = true;
   render();
   try {
-    const body = { ...payload, action_token: state.snapshot?.ui_action_token };
     const res = await callBackendTool<{ custom_agents: CustomAgentSummary[] }>(
-      "app_custom_agents", payload, { method: "POST", url: "/api/custom-agents", body },
+      "app_custom_agents", payload, { method: "POST", url: "/api/custom-agents" },
     );
     if (state.snapshot && Array.isArray(res.custom_agents)) state.snapshot.custom_agents = res.custom_agents;
     onSuccess(res.custom_agents ?? []);
@@ -4670,11 +4687,10 @@ async function persistTeamFlow(payload: Record<string, unknown>, toastMsg?: stri
       ...payload,
       ...(swarmId ? { swarm_id: swarmId } : repoRoot ? { repo_root: repoRoot } : {}),
     };
-    const body = { ...requestPayload, action_token: state.snapshot.ui_action_token };
     const res = await callBackendTool<{ team_flow: TeamFlowProfile; host_context?: HostContext }>(
       "app_team_flow",
       requestPayload,
-      { method: "POST", url: "/api/team-flow", body },
+      { method: "POST", url: "/api/team-flow" },
     );
     if (state.snapshot && res.team_flow) {
       state.snapshot.team_flow = res.team_flow;
@@ -6375,12 +6391,6 @@ function bindDomEvents(): void {
             {
               method: "POST",
               url: "/api/approvals/respond",
-              body: {
-                swarm_id: approvalSwarmId,
-                approval_id: approvalId,
-                decision,
-                action_token: state.snapshot?.ui_action_token,
-              },
             },
           );
           showToast(tr("已响应审批请求。", "Approval response sent."));
@@ -7384,6 +7394,9 @@ export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<v
 }
 
 export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void> {
+  const browser = embedded ? null : readBrowserWorkbench();
+  isMcpMode = browser?.isMcp ?? true;
+  if (browser && !browser.isMcp) httpActionToken = readHttpActionToken();
   if (embedded) dashboardRootId = embedded.rootId;
   workbenchDisposed = false;
   applyPreferences();
@@ -7434,8 +7447,6 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
   reducedMotionMedia.addEventListener("change", () => {
     if (state.activeTab === "graph" && state.flowSection === "graph") render();
   });
-  const browser = embedded ? null : readBrowserWorkbench();
-  isMcpMode = browser?.isMcp ?? true;
   if (browser && !browser.isMcp) {
     const query = new URLSearchParams(window.location.search);
     applySessionHints(Object.fromEntries(query));

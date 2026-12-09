@@ -9,6 +9,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { REAL_BACKEND_IDS } from "../src/core/adapters/registry.js";
+import { AgyAccounts } from "../src/core/agy_accounts.js";
 import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
@@ -211,6 +212,7 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     } catch (err) {
       throw new Error(`Codex service did not start: ${output}`, { cause: err });
     } finally { clearTimeout(timer); }
+    assert.ok(!output.includes("#action_token="), "daemon stderr must not contain the action token");
     assert.equal(fs.statSync(socket).mode & 0o777, 0o600);
     await connect();
   };
@@ -232,6 +234,12 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     assert.equal(a.isError, undefined, JSON.stringify(a));
     const aId = a.structuredContent!.swarm!.id;
     const aUrl = new URL(a.structuredContent!.workbench_url!);
+    const actionToken = (url: URL) => new URLSearchParams(url.hash.slice(1)).get("action_token") ?? "";
+    const token = actionToken(aUrl);
+    assert.match(token, /^[a-f0-9]{48}$/);
+    const postHeaders = {
+      "Content-Type": "application/json", Origin: aUrl.origin, "X-Poly-Swarm-Action-Token": token,
+    };
     assert.match(a.content[0]!.text!, /@alpha · mock · verifier/);
     assert.ok(a.content[0]!.text!.includes(`[打开本次工作台](${aUrl.href})`));
 
@@ -279,7 +287,7 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     });
     assert.equal(draftResult.isError, undefined, JSON.stringify(draftResult));
     const draftFromPanel = await http(aUrl.origin + "/api/deliverable-workflow", {
-      method: "POST", headers: {"content-type":"application/json",origin:aUrl.origin},
+      method: "POST", headers: postHeaders,
       body: JSON.stringify({op:"get",swarm_id:aId}),
     });
     assert.equal(draftFromPanel.status,200);
@@ -304,22 +312,28 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     assert.match(turns[0]!.output_text, /answer from alpha/);
 
     const hub = await call("poly_swarm_hub");
-    const hubUrl = `${aUrl.origin}/?surface=global`;
-    assert.equal(hub.structuredContent?.workbench_url, hubUrl);
+    const hubUrl = new URL(hub.structuredContent!.workbench_url!);
+    assert.equal(hubUrl.origin + hubUrl.pathname + hubUrl.search, `${aUrl.origin}/?surface=global`);
+    assert.ok(actionToken(hubUrl) === token, "hub and workbench must use the same service token");
     assert.equal(hub.structuredContent?.swarm, null);
-    assert.equal((await http(hubUrl)).status, 200);
-    const preference = await http(`${aUrl.origin}/api/preferences`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ patch: { theme: "light" } }),
+    assert.equal((await http(hubUrl.href)).status, 200);
+    const savePreference = (headers = postHeaders) => http(`${aUrl.origin}/api/preferences`, {
+      method: "POST", headers, body: JSON.stringify({ patch: { theme: "light" } }),
     });
-    assert.equal(preference.status, 200);
+    assert.equal((await savePreference()).status, 200);
 
     await stop();
     await start(aUrl.port);
-    assert.equal((await call("poly_swarm_open", { conversation_id: "chat-a" })).structuredContent?.workbench_url, aUrl.href);
+    const reopenedUrl = new URL((await call("poly_swarm_open", { conversation_id: "chat-a" })).structuredContent!.workbench_url!);
+    assert.equal(reopenedUrl.origin + reopenedUrl.pathname + reopenedUrl.search, aUrl.origin + aUrl.pathname + aUrl.search);
+    const freshToken = actionToken(reopenedUrl);
+    assert.ok(freshToken !== token, "service restart must rotate the action token");
+    assert.equal((await savePreference()).status, 403);
+    assert.equal((await savePreference({ ...postHeaders, "X-Poly-Swarm-Action-Token": freshToken })).status, 200);
     assert.equal((await call("poly_swarm_open", { conversation_id: "chat-b" })).structuredContent?.swarm?.id, bId);
     const redirect = await http(`${aUrl.origin}/codex?conversation_id=chat-a`, { redirect: "manual" });
     assert.equal(redirect.headers.get("location"), `${aUrl.pathname}${aUrl.search}`);
-    assert.equal((await http(aUrl.href)).status, 200);
+    assert.equal((await http(reopenedUrl.href)).status, 200);
     assert.equal((await (await http(detailUrl)).json()).turns.length, 1);
     assert.equal((await (await http(`${aUrl.origin}/api/preferences`)).json()).ui_preferences.theme, "light");
 
@@ -331,8 +345,48 @@ it("keeps Codex chat tasks isolated and recoverable across MCP disconnect and se
     const recapFinish = await call("poly_swarm_recap", { conversation_id: "chat-a", finish: true, summary: "Codex recap done" });
     assert.equal(recapFinish.isError, undefined);
     assert.match(recapFinish.content[0]!.text!, /已完成/);
-    assert.ok(recapFinish.content[0]!.text!.includes(`[打开本次工作台](${aUrl.href})`));
+    assert.ok(recapFinish.content[0]!.text!.includes(`[打开本次工作台](${reopenedUrl.href})`));
   } finally { await stop(); }
+});
+
+it("advertises a usable fragment token for standalone HTTP without sending it in a GET", async () => {
+  const dir = makeTempDir("poly-standalone-http-");
+  const config = path.join(dir, "backends.json");
+  fs.writeFileSync(config, JSON.stringify({
+    backends: Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
+  }));
+  const child = spawn(process.execPath, [
+    path.resolve("dist/server.mjs"), "--http-port", "0", "--data-dir", dir, "--config", config,
+  ], { stdio: ["pipe", "ignore", "pipe"] });
+  try {
+    const signal = AbortSignal.timeout(5000);
+    let output = "";
+    while (!output.includes("MCP server started")) {
+      const [chunk] = await once(child.stderr, "data", { signal });
+      output += chunk.toString();
+    }
+    const link = /HTTP dashboard listening at (http:\/\/[^\s]+)/.exec(output)?.[1];
+    assert.ok(link, "startup must display the workbench link");
+    const url = new URL(link);
+    const token = new URLSearchParams(url.hash.slice(1)).get("action_token");
+    assert.ok(token && /^[a-f0-9]{48}$/.test(token), "token must be in the fragment");
+    assert.equal(url.searchParams.has("action_token"), false);
+    const dashboard = await fetch(`${url.origin}/api/dashboard`, { signal });
+    assert.equal(dashboard.status, 200);
+    assert.ok(!(await dashboard.text()).includes(token), "GET must not echo the token");
+    const write = await fetch(`${url.origin}/api/preferences`, {
+      method: "POST", signal,
+      headers: { "Content-Type": "application/json", Origin: url.origin, "X-Poly-Swarm-Action-Token": token },
+      body: JSON.stringify({ patch: { theme: "dark" } }),
+    });
+    assert.equal(write.status, 200);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const done = once(child, "exit");
+      child.kill("SIGTERM");
+      await done;
+    }
+  }
 });
 
 describe("MCP Server Stdio E2E", () => {
@@ -1089,7 +1143,7 @@ if (process.argv[2] === "app-server") {
     }));
     const db = new PolySwarmDB(dataDir);
     const config = loadPolySwarmConfig(configPath);
-    const engine = new PolySwarmEngine({ db, config });
+    const engine = new PolySwarmEngine({ db, config, agyAccounts: new AgyAccounts(dataDir, path.join(dataDir, "agy-accounts")) });
     const server = startDashboardHttpServer(engine, 0);
 
     try {
@@ -1131,8 +1185,12 @@ if (process.argv[2] === "app-server") {
         });
 
       const get = (path: string) => sendRawHttp({ method: "GET", path, headers: { Host: `127.0.0.1:${port}` } });
+      const origin = `http://127.0.0.1:${port}`;
+      const tokenHeader = "X-Poly-Swarm-Action-Token";
+      const token = engine.getUiActionToken();
+      const writeHeaders = { "Content-Type": "application/json", Origin: origin, [tokenHeader]: token };
       const post = (path: string, body: Record<string, unknown>) => sendRawHttp({
-        method: "POST", path, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        method: "POST", path, headers: writeHeaders, body: JSON.stringify(body),
       });
       const other = await engine.createSwarm({ title: "Other session", repo_root: dataDir });
       const active = await engine.createSwarm({ title: "Current session", repo_root: dataDir });
@@ -1141,10 +1199,73 @@ if (process.argv[2] === "app-server") {
         swarm_id: active.id, name: "dev", role: "author", capability: "author",
         backend: "codex", model: "gpt-6.2-sol", workspace_mode: "inherit", workspace_path: dataDir,
       });
+      for (const query of ["?surface=global", `?swarm_id=${active.id}&surface=workbench`]) {
+        const response = await get(`/api/dashboard${query}`);
+        assert.equal(response.status, 200);
+        assert.equal(Object.hasOwn(JSON.parse(response.body), "ui_action_token"), false);
+        assert.ok(!response.body.includes(token), "dashboard response must not contain the action token");
+      }
+
+      const companyId = `agy-${"b".repeat(24)}`;
+      db.addAgyCompany(companyId, "Original company");
+      const writes: Array<[string, Record<string, unknown>]> = [
+        ["/api/worker-action", { action: "cancel", swarm_id: active.id, name: "dev" }],
+        ["/api/board", { swarm_id: active.id, text: "Authorized board fixture", suppress_wake: true }],
+        ["/api/backend-config", { updates: [{ backend: "codex", enabled: false }] }],
+        ["/api/policy", { scope: "session", swarm_id: active.id, patch: {} }],
+        ["/api/staff-roster", { op: "upsert", member: { id: "auth-fixture", name: "Auth Fixture", backend: "codex", role: "author" } }],
+        ["/api/agy-companies", { op: "update", id: companyId, config: {
+          name: "Authorized company", enabled: false, default_model: null, default_effort: null,
+        } }],
+        ["/api/team-action", { action: "rename", team_id: teamId, name: "Authorized team" }],
+        ["/api/preferences", { patch: { theme: "light" } }],
+        ["/api/focus", { swarm_id: active.id, worker_name: "dev", tab: "board" }],
+      ];
+      for (const [endpoint, body] of writes) {
+        const send = (headers: Record<string, string>, payload = body) => sendRawHttp({
+          method: "POST", path: endpoint,
+          headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(payload),
+        });
+        const wrongPort = port === 65535 ? 65534 : port + 1;
+        for (const [label, headers, expectedError] of [
+          ["missing Origin", { [tokenHeader]: token }, "origin"],
+          ["wrong Origin port", { Origin: `http://127.0.0.1:${wrongPort}`, [tokenHeader]: token }, "origin"],
+          ["missing token", { Origin: origin }, "token"],
+          ["wrong token", { Origin: origin, [tokenHeader]: "0".repeat(48) }, "token"],
+        ] as const) {
+          const denied = await send(headers);
+          assert.equal(denied.status, 403, `${endpoint}: ${label}`);
+          assert.match(denied.body, new RegExp(expectedError, "i"));
+        }
+        const accepted = endpoint === "/api/preferences"
+          ? await send({ Origin: origin }, { ...body, action_token: token })
+          : await send({ Origin: origin, [tokenHeader]: token });
+        assert.equal(accepted.status, 200, `${endpoint}: ${accepted.body}`);
+        assert.ok(!accepted.body.includes(token), `${endpoint}: response must not echo the action token`);
+      }
+      assert.equal(db.readBoardTail(active.id).filter((message) => message.text === "Authorized board fixture").length, 1);
+      assert.equal(db.getTeam(teamId)?.name, "Authorized team");
+      assert.equal(db.getCompany(companyId)?.name, "Authorized company");
+      assert.equal(engine.getUiPreferences().theme, "light");
+      assert.equal((await sendRawHttp({
+        method: "POST", path: "/api/preferences", headers: { ...writeHeaders, [tokenHeader]: "0".repeat(48) },
+        body: JSON.stringify({ patch: { theme: "dark" }, action_token: token }),
+      })).status, 403, "an invalid header must not fall back to a valid body token");
+      const invalidContext: Array<Record<string, string>> = [
+        { Origin: `${origin}/path` }, { "Sec-Fetch-Site": "cross-site" },
+      ];
+      for (const headers of invalidContext) {
+        assert.equal((await sendRawHttp({
+          method: "POST", path: "/api/preferences", headers: { ...writeHeaders, ...headers },
+          body: JSON.stringify({ patch: { theme: "dark" } }),
+        })).status, 403);
+      }
+      assert.equal(engine.getUiPreferences().theme, "light");
+
       const postBoard = (text: string, suppress_wake: boolean) => sendRawHttp({
         method: "POST",
         path: "/api/board",
-        headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json" },
+        headers: writeHeaders,
         body: JSON.stringify({ swarm_id: active.id, text, suppress_wake }),
       });
       const silent = await postBoard("@dev quiet update", true);
@@ -1162,6 +1283,7 @@ if (process.argv[2] === "app-server") {
       });
       assert.equal(attached.status, 200);
       const attachment = JSON.parse(attached.body) as TeamAttachResult;
+      assert.ok(!attached.body.includes(token), "team action snapshots must not return the token");
       assert.equal(attachment.binding?.active_swarm_id, active.id);
       assert.equal(attachment.swarm?.status, "done");
       const teamList = await get("/api/teams?conversation_id=http-window");
@@ -1237,11 +1359,7 @@ if (process.argv[2] === "app-server") {
       const badCfgBackend = await sendRawHttp({
         method: "POST",
         path: "/api/backend-config",
-        headers: {
-          Host: `127.0.0.1:${port}`,
-          Origin: `http://127.0.0.1:${port}`,
-          "Content-Type": "application/json",
-        },
+        headers: writeHeaders,
         body: JSON.stringify({ updates: [{ backend: "nope", enabled: false }] }),
       });
       assert.equal(badCfgBackend.status, 400);
@@ -1250,10 +1368,7 @@ if (process.argv[2] === "app-server") {
       const badSwitchBackend = await sendRawHttp({
         method: "POST",
         path: "/api/worker-action",
-        headers: {
-          Host: `127.0.0.1:${port}`,
-          "Content-Type": "application/json",
-        },
+        headers: writeHeaders,
         body: JSON.stringify({ action: "switch", swarm_id: "s1", name: "w1", backend: "nope" }),
       });
       assert.equal(badSwitchBackend.status, 400);
@@ -1262,11 +1377,7 @@ if (process.argv[2] === "app-server") {
       const badPolicyScope = await sendRawHttp({
         method: "POST",
         path: "/api/policy",
-        headers: {
-          Host: `127.0.0.1:${port}`,
-          Origin: `http://127.0.0.1:${port}`,
-          "Content-Type": "application/json",
-        },
+        headers: writeHeaders,
         body: JSON.stringify({ scope: "builtin" }),
       });
       assert.equal(badPolicyScope.status, 400);
@@ -1514,7 +1625,7 @@ if (process.argv[2] === "app-server") {
       const origin = `http://127.0.0.1:${port}`;
       const renameRes = await fetch(`${origin}/api/team-action`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Origin: origin },
+        headers: { "Content-Type": "application/json", Origin: origin, "X-Poly-Swarm-Action-Token": engine.getUiActionToken() },
         body: JSON.stringify({
           action: "rename_conversation",
           conversation_id: "conv-other-caller",
@@ -1528,7 +1639,7 @@ if (process.argv[2] === "app-server") {
 
       const assignRes = await fetch(`${origin}/api/team-action`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Origin: origin },
+        headers: { "Content-Type": "application/json", Origin: origin, "X-Poly-Swarm-Action-Token": engine.getUiActionToken() },
         body: JSON.stringify({
           action: "assign_conversation",
           swarm_id: sLegacy.id,
@@ -1543,7 +1654,7 @@ if (process.argv[2] === "app-server") {
       // Native swarm cannot be reassigned to another conversation
       const conflictRes = await fetch(`${origin}/api/team-action`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Origin: origin },
+        headers: { "Content-Type": "application/json", Origin: origin, "X-Poly-Swarm-Action-Token": engine.getUiActionToken() },
         body: JSON.stringify({
           action: "assign_conversation",
           swarm_id: sConv.id,
@@ -2631,7 +2742,7 @@ it("enforces and recovers repeat-repair gate across Antigravity MCP, Codex MCP, 
     // 2. Incomplete repair brief via workbench HTTP /api/board is persisted and blocked from waking.
     const incompleteHttp = await fetch(`${origin}/api/board`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin },
+      headers: { "content-type": "application/json", origin, "X-Poly-Swarm-Action-Token": engine.getUiActionToken() },
       body: JSON.stringify({
         swarm_id: swarm.id,
         text: "incomplete recovery",
@@ -2741,7 +2852,7 @@ it("enforces and recovers repeat-repair gate across Antigravity MCP, Codex MCP, 
     const helperCountBeforeConflict = helperCalls.length;
     const mentionConflictHttp = await fetch(`${origin}/api/board`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin },
+      headers: { "content-type": "application/json", origin, "X-Poly-Swarm-Action-Token": engine.getUiActionToken() },
       body: JSON.stringify({
         swarm_id: swarm.id,
         text: "@helper 请修复",
@@ -2766,7 +2877,7 @@ it("enforces and recovers repeat-repair gate across Antigravity MCP, Codex MCP, 
 
     const findingConflictHttp = await fetch(`${origin}/api/board`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin },
+      headers: { "content-type": "application/json", origin, "X-Poly-Swarm-Action-Token": engine.getUiActionToken() },
       body: JSON.stringify({
         swarm_id: swarm.id,
         text: "@dev\nFinding-ID: STALE-99\n请返修",
@@ -2790,7 +2901,7 @@ it("enforces and recovers repeat-repair gate across Antigravity MCP, Codex MCP, 
 
     const httpRecovery = await fetch(`${origin}/api/board`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin },
+      headers: { "content-type": "application/json", origin, "X-Poly-Swarm-Action-Token": engine.getUiActionToken() },
       body: JSON.stringify({
         swarm_id: swarm.id,
         text: "请按当前裁决补充边界检查并重交",
@@ -2968,7 +3079,7 @@ it("enforces and recovers repeat-repair gate across Antigravity MCP, Codex MCP, 
     }
     const behavioralConflictHttp = await fetch(`${origin}/api/board`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin },
+      headers: { "content-type": "application/json", origin, "X-Poly-Swarm-Action-Token": engine.getUiActionToken() },
       body: JSON.stringify({
         swarm_id: swarm.id,
         text: "@dev\n失守规则：允许非法输入",
