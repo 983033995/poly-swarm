@@ -179,6 +179,88 @@ describe("buildModelText budget and prefix", () => {
     assert.ok(text.includes("staff_id=席-0"), "leading multibyte id must be kept");
     assert.ok(/omitted \d+ line/.test(text));
   });
+
+  it("skips an over-long line and keeps later short ids instead of stopping", () => {
+    const text = buildModelText("Prefix.", [{ lines: [
+      `- summary=${"S".repeat(20000)}`,
+      "- swarm_id=sw-1 · status=ready",
+      "- staff_id=st-1 · state=working",
+    ] }]);
+    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    assert.ok(text.includes("swarm_id=sw-1"), text.slice(-160));
+    assert.ok(text.includes("staff_id=st-1"), text.slice(-160));
+    assert.ok(/omitted \d+ line/.test(text));
+  });
+
+  it("shortens a ~16 KiB prefix that only leaves room for a title + marker", () => {
+    // base + marker fits, but base + this seat line does not: the prefix must yield.
+    const base = "B".repeat(16250);
+    assert.ok(Buffer.byteLength(JSON.stringify(base), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    const seatLine = `- staff_id=st-author · name=${"N".repeat(110)} · state=working`;
+    const text = buildModelText(base, [{ title: "Seats:", lines: [seatLine] }]);
+    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    assert.ok(text.includes("staff_id=st-author"), text.slice(-200));
+    assert.ok(/prefix truncated/.test(text), "long prefix must be shortened and disclosed");
+  });
+
+  it("keeps key ids/seats ahead of long free text across formatters", () => {
+    const ser = (value: string) => Buffer.byteLength(JSON.stringify(value), "utf8");
+    const long = (n: number) => "Z".repeat(n);
+
+    const routeText = buildModelText("route", formatWorkflowRouteText({
+      workflow_id: "reviewed_change", status: "ready", preview_id: "preview-1", swarm_id: "sw-1",
+      reason: long(20000), next_step: long(5000),
+      seats: [
+        { name: "Writer", backend: "codex", role: "author", slot: "author" },
+        { name: "Reviewer", backend: "grok", role: "verifier", slot: "reviewer" },
+      ],
+    }), {});
+    assert.ok(ser(routeText) <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    for (const needle of ["preview_id=preview-1", "swarm_id=sw-1", "author: Writer", "reviewer: Reviewer"]) {
+      assert.ok(routeText.includes(needle), `missing ${needle}: ${routeText.slice(-200)}`);
+    }
+
+    const devText = buildModelText("dev", formatDevelopmentPlanText({
+      state: "running", preview_id: "preview-2", run_id: "run-1", swarm_id: "sw-2",
+      candidate_sha: "c".repeat(40), title: long(20000), error: long(20000),
+      tasks: [{
+        id: "task-1", state: "integrated", sha: "d".repeat(40), title: long(20000),
+        reviews: [{ staff_id: "rev-1", required: true, state: "passed", sha: "d".repeat(40) }],
+      }],
+    }), {});
+    assert.ok(ser(devText) <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    for (const needle of ["preview_id=preview-2", "run_id=run-1", "swarm_id=sw-2", "task_id=task-1", "state=integrated", "rev-1:passed"]) {
+      assert.ok(devText.includes(needle), `missing ${needle}: ${devText.slice(-200)}`);
+    }
+
+    const schedText = buildModelText("sched", formatScheduleReceiptText({
+      status: "dispatched", swarm_id: "sw-3", error: long(20000),
+      plan: {
+        strategy: "auto", effective_strategy: "balanced", task: "write", risk: "normal",
+        primary: { staff_id: "st-1", name: "A", backend: "codex", model: "m", company_id: "c", role: "author" },
+        reviewer: null, reasons: [],
+      },
+      workers: ["w-1"],
+    }, { workers: [{ name: "w-1", state: "working" }] }), {});
+    assert.ok(ser(schedText) <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    for (const needle of ["status=dispatched", "swarm_id=sw-3", "staff_id=st-1", "state=working"]) {
+      assert.ok(schedText.includes(needle), `missing ${needle}: ${schedText.slice(-200)}`);
+    }
+
+    const councilText = buildModelText("council", formatCouncilPreviewText({
+      routing_enabled: true, mode: "balanced",
+      council: {
+        enabled: true, mode: "dual_external", host_context: { host: "codex", vendor_family: "openai" },
+        primary_external: { staff_id: "st-primary", name: "Primary", backend: "codex", model: "m", vendor_family: "openai" },
+        secondary_external: { staff_id: "st-second", name: "Second", backend: "grok", model: "g", vendor_family: "xai" },
+        skipped: Array.from({ length: 800 }, (_, i) => ({ staff_id: `skip-${i}`, name: `S${i}`, vendor_family: "v", reason: "ineligible" })),
+      },
+    }), {});
+    assert.ok(ser(councilText) <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    for (const needle of ["routing_enabled=true", "council.enabled=true", "staff_id=st-primary", "staff_id=st-second"]) {
+      assert.ok(councilText.includes(needle), `missing ${needle}: ${councilText.slice(-200)}`);
+    }
+  });
 });
 
 describe("per-operation text summaries expose core fields and stay whitelisted", () => {
@@ -407,6 +489,22 @@ describe("MCP tool content[0].text exposes core fields end-to-end", () => {
       assert.ok(planText.includes("Ship MCP text fix"), planText);
       assert.ok(planText.includes("acceptance="), planText);
       assert.ok(planText.includes("council_workers="), planText);
+
+      // Real freeze_plan -> get_plan with a 17,000 B summary + long acceptance:
+      // council_workers / swarm_id must survive before the long free text.
+      await h.engine.freezeCouncilPlan({
+        swarm_id: h.swarmId, request_id: "req-long-echo",
+        summary: "S".repeat(17000),
+        acceptance: ["A".repeat(4000), "B".repeat(4000)],
+        council_workers: ["@Reviewer Two"],
+      });
+      const longPlan = await callTool(h, "poly_swarm", { action: "get_plan", swarm_id: h.swarmId });
+      const longPlanText = longPlan.content[0]?.text ?? "";
+      assert.ok(Buffer.byteLength(JSON.stringify(longPlanText), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES, `serialized=${Buffer.byteLength(JSON.stringify(longPlanText), "utf8")}`);
+      assert.ok(longPlanText.includes("plan_id="), longPlanText);
+      assert.ok(longPlanText.includes("council_workers="), longPlanText);
+      assert.ok(longPlanText.includes(`swarm_id=${h.swarmId}`), longPlanText);
+      assert.ok(/omitted \d+ line/.test(longPlanText), `omission marker missing: ${longPlanText.slice(-200)}`);
 
       const teamDefault = await callTool(h, "poly_team_workflow_default", { op: "get", team_id: h.teamId });
       const teamDefaultText = teamDefault.content[0]?.text ?? "";

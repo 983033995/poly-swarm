@@ -75,10 +75,13 @@ function clampSerializedText(text: string, maxBytes: number, suffix = "\n…[tru
  * Ordering:
  * 1. Fast path: if the complete text (prefix + every line) fits, return it
  *    verbatim — no seat is ever dropped when there is room.
- * 2. Over budget: keep the longest priority prefix that still leaves room for an
- *    exact omission marker (blocks are emitted in priority order, ids/seats first).
- * 3. If the prefix alone is too long to leave room for ids and the marker, shorten
- *    the prefix and retry so key ids + the marker still fit.
+ * 2. Over budget: scan every line, skipping any single over-long line and
+ *    continuing to pack later (shorter id/seat/status) lines, with an exact
+ *    omission marker. Formatters also emit key ids before free text so a long
+ *    summary/acceptance string cannot push them out.
+ * 3. If the prefix only leaves room for a title + marker but not any key line
+ *    (e.g. a ~16.2 KiB prefix), shorten the prefix so key ids, the marker and the
+ *    hard `<= maxBytes` cap all still hold.
  */
 export function buildModelText(
   baseText: string,
@@ -87,11 +90,13 @@ export function buildModelText(
 ): string {
   const maxBytes = opts.maxBytes ?? MCP_TEXT_SUMMARY_MAX_BYTES;
   const base = baseText.trimEnd();
-  const blocks: string[] = [];
+  // Titles are section headers (non-key); every emitted line is content (key).
+  const blocks: Array<{ text: string; key: boolean }> = [];
   for (const section of sections) {
-    if (section.title) blocks.push(section.title);
-    for (const line of section.lines) blocks.push(line);
+    if (section.title) blocks.push({ text: section.title, key: false });
+    for (const line of section.lines) blocks.push({ text: line, key: true });
   }
+  const hasAnyKey = blocks.some((block) => block.key);
 
   const assemble = (prefix: string, kept: string[], omitted: number): string => {
     const body = kept.join("\n");
@@ -100,46 +105,45 @@ export function buildModelText(
   };
 
   // 1) Fast path: complete text fits — keep every line and id.
-  const full = assemble(base, blocks, 0);
+  const full = assemble(base, blocks.map((block) => block.text), 0);
   if (serializedTextBytes(full) <= maxBytes) return full;
 
-  // 2) Over budget: longest priority prefix that still fits an exact marker.
-  const fitForPrefix = (prefix: string): string | null => {
-    if (blocks.length === 0) {
-      return serializedTextBytes(prefix) <= maxBytes ? prefix : null;
-    }
-    let best: string | null = null;
-    const markerOnly = assemble(prefix, [], blocks.length);
-    if (serializedTextBytes(markerOnly) <= maxBytes) best = markerOnly;
-    const kept: string[] = [];
-    for (let i = 0; i < blocks.length; i++) {
-      kept.push(blocks[i]!);
-      const candidate = assemble(prefix, kept, blocks.length - kept.length);
-      if (serializedTextBytes(candidate) <= maxBytes) {
-        best = candidate;
-      } else {
-        break;
-      }
-    }
-    return best;
+  if (blocks.length === 0) return clampSerializedText(base, maxBytes);
+
+  // Reserve the worst-case marker so an exact final marker always fits.
+  const markerReserve = omissionMarker(blocks.length);
+  const coreOf = (prefix: string, kept: string[]): string => {
+    const body = kept.join("\n");
+    return prefix && body ? `${prefix}\n${body}` : prefix || body;
   };
 
-  const direct = fitForPrefix(base);
-  if (direct !== null) return direct;
+  // 2) Scan all lines, skipping any single line that does not fit and trying
+  //    later (often shorter id/seat/status) lines instead of stopping early.
+  const scan = (prefix: string): { kept: string[]; hasKey: boolean } => {
+    const kept: string[] = [];
+    let hasKey = false;
+    for (const block of blocks) {
+      const candidate = [...kept, block.text];
+      if (serializedTextBytes(`${coreOf(prefix, candidate)}${markerReserve}`) <= maxBytes) {
+        kept.push(block.text);
+        if (block.key) hasKey = true;
+      }
+    }
+    return { kept, hasKey };
+  };
 
-  // 3) Prefix alone is too long: shorten it so key ids + the marker can fit.
-  if (blocks.length === 0) return clampSerializedText(base, maxBytes);
-  const trimmedBase = clampSerializedText(
-    base,
-    Math.max(0, Math.floor(maxBytes / 2)),
-    "\n…[prefix truncated to keep key ids]",
-  );
-  const withTrimmedBase = fitForPrefix(trimmedBase);
-  if (withTrimmedBase !== null) return withTrimmedBase;
-
-  // Absolute fallback: still disclose omission within the text budget.
-  const markerOnly = omissionMarker(blocks.length);
-  return serializedTextBytes(markerOnly) <= maxBytes ? markerOnly : clampSerializedText(markerOnly, maxBytes, "");
+  // 3) Prefer the full prefix only if it accommodates at least one key line.
+  //    If the prefix only leaves room for a title + marker, it is too long: a
+  //    host reading only the first block would lose the seats, so shorten it.
+  if (serializedTextBytes(`${coreOf(base, [])}${markerReserve}`) <= maxBytes) {
+    const { kept, hasKey } = scan(base);
+    if (hasKey || !hasAnyKey) return assemble(base, kept, blocks.length - kept.length);
+  }
+  const smallBudget = Math.max(0, Math.floor(maxBytes / 3));
+  const trimmedBase = clampSerializedText(base, smallBudget, "\n…[prefix truncated to keep key ids]");
+  const { kept } = scan(trimmedBase);
+  const text = assemble(trimmedBase, kept, blocks.length - kept.length);
+  return serializedTextBytes(text) <= maxBytes ? text : clampSerializedText(text, maxBytes);
 }
 
 const dash = (value: string | number | boolean | null | undefined, fallback = "none"): string =>
@@ -259,15 +263,20 @@ export interface CouncilPlanTextInput {
 }
 
 export function formatCouncilPlanText(plan: CouncilPlanTextInput): TextSection[] {
-  const lines = [
-    `- plan_id=${plan.plan_id} · revision=${plan.revision}`,
+  // Key ids/seats first; long free text (summary/acceptance) last so truncation
+  // can never drop the council roster or swarm binding from the first block.
+  const key = [`- plan_id=${plan.plan_id} · revision=${plan.revision}`];
+  if (plan.swarm_id) key.push(`- swarm_id=${plan.swarm_id}`);
+  key.push(`- council_workers=${(plan.council_workers ?? []).length > 0 ? plan.council_workers!.join(", ") : "none"}`);
+  key.push(`- host_vendor_family=${dash(plan.host_vendor_family)}`);
+  const free = [
     `- summary=${plan.summary}`,
     `- acceptance=${(plan.acceptance ?? []).length > 0 ? plan.acceptance!.join("；") : "none"}`,
-    `- council_workers=${(plan.council_workers ?? []).length > 0 ? plan.council_workers!.join(", ") : "none"}`,
-    `- host_vendor_family=${dash(plan.host_vendor_family)}`,
   ];
-  if (plan.swarm_id) lines.push(`- swarm_id=${plan.swarm_id}`);
-  return [{ title: "Council plan:", lines }];
+  return [
+    { title: "Council plan:", lines: key },
+    { title: "Plan details:", lines: free },
+  ];
 }
 
 // --- poly_swarm(action="teams" | "attach" | "reopen" | "new_wave") --------
@@ -352,20 +361,14 @@ export interface WorkflowRouteTextInput {
 }
 
 export function formatWorkflowRouteText(result: WorkflowRouteTextInput): TextSection[] {
-  const lines = [
-    `- workflow_id=${dash(result.workflow_id)} · status=${result.status}`,
-    `- reason=${dash(result.reason)}`,
-  ];
-  if (result.preview_id) lines.push(`- preview_id=${result.preview_id}`);
-  if (result.swarm_id) lines.push(`- swarm_id=${result.swarm_id}`);
-  if (result.run_id) lines.push(`- run_id=${result.run_id}`);
-  if (result.team_id) lines.push(`- team_id=${result.team_id}`);
-  if (result.next_step) lines.push(`- next_step=${result.next_step}`);
-  if (result.next_workflow_id) lines.push(`- next_workflow_id=${result.next_workflow_id}`);
-  if (result.question) lines.push(`- question=${result.question}`);
-  if (result.error) lines.push(`- error=${result.error}`);
-  for (const gap of result.gaps ?? []) lines.push(`- gap=${gap}`);
-  const sections: TextSection[] = [{ title: "Workflow route:", lines }];
+  // Key ids/status first; free text (reason/question/error/gaps) last.
+  const key = [`- workflow_id=${dash(result.workflow_id)} · status=${result.status}`];
+  if (result.preview_id) key.push(`- preview_id=${result.preview_id}`);
+  if (result.swarm_id) key.push(`- swarm_id=${result.swarm_id}`);
+  if (result.run_id) key.push(`- run_id=${result.run_id}`);
+  if (result.team_id) key.push(`- team_id=${result.team_id}`);
+  if (result.next_workflow_id) key.push(`- next_workflow_id=${result.next_workflow_id}`);
+  const sections: TextSection[] = [{ title: "Workflow route:", lines: key }];
   if (result.seats && result.seats.length > 0) {
     sections.push({
       title: "Planned seats:",
@@ -375,6 +378,13 @@ export function formatWorkflowRouteText(result: WorkflowRouteTextInput): TextSec
       }),
     });
   }
+  const details: string[] = [];
+  if (result.reason) details.push(`- reason=${result.reason}`);
+  if (result.next_step) details.push(`- next_step=${result.next_step}`);
+  if (result.question) details.push(`- question=${result.question}`);
+  if (result.error) details.push(`- error=${result.error}`);
+  for (const gap of result.gaps ?? []) details.push(`- gap=${gap}`);
+  if (details.length > 0) sections.push({ title: "Route details:", lines: details });
   return sections;
 }
 
@@ -414,21 +424,19 @@ function reviewStateOf(reviews: DevelopmentReviewText[] | undefined): string {
 }
 
 export function formatDevelopmentPlanText(input: DevelopmentPlanTextInput): TextSection[] {
-  const header: string[] = [
-    `- state=${input.state}${input.title ? ` · ${input.title}` : ""}`,
-  ];
-  if (input.preview_id) header.push(`- preview_id=${input.preview_id}`);
-  if (input.run_id) header.push(`- run_id=${input.run_id}`);
-  if (input.swarm_id) header.push(`- swarm_id=${input.swarm_id}`);
-  if (input.candidate_sha) header.push(`- candidate_sha=${input.candidate_sha}`);
-  header.push(`- verified=${Boolean(input.verified)}`);
-  if (input.error) header.push(`- error=${input.error}`);
-  const sections: TextSection[] = [{ title: "Development plan:", lines: header }];
+  // Key ids/state first; long title/error are single-line truncated and emitted last.
+  const key = [`- state=${input.state}`];
+  if (input.preview_id) key.push(`- preview_id=${input.preview_id}`);
+  if (input.run_id) key.push(`- run_id=${input.run_id}`);
+  if (input.swarm_id) key.push(`- swarm_id=${input.swarm_id}`);
+  if (input.candidate_sha) key.push(`- candidate_sha=${input.candidate_sha}`);
+  key.push(`- verified=${Boolean(input.verified)}`);
+  const sections: TextSection[] = [{ title: "Development plan:", lines: key }];
   if (input.tasks && input.tasks.length > 0) {
     sections.push({
       title: `Tasks (${input.tasks.length}):`,
       lines: input.tasks.map((t) =>
-        `- task_id=${t.id} · ${dash(t.title)} · state=${t.state}${t.sha ? ` · candidate_sha=${t.sha}` : ""} · reviews=${reviewStateOf(t.reviews)}`),
+        `- task_id=${t.id} · state=${t.state}${t.sha ? ` · candidate_sha=${t.sha}` : ""} · reviews=${reviewStateOf(t.reviews)}${t.title ? ` · title=${safeTruncateUtf8(t.title, 160)}` : ""}`),
     });
   }
   if (input.integration_reviews && input.integration_reviews.length > 0) {
@@ -438,6 +446,10 @@ export function formatDevelopmentPlanText(input: DevelopmentPlanTextInput): Text
         `- ${r.staff_id ?? "reviewer"}${r.required ? " (required)" : ""} · state=${r.state}${r.sha ? ` · candidate_sha=${r.sha}` : ""}`),
     });
   }
+  const notes: string[] = [];
+  if (input.title) notes.push(`- title=${safeTruncateUtf8(input.title, 200)}`);
+  if (input.error) notes.push(`- error=${safeTruncateUtf8(input.error, 600)}`);
+  if (notes.length > 0) sections.push({ title: "Notes:", lines: notes });
   return sections;
 }
 
@@ -582,14 +594,15 @@ export function formatScheduleReceiptText(
   const resolvedSnapshot = snapshot ?? receipt.snapshot;
   const header = [`- status=${receipt.status}`];
   if (receipt.swarm_id) header.push(`- swarm_id=${receipt.swarm_id}`);
-  if (receipt.error) header.push(`- error=${receipt.error}`);
   const seats: string[] = [];
   const [primaryWorker, reviewerWorker] = receipt.workers ?? [];
   if (receipt.plan.primary) seats.push(scheduleSeatLine("primary", receipt.plan.primary, workerStateFor(resolvedSnapshot, primaryWorker)));
   if (receipt.plan.reviewer) seats.push(scheduleSeatLine("reviewer", receipt.plan.reviewer, workerStateFor(resolvedSnapshot, reviewerWorker)));
   if (seats.length === 0) seats.push("- seats: (none)");
-  return [
+  const sections: TextSection[] = [
     { title: "Schedule dispatch:", lines: header },
     { title: "Seats:", lines: seats },
   ];
+  if (receipt.error) sections.push({ title: "Dispatch error:", lines: [`- error=${receipt.error}`] });
+  return sections;
 }
