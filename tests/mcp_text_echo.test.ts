@@ -10,7 +10,6 @@ import { PolySwarmEngine } from "../src/core/engine.js";
 import { runGit } from "../src/core/worktree.js";
 import { STAFF_SCHEDULE_SCHEMA } from "../src/core/staff_scheduler.js";
 import { createPolySwarmMcpServer } from "../src/server/mcp.js";
-import { measureMcpPayloadBytes } from "../src/server/mcp_budget.js";
 import {
   MCP_TEXT_SUMMARY_MAX_BYTES,
   buildModelText,
@@ -116,22 +115,52 @@ describe("buildModelText budget and prefix", () => {
     assert.ok(text.includes("- a=1") && text.includes("- b=2"), text);
   });
 
-  it("truncates oversized summaries to the 16 KiB UTF-8 budget with an omission marker", () => {
-    const lines: string[] = [];
+  it("truncates oversized summaries to the 16 KiB serialized budget, keeps leading ids and marks omission", () => {
+    const lines: string[] = ["- staff_id=first-seat · state=working"];
     for (let i = 0; i < 4000; i++) lines.push(`- 中文行 ${i} ${"内容".repeat(20)}`);
     const text = buildModelText("Prefix survives.", [{ title: "Dump:", lines }]);
-    assert.ok(Buffer.byteLength(text, "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES, `bytes=${Buffer.byteLength(text, "utf8")}`);
+    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES, `serialized=${Buffer.byteLength(JSON.stringify(text), "utf8")}`);
     assert.ok(text.startsWith("Prefix survives."), text.slice(0, 80));
-    assert.ok(/omitted \d+ lines|…\[truncated\]/.test(text), "must mark omission explicitly");
+    assert.ok(text.includes("staff_id=first-seat"), "leading seat id must be kept");
+    assert.ok(/omitted \d+ line/.test(text), "must mark omission explicitly");
   });
 
-  it("keeps the combined payload within the shared 28 KiB MCP budget when structuredContent is large", () => {
-    const structuredContent = { blob: "x".repeat(20 * 1024) };
+  it("decouples the text budget from structuredContent (a large structured payload never drops seats)", () => {
+    const structuredContent = { blob: "x".repeat(40 * 1024), keep: "unchanged" };
+    const before = JSON.stringify(structuredContent);
+    const text = buildModelText("Prefix.", [{ title: "Seats:", lines: ["- staff_id=st-author · state=working"] }], { structuredContent });
+    assert.equal(JSON.stringify(structuredContent), before, "structuredContent contract must not be mutated");
+    assert.ok(text.includes("staff_id=st-author"), text);
+    assert.ok(text.includes("state=working"), text);
+    assert.ok(!text.includes("omitted"), "small complete text must not be truncated because structuredContent is large");
+    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
+  });
+
+  it("keeps every seat when the complete text fits near the 16 KiB ceiling", () => {
+    const serialized = (value: string) => Buffer.byteLength(JSON.stringify(value), "utf8");
     const lines: string[] = [];
-    for (let i = 0; i < 2000; i++) lines.push(`- line ${i} ${"y".repeat(40)}`);
-    const text = buildModelText("Prefix.", [{ lines }], { structuredContent });
-    assert.ok(measureMcpPayloadBytes(text, structuredContent) <= 28 * 1024, "combined payload must fit 28 KiB");
-    assert.ok(Buffer.byteLength(text, "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    let i = 0;
+    while (true) {
+      const next = `- staff_id=seat-${i} · state=working`;
+      const full = `Prefix.\n${[...lines, next].join("\n")}`;
+      if (serialized(full) > MCP_TEXT_SUMMARY_MAX_BYTES) break;
+      lines.push(next);
+      i++;
+    }
+    assert.ok(i > 50, "test must build a near-ceiling list");
+    const text = buildModelText("Prefix.", [{ lines }]);
+    assert.equal(text, `Prefix.\n${lines.join("\n")}`, "complete text at the ceiling must be returned verbatim");
+    assert.ok(!/omitted/.test(text));
+    for (let k = 0; k < i; k++) assert.ok(text.includes(`staff_id=seat-${k}`), `seat-${k} dropped`);
+  });
+
+  it("shortens an over-long prefix so key ids and a truncation marker still fit", () => {
+    const base = "前缀".repeat(4000);
+    assert.ok(Buffer.byteLength(JSON.stringify(base), "utf8") > MCP_TEXT_SUMMARY_MAX_BYTES);
+    const text = buildModelText(base, [{ title: "Seats:", lines: ["- staff_id=st-author · state=working", "- staff_id=st-second"] }]);
+    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES, `serialized=${Buffer.byteLength(JSON.stringify(text), "utf8")}`);
+    assert.ok(text.includes("staff_id=st-author"), text.slice(-200));
+    assert.ok(/omitted \d+ line|prefix truncated/.test(text), "must disclose prefix/line truncation");
   });
 
   it("counts JSON escaping toward the 16 KiB serialized text budget and keeps key IDs", () => {
@@ -139,24 +168,16 @@ describe("buildModelText budget and prefix", () => {
     const text = buildModelText("Prefix.", [{ lines: ["- staff_id=st-author", backslashLine] }]);
     assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES, `serialized=${Buffer.byteLength(JSON.stringify(text), "utf8")}`);
     assert.ok(text.includes("staff_id=st-author"), "high-priority ID line must survive");
-    assert.ok(/omitted \d+ line|structured payload alone exceeds/.test(text), "escaping overflow must be disclosed");
+    assert.ok(/omitted \d+ line/.test(text), "escaping overflow must be disclosed");
   });
 
-  it("discloses when structuredContent alone exceeds the 28 KiB budget without mutating it", () => {
-    const structuredContent = { blob: "x".repeat(30 * 1024), keep: "unchanged" };
-    const before = JSON.stringify(structuredContent);
-    const text = buildModelText("Prefix survives.", [{ title: "Seats:", lines: ["- staff_id=st-author"] }], { structuredContent });
-    assert.equal(JSON.stringify(structuredContent), before, "structuredContent contract must not be mutated");
-    assert.ok(text.includes("structured payload alone exceeds"), `explicit overflow marker missing: ${text.slice(-160)}`);
+  it("truncates multibyte UTF-8 without splitting code points", () => {
+    const lines = Array.from({ length: 3000 }, (_, i) => `- staff_id=席-${i} · 状态=运行中 · 说明=${"多字节".repeat(10)}`);
+    const text = buildModelText("前缀", [{ lines }]);
     assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
-  });
-
-  it("still discloses omission when only marker space remains under 28 KiB", () => {
-    // ~28.5 KiB of structuredContent leaves less than the reserved marker room.
-    const structuredContent = { blob: "x".repeat(28500) };
-    const text = buildModelText("Prefix.", [{ title: "Seats:", lines: ["- staff_id=st-author"] }], { structuredContent });
-    assert.ok(/omitted \d+ line|structured payload alone exceeds/.test(text), `explicit omission marker missing: ${text.slice(-160)}`);
-    assert.ok(Buffer.byteLength(JSON.stringify(text), "utf8") <= MCP_TEXT_SUMMARY_MAX_BYTES);
+    assert.equal(JSON.parse(JSON.stringify(text)), text, "no lone surrogates");
+    assert.ok(text.includes("staff_id=席-0"), "leading multibyte id must be kept");
+    assert.ok(/omitted \d+ line/.test(text));
   });
 });
 
@@ -435,6 +456,23 @@ describe("MCP tool content[0].text exposes core fields end-to-end", () => {
       assert.ok(attachText.includes("member_count="), attachText);
       // The structuredContent contract is preserved as-is (handoff_context still present).
       assert.ok(Object.prototype.hasOwnProperty.call(attach.structuredContent ?? {}, "handoff_context"));
+
+      // Reopen must also avoid copying raw blackboard text into the first block.
+      const reopen = await callTool(h, "poly_swarm", {
+        action: "reopen", team_id: h.teamId, swarm_id: h.swarmId, conversation_id: "chat-reopen",
+      });
+      const reopenText = reopen.content[0]?.text ?? "";
+      assert.ok(!reopenText.includes("SECRET-TOKEN"), `reopen leaked raw handoff: ${reopenText}`);
+      assert.ok(reopenText.includes(`swarm_id=${h.swarmId}`), reopenText);
+
+      // New wave returns team + swarm; board secrets must not surface in text.
+      const newWave = await callTool(h, "poly_swarm", {
+        action: "new_wave", team_id: h.teamId, title: "Echo Wave 2", conversation_id: "chat-wave-2",
+      });
+      const newWaveText = newWave.content[0]?.text ?? "";
+      assert.ok(!newWaveText.includes("SECRET-TOKEN"), `new_wave leaked raw handoff: ${newWaveText}`);
+      assert.ok(newWaveText.includes(`team_id=${h.teamId}`), newWaveText);
+      assert.ok(newWaveText.includes("swarm_id="), newWaveText);
     } finally {
       h.db.close();
     }

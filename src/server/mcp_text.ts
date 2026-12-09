@@ -10,17 +10,17 @@
 //   fields are projected (ids, names, roles, backends, models, statuses).
 // - Never emit UI action tokens, secret values, profile/env paths, approvals,
 //   takeovers, raw materials, or full snapshots.
-// - The appended summary is capped at MCP_TEXT_SUMMARY_MAX_BYTES (16 KiB) and,
-//   when structuredContent is also returned, the combined payload stays within
-//   the shared 28 KiB MCP result budget.
-// - Oversized output is truncated line-by-line with an explicit omission marker;
-//   the leading compatibility prefix is preserved verbatim.
+// - The appended summary is bounded only by the serialized UTF-8 size of
+//   `content[0].text` itself (MCP_TEXT_SUMMARY_MAX_BYTES = 16 KiB). It is NOT
+//   coupled to `structuredContent` or the 28 KiB board-result budget: the
+//   structured contract is returned unchanged and the text block never trades
+//   a seat/id away to leave room for bytes the host already receives elsewhere.
+// - Oversized output is truncated line-by-line in priority order with an
+//   explicit omission marker; the leading compatibility prefix is preserved
+//   verbatim unless it alone is too long, in which case it is shortened so the
+//   key ids and marker still fit.
 
-import {
-  DEFAULT_MCP_RESULT_MAX_BYTES,
-  measureMcpPayloadBytes,
-  safeTruncateUtf8,
-} from "./mcp_budget.js";
+import { safeTruncateUtf8 } from "./mcp_budget.js";
 
 export const MCP_TEXT_SUMMARY_MAX_BYTES = 16 * 1024;
 
@@ -35,11 +35,6 @@ const OPTION_COUNT = 3;
 function serializedTextBytes(text: string): number {
   return Buffer.byteLength(JSON.stringify(text), "utf8");
 }
-
-/** Byte budget reserved so an explicit omission marker can always be appended. */
-const OMISSION_MARKER_RESERVE = 200;
-const STRUCTURED_OVERFLOW_MARKER =
-  "\n…[structured payload alone exceeds the 28 KiB MCP budget; keeping key identifiers only. Open the workbench for the full view]";
 
 const omissionMarker = (n: number): string =>
   `\n…[text summary omitted ${n} line${n === 1 ? "" : "s"}; narrow the request or open the workbench for the full view]`;
@@ -68,17 +63,22 @@ function clampSerializedText(text: string, maxBytes: number, suffix = "\n…[tru
  * Append a whitelisted, byte-bounded text summary to an existing compatibility
  * prefix.
  *
- * Budget is measured on the serialized (JSON-escaped) payload, not raw code
- * points: escaping backslashes/quotes doubles their wire size. The summary is
- * capped at `maxBytes` (16 KiB) of serialized text and, when structuredContent
- * is also returned, the combined payload stays within the shared 28 KiB MCP
- * result budget whenever the structuredContent itself leaves room for it.
+ * Per the architecture ruling, the ONLY budget enforced here is the serialized
+ * (JSON-escaped) UTF-8 size of `content[0].text` (default 16 KiB). This helper
+ * intentionally does not inspect or budget against `structuredContent` or the
+ * 28 KiB board-result cap, so a large structured payload can never cause an id
+ * or seat to be dropped from the text block.
  *
- * When structuredContent alone already consumes the 28 KiB budget, the total
- * cap cannot be met without mutating that contract, which this helper never
- * does. That boundary is handled explicitly: the compatibility prefix plus a
- * visible structured-overflow marker is returned instead of silently emitting
- * an over-budget result with no disclosure.
+ * `opts.structuredContent` is accepted only for call-site compatibility and is
+ * deliberately ignored for budgeting.
+ *
+ * Ordering:
+ * 1. Fast path: if the complete text (prefix + every line) fits, return it
+ *    verbatim — no seat is ever dropped when there is room.
+ * 2. Over budget: keep the longest priority prefix that still leaves room for an
+ *    exact omission marker (blocks are emitted in priority order, ids/seats first).
+ * 3. If the prefix alone is too long to leave room for ids and the marker, shorten
+ *    the prefix and retry so key ids + the marker still fit.
  */
 export function buildModelText(
   baseText: string,
@@ -86,23 +86,6 @@ export function buildModelText(
   opts: { maxBytes?: number; structuredContent?: Record<string, unknown> } = {},
 ): string {
   const maxBytes = opts.maxBytes ?? MCP_TEXT_SUMMARY_MAX_BYTES;
-  const structured = opts.structuredContent;
-  const structuredAloneOverBudget =
-    Boolean(structured) && measureMcpPayloadBytes("", structured) > DEFAULT_MCP_RESULT_MAX_BYTES;
-  const combinedFits = (text: string): boolean =>
-    !structured || measureMcpPayloadBytes(text, structured) <= DEFAULT_MCP_RESULT_MAX_BYTES;
-  const reserve = "x".repeat(OMISSION_MARKER_RESERVE);
-  const fits = (text: string): boolean => {
-    if (serializedTextBytes(text) > maxBytes) return false;
-    if (!structured) return true;
-    // structuredContent alone already consumes the combined cap: the cap is
-    // unattainable without mutating that contract. Keep key identifiers within
-    // the serialized text budget and disclose the boundary explicitly below.
-    if (structuredAloneOverBudget) return serializedTextBytes(`${text}${reserve}`) <= maxBytes;
-    // Keep room for the omission marker in the combined budget.
-    return combinedFits(`${text}${reserve}`);
-  };
-
   const base = baseText.trimEnd();
   const blocks: string[] = [];
   for (const section of sections) {
@@ -110,61 +93,53 @@ export function buildModelText(
     for (const line of section.lines) blocks.push(line);
   }
 
-  const kept: string[] = [];
-  let omitted = 0;
-  for (let i = 0; i < blocks.length; i++) {
-    const candidate = kept.length > 0 ? `${kept.join("\n")}\n${blocks[i]!}` : blocks[i]!;
-    const text = base ? `${base}\n${candidate}` : candidate;
-    if (!fits(text)) {
-      omitted = blocks.length - i;
-      break;
-    }
-    kept.push(blocks[i]!);
-  }
-
-  const renderKept = (): string => {
+  const assemble = (prefix: string, kept: string[], omitted: number): string => {
     const body = kept.join("\n");
-    return base && body ? `${base}\n${body}` : base || body;
+    const core = prefix && body ? `${prefix}\n${body}` : prefix || body;
+    return omitted > 0 ? `${core}${omissionMarker(omitted)}` : core;
   };
 
-  if (structuredAloneOverBudget && blocks.length > 0) {
-    // StructuredContent is preserved; show the key identifiers we kept plus an
-    // explicit boundary marker instead of silently exceeding the combined cap.
-    return clampSerializedText(`${renderKept()}${STRUCTURED_OVERFLOW_MARKER}`, maxBytes);
-  }
+  // 1) Fast path: complete text fits — keep every line and id.
+  const full = assemble(base, blocks, 0);
+  if (serializedTextBytes(full) <= maxBytes) return full;
 
-  let text = renderKept();
-  if (omitted > 0) {
-    let count = omitted;
-    let settled = false;
-    while (!settled) {
-      const candidate = `${text}${omissionMarker(count)}`;
-      if (serializedTextBytes(candidate) <= maxBytes && combinedFits(candidate)) {
-        text = candidate;
-        settled = true;
-        break;
-      }
-      if (kept.length > 0) {
-        kept.pop();
-        count += 1;
-        text = renderKept();
-        continue;
-      }
-      // No content lines left: try the marker without the base prefix.
-      const markerOnly = omissionMarker(count);
-      if (serializedTextBytes(markerOnly) <= maxBytes && combinedFits(markerOnly)) {
-        text = markerOnly;
-        settled = true;
-        break;
-      }
-      // Last resort: keep the explicit marker (never go silent) and clamp text.
-      text = clampSerializedText(`${text}${omissionMarker(count)}`, maxBytes);
-      settled = true;
+  // 2) Over budget: longest priority prefix that still fits an exact marker.
+  const fitForPrefix = (prefix: string): string | null => {
+    if (blocks.length === 0) {
+      return serializedTextBytes(prefix) <= maxBytes ? prefix : null;
     }
-  } else {
-    text = clampSerializedText(text, maxBytes);
-  }
-  return text;
+    let best: string | null = null;
+    const markerOnly = assemble(prefix, [], blocks.length);
+    if (serializedTextBytes(markerOnly) <= maxBytes) best = markerOnly;
+    const kept: string[] = [];
+    for (let i = 0; i < blocks.length; i++) {
+      kept.push(blocks[i]!);
+      const candidate = assemble(prefix, kept, blocks.length - kept.length);
+      if (serializedTextBytes(candidate) <= maxBytes) {
+        best = candidate;
+      } else {
+        break;
+      }
+    }
+    return best;
+  };
+
+  const direct = fitForPrefix(base);
+  if (direct !== null) return direct;
+
+  // 3) Prefix alone is too long: shorten it so key ids + the marker can fit.
+  if (blocks.length === 0) return clampSerializedText(base, maxBytes);
+  const trimmedBase = clampSerializedText(
+    base,
+    Math.max(0, Math.floor(maxBytes / 2)),
+    "\n…[prefix truncated to keep key ids]",
+  );
+  const withTrimmedBase = fitForPrefix(trimmedBase);
+  if (withTrimmedBase !== null) return withTrimmedBase;
+
+  // Absolute fallback: still disclose omission within the text budget.
+  const markerOnly = omissionMarker(blocks.length);
+  return serializedTextBytes(markerOnly) <= maxBytes ? markerOnly : clampSerializedText(markerOnly, maxBytes, "");
 }
 
 const dash = (value: string | number | boolean | null | undefined, fallback = "none"): string =>
