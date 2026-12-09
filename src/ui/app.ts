@@ -7456,6 +7456,16 @@ export function disposeEmbeddedWorkbench(): void {
   candidateRequest += 1;
   state.snapshot = null;
   state.lastRenderDigest = "";
+  state.selectedSwarmId = null;
+  state.selectedTeamId = null;
+  state.historySwarmId = null;
+  state.historyTeamId = null;
+  state.conversationId = null;
+  state.repoRoot = null;
+  state.canSendMessage = false;
+  state.globalOverride = false;
+  state.historyBrowsingMode = false;
+  state.historyDrawerOpen = false;
   resetWorkerSelection();
   resetDetailSyncState();
 }
@@ -7498,7 +7508,7 @@ export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<v
   }
 }
 
-export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void> {
+export async function startDashboard(embedded?: EmbeddedWorkbench, injectedMcpApp?: App | null): Promise<void> {
   if (embedded) dashboardRootId = embedded.rootId;
   // Dispose any prior scheduler instance and rebuild a fresh active one so re-entry after
   // disposeEmbeddedWorkbench() restores full refresh + periodic polling.
@@ -7510,7 +7520,7 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
   applyPreferences();
   if (!visibilityListener) {
     visibilityListener = () => {
-      if (workbenchDisposed) return;
+      if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
       const hidden = isWorkbenchHidden();
       if (hidden) cleanupGraphObservers();
       pollScheduler.setHidden(hidden);
@@ -7573,8 +7583,8 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     };
     reducedMotionMedia.addEventListener("change", reducedMotionMediaListener);
   }
-  const browser = embedded ? null : readBrowserWorkbench();
-  isMcpMode = browser?.isMcp ?? true;
+  const browser = embedded || injectedMcpApp ? null : readBrowserWorkbench();
+  isMcpMode = embedded || injectedMcpApp ? true : (browser?.isMcp ?? true);
   if (browser && !browser.isMcp) {
     const query = new URLSearchParams(window.location.search);
     applySessionHints(Object.fromEntries(query));
@@ -7592,9 +7602,12 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     state.selectedSwarmId = embedded.swarmId;
     state.surfaceMode = "workbench";
   } else if (isMcpMode) {
-    const app = new App({ name: "Poly Swarm", version: "0.6.0" });
+    const app = injectedMcpApp ?? new App({ name: "Poly Swarm", version: "0.6.0" });
     mcpApp = app;
+    const isCurrentMcpSession = (): boolean =>
+      !workbenchDisposed && sessionEpoch === workbenchEpoch && mcpApp === app;
     const consumeResult = (snap: DashboardSnapshot) => {
+      if (!isCurrentMcpSession()) return;
       if (snap.active_conversation_id && state.conversationId && snap.active_conversation_id !== state.conversationId) return;
       if (state.historyBrowsingMode && !snap.swarm) return;
       pollScheduler.bumpEpoch();
@@ -7634,6 +7647,7 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     };
     let pending: DashboardSnapshot | null = null;
     app.ontoolinput = ({ arguments: args }) => {
+      if (!isCurrentMcpSession()) return;
       applySessionHints(args);
       if (!args) return;
       let epochBumped = false;
@@ -7678,22 +7692,27 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     };
 
     app.ontoolresult = (result) => {
+      if (!isCurrentMcpSession()) return;
       const snap = extractStructured<DashboardSnapshot>(result);
       if (!connected) {
         if (snap && Array.isArray(snap.backends)) pending = snap;
         return;
       }
       if (snap && Array.isArray(snap.backends) && !isWorkbenchHidden()) consumeResult(snap);
-      void pollScheduler.trigger({ fromPoll: false, skipNoopRender: true }).catch((err) => showToast(String(err)));
+      void pollScheduler.trigger({ fromPoll: false, skipNoopRender: true }).catch((err) => {
+        if (isCurrentMcpSession()) showToast(String(err));
+      });
     };
 
     app.ontoolcancelled = () => {
+      if (!isCurrentMcpSession()) return;
       if (connected && !isWorkbenchHidden()) {
         pollScheduler.scheduleNext();
       }
     };
 
     app.onhostcontextchanged = (ctx) => {
+      if (!isCurrentMcpSession()) return;
       const previous = state.conversationId;
       const previousRepo = state.repoRoot;
       applySessionHints(ctx);
@@ -7701,16 +7720,20 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
       applyPreferences(hostTheme);
       if (connected && (previous !== state.conversationId || previousRepo !== state.repoRoot)) {
-        void refreshDashboard(false, true).catch((err) => showToast(String(err)));
+        void refreshDashboard(false, true).catch((err) => {
+          if (isCurrentMcpSession()) showToast(String(err));
+        });
       }
     };
 
     app.onteardown = async () => {
+      if (!isCurrentMcpSession()) return {};
       disposeEmbeddedWorkbench();
       return {};
     };
 
     await app.connect();
+    if (!isCurrentMcpSession()) return;
     const ctx = app.getHostContext();
     applySessionHints(ctx);
     hostTheme = ctx?.theme ?? hostTheme;
@@ -7727,6 +7750,7 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
           : "global";
     if (pendingSnap) consumeResult(pendingSnap);
   }
+  if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
   connected = true;
   if (!isWorkbenchHidden()) {
     try {

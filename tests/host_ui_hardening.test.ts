@@ -616,6 +616,141 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       assert.equal(mediaListeners.get("(min-width: 960px)")?.size ?? 0, 0);
       assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size ?? 0, 0);
       assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size ?? 0, 0);
+
+      // Standalone MCP session isolation (WORKBENCH-STALE-MCP-CALLBACK):
+      // Start MCP session A with delayed connect(), queue a pre-connect tool result, dispose A,
+      // then start MCP session B. Delayed connect(), ontoolinput, ontoolresult, onhostcontextchanged,
+      // and onteardown from A must NOT corrupt or tear down B, and B must continue polling.
+      type StandaloneMockApp = {
+        connect: () => Promise<void>;
+        getHostContext: () => Record<string, unknown>;
+        getHostCapabilities: () => Record<string, unknown>;
+        callServerTool: (req: { name: string; arguments?: Record<string, unknown> }) => Promise<unknown>;
+        ontoolinput?: (ev: { arguments?: Record<string, unknown> }) => void;
+        ontoolresult?: (res: unknown) => void;
+        ontoolcancelled?: () => void;
+        onhostcontextchanged?: (ctx: Record<string, unknown>) => void;
+        onteardown?: () => Promise<Record<string, unknown>>;
+      };
+
+      let resolveConnectA!: () => void;
+      const connectAPromise = new Promise<void>((resolve) => { resolveConnectA = resolve; });
+      let appADashboardCalls = 0;
+      let appBDashboardCalls = 0;
+      let appAContextReads = 0;
+
+      const appA: StandaloneMockApp = {
+        connect: () => connectAPromise,
+        getHostContext: () => {
+          appAContextReads += 1;
+          return { theme: "dark", conversationId: "conv-stale-A" };
+        },
+        getHostCapabilities: () => ({ canSendMessage: true }),
+        callServerTool: async ({ name }) => {
+          if (name === "app_preferences") {
+            return { isError: false, content: [], structuredContent: { ui_preferences: { language: "zh-CN", theme: "dark", animatedAvatars: true, showOfficeBanner: true, autoCollapseBannerNarrow: true } } };
+          }
+          appADashboardCalls += 1;
+          return {
+            isError: false,
+            content: [],
+            structuredContent: makeDummySnapshot({
+              surface: "workbench",
+              swarm: { id: "sw-stale-A", title: "Stale A RPC", repo_root: "/tmp/a", base_branch: "main", status: "active", plan_json: null, wave_index: 1, created_at: 1, updated_at: 1 },
+            }),
+          };
+        },
+      };
+
+      const appB: StandaloneMockApp = {
+        connect: async () => {},
+        getHostContext: () => ({ theme: "light", conversationId: "conv-active-B" }),
+        getHostCapabilities: () => ({ canSendMessage: true }),
+        callServerTool: async ({ name }) => {
+          if (name === "app_preferences") {
+            return { isError: false, content: [], structuredContent: { ui_preferences: { language: "zh-CN", theme: "light", animatedAvatars: true, showOfficeBanner: true, autoCollapseBannerNarrow: true } } };
+          }
+          if (name === "app_get_dashboard") {
+            appBDashboardCalls += 1;
+            const title = appBDashboardCalls === 1 ? "MCP Session B Initial" : `MCP Session B Poll ${appBDashboardCalls}`;
+            return {
+              isError: false,
+              content: [],
+              structuredContent: makeDummySnapshot({
+                surface: "workbench",
+                active_conversation_id: "conv-active-B",
+                swarm: { id: "sw-active-B", title, repo_root: "/tmp/b", base_branch: "main", status: "active", plan_json: null, wave_index: 1, created_at: 1, updated_at: 1 },
+              }),
+            };
+          }
+          return { isError: false, content: [], structuredContent: {} };
+        },
+      };
+
+      type InjectedApp = Parameters<typeof startDashboard>[1];
+      const startAPromise = startDashboard(undefined, appA as unknown as InjectedApp);
+      await flushMicrotasks();
+      // Queue a pre-connect snapshot on A while A.connect() is still pending.
+      appA.ontoolresult?.({
+        isError: false,
+        content: [],
+        structuredContent: makeDummySnapshot({
+          surface: "workbench",
+          swarm: { id: "sw-stale-A", title: "Stale A Pending", repo_root: "/tmp/a", base_branch: "main", status: "active", plan_json: null, wave_index: 1, created_at: 1, updated_at: 1 },
+        }),
+      });
+
+      disposeEmbeddedWorkbench();
+
+      // Start session B cleanly while A is disposed and A.connect() still hasn't resolved.
+      await startDashboard(undefined, appB as unknown as InjectedApp);
+      assert.equal(appBDashboardCalls, 1);
+      assert.ok(mockRoot.innerHTML.includes("MCP Session B Initial"));
+      assert.equal(timers.size, 1, "B must have an armed poll timer");
+
+      // Now trigger delayed A.connect() completion, late callbacks, and late teardown:
+      resolveConnectA();
+      await startAPromise;
+      await flushMicrotasks();
+      assert.equal(appAContextReads, 0, "stale connect() continuation must not read A host context");
+      assert.equal(appADashboardCalls, 0, "stale connect() continuation must not poll for A");
+
+      appA.ontoolinput?.({ arguments: { swarm_id: "sw-stale-A", surface: "global" } });
+      appA.ontoolresult?.({
+        isError: false,
+        content: [],
+        structuredContent: makeDummySnapshot({
+          surface: "workbench",
+          swarm: { id: "sw-stale-A", title: "Stale A Late Result", repo_root: "/tmp/a", base_branch: "main", status: "active", plan_json: null, wave_index: 1, created_at: 1, updated_at: 1 },
+        }),
+      });
+      appA.onhostcontextchanged?.({ conversationId: "conv-hijack-A", repoRoot: "/tmp/hijack", theme: "dark" });
+      await appA.onteardown?.();
+      await flushMicrotasks();
+
+      assert.equal(mockRoot.innerHTML.includes("Stale A"), false, "stale A callbacks must never render into B");
+      assert.ok(mockRoot.innerHTML.includes("MCP Session B Initial"));
+      assert.equal(appBDashboardCalls, 1, "stale A host context change must not trigger extra B fetches");
+      assert.equal(timers.size, 1, "stale A onteardown must NOT cancel B's poll timer");
+      assert.equal(docListeners.get("keydown")?.length, 1, "stale A onteardown must NOT remove B's listeners");
+
+      // B continues polling normally after all stale A events fired.
+      await firePollTimer();
+      assert.equal(appBDashboardCalls, 2);
+      assert.ok(mockRoot.innerHTML.includes("MCP Session B Poll 2"));
+
+      // B's own teardown cleanly disposes B.
+      await appB.onteardown?.();
+      assert.equal(timers.size, 0);
+      assert.equal(docListeners.get("visibilitychange")?.length ?? 0, 0);
+      assert.equal(docListeners.get("keydown")?.length ?? 0, 0);
+      assert.equal(docListeners.get("wheel")?.length ?? 0, 0);
+      assert.equal(docListeners.get("touchmove")?.length ?? 0, 0);
+      assert.equal(docListeners.get("scroll")?.length ?? 0, 0);
+      assert.equal(mediaListeners.get("(max-width: 479px)")?.size ?? 0, 0);
+      assert.equal(mediaListeners.get("(min-width: 960px)")?.size ?? 0, 0);
+      assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size ?? 0, 0);
+      assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size ?? 0, 0);
     } finally {
       g.window = saved.window;
       g.document = saved.document;
