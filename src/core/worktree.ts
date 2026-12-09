@@ -1,11 +1,123 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { WorkspaceDiffResult, WorkspaceMode } from "../shared/types.js";
 
 const execFileAsync = promisify(execFile);
+
+const EMPTY_MERGE_LOCK_MAX_AGE_MS = 60_000;
+const MERGE_LOCK_OWNER_FILE = /^owner-[a-f0-9-]{36}\.json$/;
+
+function removeEmptyMergeLock(dir: string): void {
+  try {
+    fs.rmdirSync(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw err;
+  }
+}
+
+function releaseMergeLock(dir: string, ownerFile: string): void {
+  try {
+    fs.unlinkSync(path.join(dir, ownerFile));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  // A competing process may already have published a new, non-empty lock.
+  removeEmptyMergeLock(dir);
+}
+
+function canAcquireMergeLock(dir: string, hostname: string): boolean {
+  try {
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory()) return false;
+    const entries = fs.readdirSync(dir);
+    if (entries.length === 0) {
+      if (Date.now() - stat.mtimeMs < EMPTY_MERGE_LOCK_MAX_AGE_MS) return false;
+      removeEmptyMergeLock(dir);
+      return true;
+    }
+    const ownerFile = entries[0]!;
+    if (entries.length !== 1 || !MERGE_LOCK_OWNER_FILE.test(ownerFile)) return false;
+    const ownerPath = path.join(dir, ownerFile);
+    if (!fs.lstatSync(ownerPath).isFile()) return false;
+    const owner = JSON.parse(fs.readFileSync(ownerPath, "utf8"));
+    // Age alone cannot prove a live merge has stopped. PIDs are only meaningful
+    // within this machine; do not evict an owner on a different machine.
+    if (owner?.hostname !== hostname || !Number.isSafeInteger(owner?.pid) || owner.pid <= 0 ||
+        !Number.isFinite(owner.createdAt)) return false;
+    try {
+      process.kill(owner.pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+        // The owner could have started Git between reading the directory and
+        // observing its exit. Keep the marker and owner together for recovery.
+        const latest = fs.readdirSync(dir);
+        if (latest.length !== 1 || latest[0] !== ownerFile) return false;
+        releaseMergeLock(dir, ownerFile);
+        return true;
+      }
+      if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+    }
+    return false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+    if (err instanceof SyntaxError) return false;
+    throw err;
+  }
+}
+
+function tryAcquireMergeLock(commonDir: string): { markGitMutation: () => void; release: () => void } | null {
+  const dir = path.join(commonDir, "poly-swarm-merge.lock");
+  const hostname = os.hostname();
+  if (!canAcquireMergeLock(dir, hostname)) return null;
+
+  const id = crypto.randomUUID();
+  const staging = `${dir}.${id}`;
+  const ownerFile = `owner-${id}.json`;
+  fs.mkdirSync(staging, { mode: 0o700 });
+  let published = false;
+  try {
+    fs.writeFileSync(path.join(staging, ownerFile), JSON.stringify({
+      pid: process.pid, hostname, createdAt: Date.now(),
+    }), { flag: "wx", mode: 0o600 });
+    try {
+      // Publish the populated directory atomically. A plain mkdir of `dir`
+      // leaves an empty acquisition window that a late stale-lock reaper can
+      // remove. Neither rename nor rmdir can displace a populated live lock.
+      fs.renameSync(staging, dir);
+      published = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST" || code === "ENOTEMPTY") return null;
+      throw err;
+    }
+    // Git may outlive a crashed server. An extra marker makes automatic
+    // recovery fail closed until an operator verifies that Git has stopped.
+    const mutationMarker = path.join(dir, `${ownerFile}.in-progress`);
+    let gitMutationStarted = false;
+    return {
+      markGitMutation: () => {
+        if (gitMutationStarted) return;
+        fs.writeFileSync(mutationMarker, "", { flag: "wx", mode: 0o600 });
+        gitMutationStarted = true;
+      },
+      release: () => {
+        if (gitMutationStarted) fs.unlinkSync(mutationMarker);
+        releaseMergeLock(dir, ownerFile);
+      },
+    };
+  } finally {
+    if (!published) {
+      fs.rmSync(path.join(staging, ownerFile), { force: true });
+      removeEmptyMergeLock(staging);
+    }
+  }
+}
 
 export interface ExecGitResult {
   stdout: string;
@@ -556,11 +668,13 @@ export class WorkspaceManager {
       const excludeFile = path.join(commonDir, "info", "exclude");
       fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
       const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, "utf8") : "";
-      const lines = existing.split(/\r?\n/);
-      if (!lines.some((l) => l.trim() === ".poly-swarm/" || l.trim() === ".poly-swarm")) {
-        const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-        fs.appendFileSync(excludeFile, `${prefix}.poly-swarm/\n`, "utf8");
-      }
+      const rules = [".poly-swarm/worktrees/", ".poly-swarm/clones/"];
+      const managed = new Set([".poly-swarm", ".poly-swarm/", ...rules]);
+      const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+      const lines = existing.replace(/\r?\n$/, "").split(/\r?\n/)
+        .filter((line) => !managed.has(line.trim().replace(/^\//, "")));
+      const updated = [...(existing ? lines : []), ...rules, ""].join(eol);
+      if (updated !== existing) fs.writeFileSync(excludeFile, updated, "utf8");
     } catch (err) {
       console.error("[poly-swarm] failed to update .git/info/exclude:", err);
     }
@@ -600,22 +714,30 @@ export class WorkspaceManager {
       );
     }
 
-    await this.ensurePolySwarmExcluded(repoRoot);
     const swarmShort = swarmId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16);
+    if (!swarmShort || !workerName || workerName === "." || workerName === ".." || path.basename(workerName) !== workerName) {
+      throw new Error("Refusing to prepare workspace: invalid swarm or worker path component");
+    }
+    await this.ensurePolySwarmExcluded(repoRoot);
+    const targetPath = path.join(repoRoot, ".poly-swarm", mode === "share" ? "worktrees" : "clones", swarmShort, workerName);
+    const branchName = `poly-swarm/${swarmShort}/${workerName}`;
+    const assertBoundary = (mustExist: boolean): void => {
+      const result = this.validatePolySwarmBoundary(repoRoot, targetPath, {
+        mustExist, action: "Refusing to prepare workspace",
+      });
+      if (!result.ok) throw new Error(result.reason);
+    };
+    assertBoundary(false);
 
+    if (fs.existsSync(targetPath)) {
+      const valid = await this.isGitRepo(targetPath);
+      assertBoundary(true);
+      if (valid) return { workspacePath: targetPath, worktreeBranch: branchName };
+      fs.rmSync(targetPath, { recursive: true, force: true });
+    }
+
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     if (mode === "share") {
-      const targetPath = path.join(repoRoot, ".poly-swarm", "worktrees", swarmShort, workerName);
-      const branchName = `poly-swarm/${swarmShort}/${workerName}`;
-
-      if (fs.existsSync(targetPath)) {
-        const valid = await this.isGitRepo(targetPath);
-        if (valid) {
-          return { workspacePath: targetPath, worktreeBranch: branchName };
-        }
-        fs.rmSync(targetPath, { recursive: true, force: true });
-      }
-
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       let branchExists = false;
       try {
         await runGit(repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`]);
@@ -633,18 +755,9 @@ export class WorkspaceManager {
     }
 
     // mode === "branch": isolated local clone
-    const clonePath = path.join(repoRoot, ".poly-swarm", "clones", swarmShort, workerName);
-    const branchName = `poly-swarm/${swarmShort}/${workerName}`;
-    if (fs.existsSync(clonePath)) {
-      if (await this.isGitRepo(clonePath)) {
-        return { workspacePath: clonePath, worktreeBranch: branchName };
-      }
-      fs.rmSync(clonePath, { recursive: true, force: true });
-    }
-    fs.mkdirSync(path.dirname(clonePath), { recursive: true });
-    await runGit(repoRoot, ["clone", "--local", repoRoot, clonePath]);
-    await runGit(clonePath, ["checkout", "-b", branchName]);
-    return { workspacePath: clonePath, worktreeBranch: branchName };
+    await runGit(repoRoot, ["clone", "--local", repoRoot, targetPath]);
+    await runGit(targetPath, ["checkout", "-b", branchName]);
+    return { workspacePath: targetPath, worktreeBranch: branchName };
   }
 
   readSnapshotEntry(
@@ -1928,6 +2041,34 @@ export class WorkspaceManager {
     workerWorkspace?: string,
     opts?: { targetBranch?: string | null; expectedSha?: string | null; beforeMerge?: () => void },
   ): Promise<MergeResult> {
+    const commonDir = await this.getGitCommonDir(repoRoot);
+    const lock = tryAcquireMergeLock(commonDir);
+    if (!lock) {
+      return {
+        ok: false, conflicts: [],
+        message: "Repository merge lock is held; a merge may be in progress. For an interrupted merge, verify Git has stopped before clearing the lock.",
+      };
+    }
+    try {
+      return await this.mergeWorkerBranchLocked(repoRoot, commonDir, lock.markGitMutation, branchName, workerWorkspace, opts);
+    } finally {
+      try {
+        lock.release();
+      } catch (err) {
+        // Preserve an already completed merge receipt even if lock cleanup fails.
+        console.error("[poly-swarm] failed to release repository merge lock:", err);
+      }
+    }
+  }
+
+  private async mergeWorkerBranchLocked(
+    repoRoot: string,
+    commonDir: string,
+    markGitMutation: () => void,
+    branchName: string,
+    workerWorkspace?: string,
+    opts?: { targetBranch?: string | null; expectedSha?: string | null; beforeMerge?: () => void },
+  ): Promise<MergeResult> {
     const reject = (message: string): MergeResult => ({ ok: false, conflicts: [], message });
     const checkTargetBranch = async (): Promise<MergeResult | null> => {
       if (opts?.targetBranch == null) return null;
@@ -1970,21 +2111,20 @@ export class WorkspaceManager {
         () => true,
         () => false,
       ))) {
+        markGitMutation();
         await runGit(repoRoot, ["fetch", "--no-tags", workerWorkspace, head]);
       }
       // Merge the exact checked object even if the source ref subsequently moves.
       mergeRef = head;
     } else {
       if (workspaceExists) {
+        markGitMutation();
         await this.commitAllIfDirty(workerWorkspace, `poly-swarm: commit changes on ${branchName}`);
-      }
-      // A branch-mode workspace is a separate clone; fetch its latest branch when needed.
-      const branchKnown = await runGit(repoRoot, ["show-ref", "--verify", "--quiet", branchRef]).then(
-        () => true,
-        () => false,
-      );
-      if (!branchKnown && workspaceExists) {
-        await runGit(repoRoot, ["fetch", workerWorkspace, `${branchRef}:${branchRef}`]);
+        // A clone's branch can advance independently of the local ref. Linked
+        // worktrees already share refs with the target, so only clones fetch.
+        if (await this.getGitCommonDir(workerWorkspace) !== commonDir) {
+          await runGit(repoRoot, ["fetch", "--no-tags", workerWorkspace, `${branchRef}:${branchRef}`]);
+        }
       }
     }
 
@@ -2028,13 +2168,14 @@ export class WorkspaceManager {
       };
     }
 
+    markGitMutation();
     // Synchronous final authorization: no awaits between this check and spawning Git.
     opts?.beforeMerge?.();
     try {
       await runGit(repoRoot, [
         "merge",
         "--no-ff",
-        mergeRef,
+        sourceOid,
         "-m",
         `poly-swarm: merge ${branchName}`,
       ]);
