@@ -839,6 +839,9 @@ export class PolySwarmEngine extends EventEmitter {
       },
       isBackendEnabledInPolicy: (swarmId, worker) => {
         const policy = this.resolvePolicy({ swarmId });
+        // The formal-review scheduler calls this for initial selection and
+        // pending-target promotion, including during startup recovery.
+        if (this.failsFormalReviewSandboxPolicy(policy, worker.backend)) return false;
         const polBackend = policy.backends[worker.backend];
         if (
           polBackend?.enabled === false &&
@@ -1999,6 +2002,11 @@ export class PolySwarmEngine extends EventEmitter {
     return tier === "os_sandbox" ? "OS 级只读沙箱" : "策略级只读（非 OS 沙箱）";
   }
 
+  private failsFormalReviewSandboxPolicy(policy: ResolvedDispatchPolicy, backend: BackendId): boolean {
+    return policy.require_os_sandbox_for_formal_merge === true &&
+      (!this.registry.listIds(true, true).includes(backend) || this.sandboxTierFor(backend) !== "os_sandbox");
+  }
+
   /**
    * Re-reads the currently effective policy and returns the strict OS sandbox
    * rejection for a verifier that may only provide policy-level readonly.
@@ -2008,10 +2016,8 @@ export class PolySwarmEngine extends EventEmitter {
   private strictSandboxLaunchError(swarmId: string, swarm: SwarmRecord, worker: WorkerRecord): string | null {
     if (worker.role !== "verifier") return null;
     const livePolicy = this.resolvePolicy({ swarmId, repoRoot: swarm.repo_root });
-    if (livePolicy.require_os_sandbox_for_formal_merge !== true) return null;
-    const tier = this.sandboxTierFor(worker.backend);
-    if (tier === "os_sandbox") return null;
-    return `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) blocked verifier @${worker.name} before formal review: backend '${worker.backend}' only provides ${this.describeSandboxTier(tier)}. Bind an adapter with hasOsReadonlySandbox.`;
+    if (!this.failsFormalReviewSandboxPolicy(livePolicy, worker.backend)) return null;
+    return `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) blocked verifier @${worker.name} before formal review: backend '${worker.backend}' has no verified OS sandbox. Bind an adapter with hasOsReadonlySandbox.`;
   }
 
   private reviewAuthor(swarmId: string | null | undefined, reviewOf: string): WorkerRecord {
@@ -3603,6 +3609,33 @@ export class PolySwarmEngine extends EventEmitter {
             });
             if (schedRes.wokenVerifier && !wokenNames.includes(schedRes.wokenVerifier)) {
               wokenNames.push(schedRes.wokenVerifier);
+            } else if (
+              !schedRes.wokenVerifier &&
+              !schedRes.queuedPending &&
+              this.resolvePolicy({ swarmId: swarm.id }).require_os_sandbox_for_formal_merge &&
+              !getAuthorReviewSlot(this.db, swarm.id, senderWorker.name)?.active_intent &&
+              !selectEligibleVerifierForAuthor(host, swarm.id, senderWorker, workers, seatMap)
+            ) {
+              const reason = "no_eligible_os_sandbox_reviewer";
+              reviewDispatch.push({ reviewer: "verifier", status: "blocked", reason });
+              if (latestOpen.state === "submitted" && !getFormalReviewBlock(this.db, swarm.id, senderWorker.name)) {
+                setFormalReviewBlock(this.db, {
+                  version: 1,
+                  swarm_id: swarm.id,
+                  author_id: senderWorker.id,
+                  author_name: senderWorker.name,
+                  reviewer_name: "verifier",
+                  deliverable_id: latestOpen.id,
+                  source_oid: oid,
+                  review_epoch: latestOpen.review_epoch,
+                  board_seq: msg.seq,
+                  turn_id: null,
+                  intent_id: null,
+                  had_effective_pass: false,
+                  reason,
+                  recorded_at: Date.now(),
+                });
+              }
             }
           }
         }
@@ -3868,6 +3901,13 @@ export class PolySwarmEngine extends EventEmitter {
           const latestOpen = this.db.getOpenDeliverable(item.author.id);
           if (!latestOpen || latestOpen.state === "draft" || !sameOid(latestOpen.source_oid, item.evalOid)) {
             reviewDispatch.push({ reviewer: item.verifier.name, status: "blocked", reason: "submission_changed_before_dispatch" });
+            continue;
+          }
+          // Explicit requests can queue behind an active intent before the
+          // scheduler selects a seat. Reject an ineligible target before it
+          // can replace an existing pending review.
+          if (this.failsFormalReviewSandboxPolicy(this.resolvePolicy({ swarmId: swarm.id }), item.verifier.backend)) {
+            reviewDispatch.push({ reviewer: item.verifier.name, status: "blocked", reason: "os_sandbox_required" });
             continue;
           }
           const schedRes = scheduleFormalReviewInTx(host, {
@@ -5483,7 +5523,7 @@ export class PolySwarmEngine extends EventEmitter {
     // policy was enabled, queued retries and recovery dispatches must never
     // launch a policy-level readonly reviewer or let it touch review evidence.
     const earlySandboxError = this.strictSandboxLaunchError(swarmId, swarm, worker);
-    if (earlySandboxError) return unavailableReview(earlySandboxError);
+    if (earlySandboxError) return { ...unavailableReview(earlySandboxError), noAutoFallback: true };
     if (scheduled?.phase === "review" && !scheduledRevision && !pinnedReview) {
       return unavailableReview("No current clean Git revision is available for scheduled review.");
     }

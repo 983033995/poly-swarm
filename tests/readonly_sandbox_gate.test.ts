@@ -4,11 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
-import { REAL_BACKEND_IDS } from "../src/core/adapters/registry.js";
+import { AdapterRegistry, REAL_BACKEND_IDS } from "../src/core/adapters/registry.js";
 import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB, STAFF_ROSTER_KV_KEY } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
 import { resolveDispatchPolicy } from "../src/core/policy.js";
+import { getAuthorReviewSlot, getFormalReviewBlock, setAuthorReviewSlot } from "../src/core/review_scheduling.js";
 import { StallWatchdog } from "../src/core/watchdog.js";
 import { runGit, WorkspaceManager } from "../src/core/worktree.js";
 import type { BackendId, StaffRosterMember } from "../src/shared/types.js";
@@ -468,6 +469,241 @@ describe("formal review startup gate for existing seats", () => {
       db.close();
     }
   });
+});
+
+describe("strict OS sandbox policy in formal review scheduling", () => {
+  async function setup(options: { includeOsReviewer?: boolean; holdFirstReview?: Promise<void> } = {}) {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-sandbox-scheduling-");
+    const { config } = makeFakeBackends(dataDir);
+    const registry = new AdapterRegistry();
+    const launches: Array<{ backend: string; sha: string | undefined }> = [];
+    for (const backend of ["grok", "codex"] as const) {
+      registry.get(backend).runTurn = async ({ prompt }) => {
+        const sha = /Review the submitted Git object: ([a-f0-9]{40})\./i.exec(prompt)?.[1];
+        launches.push({ backend, sha });
+        if (backend === "grok") await options.holdFirstReview;
+        const reply = `[review_pass] commit: ${sha}`;
+        return {
+          ok: true, finalReply: reply, outputText: reply, errorKind: "none",
+          durationMs: 1, toolCallsCount: 0, exitCode: 0,
+          usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+        };
+      };
+    }
+    const workspace = new WorkspaceManager();
+    const db = new PolySwarmDB(dataDir);
+    const engine = new PolySwarmEngine({ db, config, registry, workspace });
+    try {
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({ title: "isolated sandbox review", repo_root: repo, base_branch: "main" });
+      const work = await workspace.prepareWorkspace(repo, swarm.id, "dev", "share");
+      const author = db.addWorker({
+        swarm_id: swarm.id, name: "dev", role: "author", capability: "author", backend: "agy",
+        model: "gemini-3.8-flash", workspace_mode: "share", workspace_path: work.workspacePath,
+        worktree_branch: work.worktreeBranch,
+      });
+      addSeat(db, swarm.id, "a-policy", "verifier", "grok", repo, author.name);
+      const addOsReviewer = () => addSeat(db, swarm.id, "z-os", "verifier", "codex", repo, author.name);
+      if (options.includeOsReviewer !== false) addOsReviewer();
+      const requireSandbox = () => engine.updateDispatchPolicy({
+        scope: "session", swarm_id: swarm.id, patch: { require_os_sandbox_for_formal_merge: true },
+      });
+      const submit = async (revision: string, suppressWake = false) => {
+        fs.writeFileSync(path.join(work.workspacePath, "app.ts"), `export const v = "${revision}";\n`);
+        await workspace.commitAllIfDirty(work.workspacePath, revision);
+        const sha = (await runGit(work.workspacePath, ["rev-parse", "HEAD"])).stdout.trim();
+        const result = await engine.postMessage({
+          swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] commit: ${sha}`, suppressWake,
+        });
+        return { sha, ...result };
+      };
+      return { db, engine, dataDir, config, registry, workspace, swarm, author, launches, addOsReviewer, requireSandbox, submit };
+    } catch (err) {
+      engine.shutdown();
+      db.close();
+      throw err;
+    }
+  }
+
+  it("selects the existing OS reviewer for a new isolated delivery ahead of the older policy-level reviewer", async () => {
+    const { db, engine, swarm, author, launches, requireSandbox, submit } = await setup();
+    try {
+      await requireSandbox();
+      const delivery = await submit("mixed seats");
+      assert.deepEqual(delivery.woken, ["z-os"]);
+      await waitForCondition(() => db.getOpenDeliverable(author.id)?.state === "approved");
+      assert.deepEqual(launches, [{ backend: "codex", sha: delivery.sha }]);
+      assert.equal(db.getLatestWorkerTurn(swarm.id, "a-policy"), null);
+      const [review] = db.listDeliverableReviews(db.getOpenDeliverable(author.id)!.id);
+      assert.equal(review?.sandbox_tier, "os_sandbox");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("reports no eligible OS reviewer and allows explicit recovery on a qualified seat without creating a wrong intent", async () => {
+    const { db, engine, swarm, author, launches, addOsReviewer, requireSandbox, submit } =
+      await setup({ includeOsReviewer: false });
+    try {
+      await requireSandbox();
+      const delivery = await submit("only policy-level seat");
+      assert.deepEqual(delivery.woken, []);
+      assert.deepEqual(delivery.review_dispatch?.map(({ status, reason }) => [status, reason]),
+        [["blocked", "no_eligible_os_sandbox_reviewer"]]);
+      const block = getFormalReviewBlock(db, swarm.id, author.name);
+      assert.equal(block?.source_oid, delivery.sha);
+      assert.equal(block?.reason, "no_eligible_os_sandbox_reviewer");
+      assert.equal(getAuthorReviewSlot(db, swarm.id, author.name)?.active_intent ?? null, null);
+      assert.equal(db.getPendingDispatch(swarm.id, "a-policy"), null);
+
+      const reject = await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "[brief] @a-policy review this delivery",
+      });
+      assert.deepEqual(reject.woken, []);
+      assert.deepEqual(reject.review_dispatch, [
+        { reviewer: "a-policy", status: "blocked", reason: "os_sandbox_required" },
+      ]);
+      assert.deepEqual(launches, []);
+
+      addOsReviewer();
+      const retry = await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "[brief] @z-os review this delivery",
+      });
+      assert.deepEqual(retry.woken, ["z-os"]);
+      await waitForCondition(() => db.getOpenDeliverable(author.id)?.state === "approved");
+      assert.deepEqual(launches, [{ backend: "codex", sha: delivery.sha }]);
+      assert.equal(getFormalReviewBlock(db, swarm.id, author.name), null);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("reselects for a queued automatic target after policy tightens and refuses to queue an explicit policy-level request", async () => {
+    let releaseReview!: () => void;
+    const holdFirstReview = new Promise<void>((resolve) => { releaseReview = resolve; });
+    const { db, engine, swarm, author, launches, requireSandbox, submit } = await setup({ holdFirstReview });
+    try {
+      const first = await submit("running under default policy");
+      assert.deepEqual(first.woken, ["a-policy"]);
+      await waitForCondition(() => launches.length === 1);
+      const queued = await submit("queued under default policy");
+      assert.deepEqual(queued.woken, []);
+      assert.equal(getAuthorReviewSlot(db, swarm.id, author.name)?.pending_target?.trigger_seq, queued.message.seq);
+      await requireSandbox();
+
+      const reject = await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "[brief] @a-policy take the queued revision",
+      });
+      assert.deepEqual(reject.review_dispatch, [
+        { reviewer: "a-policy", status: "blocked", reason: "os_sandbox_required" },
+      ]);
+      assert.equal(getAuthorReviewSlot(db, swarm.id, author.name)?.pending_target?.trigger_seq, queued.message.seq);
+      releaseReview();
+      await waitForCondition(() =>
+        db.getOpenDeliverable(author.id)?.state === "approved" &&
+        !getAuthorReviewSlot(db, swarm.id, author.name)?.active_intent);
+      assert.deepEqual(launches, [{ backend: "grok", sha: first.sha }, { backend: "codex", sha: queued.sha }]);
+      assert.equal(getAuthorReviewSlot(db, swarm.id, author.name)?.pending_target, null);
+      assert.equal(db.getPendingDispatch(swarm.id, "a-policy"), null);
+    } finally {
+      releaseReview();
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("settles a pinned turn and assignment if policy tightens during snapshot, then accepts a fresh OS review", async () => {
+    const { db, engine, workspace, swarm, author, launches, requireSandbox, submit } = await setup();
+    const originalSnapshot = workspace.snapshotStatus.bind(workspace);
+    let snapshotEntered = false;
+    let releaseSnapshot!: () => void;
+    const snapshotGate = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+    workspace.snapshotStatus = async (target: string) => {
+      snapshotEntered = true;
+      await snapshotGate;
+      return originalSnapshot(target);
+    };
+    try {
+      const delivery = await submit("pinned snapshot");
+      assert.deepEqual(delivery.woken, ["a-policy"]);
+      await waitForCondition(() => snapshotEntered);
+      const intent = getAuthorReviewSlot(db, swarm.id, author.name)?.active_intent;
+      assert.equal(intent?.source_oid, delivery.sha);
+      assert.ok(intent?.assignment_id && intent.turn_id);
+      await requireSandbox();
+      releaseSnapshot();
+      await waitForCondition(() => !db.getPendingDispatch(swarm.id, "a-policy"));
+
+      const block = getFormalReviewBlock(db, swarm.id, author.name);
+      assert.equal(block?.source_oid, delivery.sha);
+      assert.equal(block?.intent_id, intent.intent_id);
+      assert.equal(block?.turn_id, intent.turn_id);
+      assert.match(block?.reason ?? "", /Strict OS sandbox policy/);
+      const turn = db.getTurn(intent.turn_id);
+      assert.equal(turn?.status, "failed");
+      assert.equal(turn?.error_kind, "config_error");
+      const assignment = db.listSwarmAssignments(swarm.id).find((item) => item.id === intent.assignment_id);
+      assert.equal(assignment?.state, "aborted");
+      assert.equal(assignment?.result_kind, "config_error");
+      assert.equal(getAuthorReviewSlot(db, swarm.id, author.name)?.active_intent, null);
+      assert.deepEqual(launches, []);
+
+      const retry = await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "[brief] @z-os review the same revision",
+      });
+      assert.deepEqual(retry.woken, ["z-os"]);
+      await waitForCondition(() => db.getOpenDeliverable(author.id)?.state === "approved");
+      assert.equal(getFormalReviewBlock(db, swarm.id, author.name), null);
+      assert.deepEqual(launches, [{ backend: "codex", sha: delivery.sha }]);
+    } finally {
+      releaseSnapshot();
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  for (const mode of ["auto", "explicit"] as const) {
+    it(`rechecks a persisted ${mode} pending target when promoting it on restart`, async () => {
+      const fixture = await setup();
+      let { db, engine } = fixture;
+      const { swarm, author, launches } = fixture;
+      try {
+        const submitted = await fixture.submit("persisted pending target", true);
+        const open = db.getOpenDeliverable(author.id)!;
+        engine.shutdown();
+        setAuthorReviewSlot(db, {
+          version: 1, swarm_id: swarm.id, author_id: author.id, author_name: author.name,
+          active_intent: null, updated_at: Date.now(),
+          pending_target: {
+            deliverable_id: open.id, source_oid: submitted.sha, start_oid: open.start_oid, review_epoch: open.review_epoch,
+            trigger_seq: submitted.message.seq, mode, requested_reviewer_name: mode === "explicit" ? "a-policy" : null,
+            updated_at: Date.now(),
+          },
+        });
+        await fixture.requireSandbox();
+        db.close();
+
+        db = new PolySwarmDB(fixture.dataDir);
+        engine = new PolySwarmEngine({ db, config: fixture.config, registry: fixture.registry });
+        assert.equal(getAuthorReviewSlot(db, swarm.id, author.name)?.pending_target, null);
+        assert.equal(db.getPendingDispatch(swarm.id, "a-policy"), null);
+        if (mode === "auto") {
+          await waitForCondition(() => db.getOpenDeliverable(author.id)?.state === "approved");
+          assert.deepEqual(launches, [{ backend: "codex", sha: submitted.sha }]);
+        } else {
+          assert.equal(getAuthorReviewSlot(db, swarm.id, author.name)?.active_intent, null);
+          assert.equal(getFormalReviewBlock(db, swarm.id, author.name)?.reason, "startup_pending_review_schedule_failed");
+          assert.deepEqual(launches, []);
+        }
+      } finally {
+        engine.shutdown();
+        db.close();
+      }
+    });
+  }
 });
 
 describe("active wave discovery and talent write-lock avoidance", () => {
