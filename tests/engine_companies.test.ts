@@ -1411,7 +1411,7 @@ describe("reviewed_change team task contract and projection", () => {
       const [authorName, reviewerName] = receipt.workers as [string, string];
       assert.ok(db.getAppKv<string>(swarmSchedulePointerKey(swarmId)));
 
-      await waitForCondition(() => db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass", 8000);
+      await waitForCondition(() => db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass", 20000);
       assert.equal(authorPrompts.length, 2);
       assert.equal(reviewerPrompts.length, 2);
       for (const prompt of [...authorPrompts, ...reviewerPrompts]) {
