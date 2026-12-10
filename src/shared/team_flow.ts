@@ -540,6 +540,9 @@ function hostFromHint(hint: string): { host: HostClientKind; vendor_family: stri
   if (s === "antigravity" || s === "agy" || s.includes("antigravity")) {
     return { host: "antigravity", vendor_family: "google" };
   }
+  if (s === "gemini-app" || s === "gemini" || s.includes("gemini")) {
+    return { host: "gemini-app", vendor_family: "google" };
+  }
   if (s === "codex" || s.includes("codex") || s.includes("openai")) {
     return { host: "codex", vendor_family: "openai" };
   }
@@ -578,6 +581,9 @@ export function detectHostContext(opts?: {
   const normalizedDir = (opts?.dataDir ?? "").replace(/\\/g, "/").toLowerCase();
   if (normalizedDir.includes(".gemini/antigravity") || normalizedDir.includes("/antigravity")) {
     return { host: "antigravity", vendor_family: "google", client_name: clientName };
+  }
+  if (normalizedDir.includes("/gemini-app") || normalizedDir.includes("/.poly-swarm/gemini")) {
+    return { host: "gemini-app", vendor_family: "google", client_name: clientName };
   }
   if (normalizedDir.includes("/.codex") || normalizedDir.includes("/codex/")) {
     return { host: "codex", vendor_family: "openai", client_name: clientName };

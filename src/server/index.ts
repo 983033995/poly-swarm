@@ -11,8 +11,8 @@ import { startDashboardHttpServer } from "./http.js";
 import { createPolySwarmMcpServer } from "./mcp.js";
 import { bridgeCodexMcp, listenForCodexMcp } from "./codex_socket.js";
 
-export type McpHost = "antigravity" | "codex" | "workbuddy" | "generic";
-const VALID_MCP_HOSTS = new Set<McpHost>(["antigravity", "codex", "workbuddy", "generic"]);
+export type McpHost = "antigravity" | "gemini-app" | "codex" | "workbuddy" | "generic";
+const VALID_MCP_HOSTS = new Set<McpHost>(["antigravity", "gemini-app", "codex", "workbuddy", "generic"]);
 
 export function resolveMcpHost(explicitHost: McpHost | undefined, mcpSocket?: string): McpHost {
   if (explicitHost) return explicitHost;
@@ -57,13 +57,13 @@ export function parseCliFlags(argv: string[]): {
     } else if (arg === "--host") {
       const value = argv[++i];
       if (!value || !VALID_MCP_HOSTS.has(value as McpHost)) {
-        throw new Error("--host must be one of: antigravity, codex, workbuddy, generic");
+        throw new Error("--host must be one of: antigravity, gemini-app, codex, workbuddy, generic");
       }
       explicitHost = value as McpHost;
     } else if (arg.startsWith("--host=")) {
       const value = arg.slice("--host=".length);
       if (!VALID_MCP_HOSTS.has(value as McpHost)) {
-        throw new Error("--host must be one of: antigravity, codex, workbuddy, generic");
+        throw new Error("--host must be one of: antigravity, gemini-app, codex, workbuddy, generic");
       }
       explicitHost = value as McpHost;
     } else if (arg === "--http-port" && argv[i + 1]) {
@@ -102,6 +102,9 @@ async function main(): Promise<void> {
     return;
   }
   if (flags.mcpSocket) process.umask(0o077);
+  if (flags.host !== "generic" && !process.env.POLY_SWARM_HOST) {
+    process.env.POLY_SWARM_HOST = flags.host;
+  }
   const config = loadPolySwarmConfig(flags.configPath);
   const home = os.homedir();
   const codexHome = process.env.CODEX_HOME || path.join(home, ".codex");
@@ -110,9 +113,10 @@ async function main(): Promise<void> {
     legacyFiles: [
       path.join(codexHome, "poly-swarm", "data", "poly-swarm.db"),
       path.join(home, ".gemini", "antigravity", "plugin_data", "poly-swarm", "poly-swarm.db"),
-      // WorkBuddy 宿主独立 data-dir 里的花名册也纳入导入，避免三端名单不一致。
+      // WorkBuddy 与 Gemini App 宿主独立 data-dir 里的花名册也纳入导入，保证多端名册一致。
       // openSharedTalent 内部对路径去重，且 staff_roster 只在初次导入时合并（见 db.ts）。
       path.join(home, ".poly-swarm", "workbuddy", "data", "poly-swarm.db"),
+      path.join(home, ".poly-swarm", "gemini-app", "data", "poly-swarm.db"),
     ],
   } : undefined);
   const engine = new PolySwarmEngine({ db, config });

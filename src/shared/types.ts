@@ -1338,7 +1338,7 @@ export interface TeamFlowProfile {
   updated_at: number;
 }
 
-export type HostClientKind = "antigravity" | "codex" | "workbuddy" | "cursor" | "claude-code" | "http" | "unknown";
+export type HostClientKind = "antigravity" | "gemini-app" | "codex" | "workbuddy" | "cursor" | "claude-code" | "http" | "unknown";
 
 export interface HostContext {
   host: HostClientKind;

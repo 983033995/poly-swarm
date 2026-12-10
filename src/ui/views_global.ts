@@ -1250,6 +1250,8 @@ function hostDisplayLabel(host: HostContext["host"]): string {
   switch (host) {
     case "antigravity":
       return "Antigravity";
+    case "gemini-app":
+      return "Gemini App";
     case "codex":
       return "Codex";
     case "workbuddy":
