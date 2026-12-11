@@ -28,7 +28,7 @@ describe("fixed commit review evidence", () => {
     assert.equal(rootEvidence.targetOid, rootOid);
     assert.equal(rootEvidence.baseOid, null);
     assert.equal(rootEvidence.baseLabel, "the empty tree (root commit)");
-    assert.match(rootEvidence.patch, /\+export const root = true/);
+    assert.ok(rootEvidence.patch.endsWith("+export const root = true;\n"), "preserve exact patch bytes including its ending");
 
     fs.writeFileSync(path.join(repo, "root.ts"), "export const root = false;\n");
     await runGit(repo, ["add", "root.ts"]);

@@ -18,20 +18,20 @@ export async function readFixedCommitReviewDiff(
   if (!FULL_COMMIT_OID.test(targetOid) || (requestedBaseOid != null && !FULL_COMMIT_OID.test(requestedBaseOid))) {
     throw new Error("Formal review requires full immutable commit IDs.");
   }
-  const git = async (args: string[]) => (await runGit(repo, ["--no-replace-objects", ...args])).stdout.trimEnd();
-  const targetType = await git(["cat-file", "-t", targetOid]);
+  const git = async (args: string[]) => (await runGit(repo, ["--no-replace-objects", ...args])).stdout;
+  const targetType = (await git(["cat-file", "-t", targetOid])).trim();
   if (targetType !== "commit") throw new Error("Formal review target is not a commit object.");
 
-  const parentLine = (await git(["rev-list", "--parents", "-n", "1", targetOid])).trim().split(/\s+/);
-  if (!parentLine[0] || parentLine[0].toLowerCase() !== targetOid.toLowerCase() ||
-      parentLine.slice(1).some((parent) => !FULL_COMMIT_OID.test(parent))) {
-    throw new Error("Formal review target commit identity or parent list could not be verified.");
-  }
+  // A shallow boundary can hide a real parent from rev-list; inspect the stored
+  // commit header so a missing parent cannot be presented as an empty-tree review.
+  const rawHeader = (await git(["cat-file", "commit", targetOid])).split("\n\n", 1)[0]!;
+  const parents = rawHeader.split("\n").filter(line => line.startsWith("parent ")).map(line => line.slice(7));
+  if (parents.some(parent => !FULL_COMMIT_OID.test(parent))) throw new Error("Invalid commit parent.");
 
   let baseOid: string | null;
   let baseLabel: string;
   if (requestedBaseOid) {
-    const baseType = await git(["cat-file", "-t", requestedBaseOid]);
+    const baseType = (await git(["cat-file", "-t", requestedBaseOid])).trim();
     if (baseType !== "commit") throw new Error("Formal review base is not a commit object.");
     try {
       await git(["merge-base", "--is-ancestor", requestedBaseOid, targetOid]);
@@ -43,8 +43,8 @@ export async function readFixedCommitReviewDiff(
     }
     baseOid = requestedBaseOid.toLowerCase();
     baseLabel = baseOid;
-  } else if (parentLine.length > 1) {
-    baseOid = parentLine[1]!.toLowerCase();
+  } else if (parents.length) {
+    baseOid = parents[0]!.toLowerCase();
     baseLabel = baseOid;
   } else {
     baseOid = null;
