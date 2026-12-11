@@ -7381,6 +7381,24 @@ export class PolySwarmEngine extends EventEmitter {
         this.db.updateWorkerState(swarmId, worker.name, "waiting", null);
       }
 
+      const terminalReply = res.finalReply == null ? res.outputText.trim() : res.finalReply.trim();
+      const terminalReplyFirstLine = terminalReply.split(/\r?\n/, 1)[0] ?? "";
+      const terminalLabel = /^[ \t]*(?:@[a-z0-9_-]+(?:[ \t]*[:：][ \t]*|[ \t]+))*\[([a-z][a-z0-9_-]*)\](?:\s|$)/i
+        .exec(terminalReplyFirstLine)?.[1]?.toLowerCase() ?? null;
+      const terminalNonDelivery = terminalLabel !== null && terminalLabel !== "done";
+      const hasTerminalReply = worker.backend === "codex"
+        ? typeof res.finalReply === "string" && Boolean(res.finalReply.trim())
+        : Boolean(terminalReply);
+      let body = (managedDevelopment ? (res.finalReply ?? (mode === "write" ? res.outputText : null)) : res.outputText) || "(no text output)";
+      let tag = inferMessageTag(body);
+      if (terminalLabel !== null) {
+        body = terminalReply;
+        tag = inferMessageTag(terminalReplyFirstLine);
+      } else if (scheduled?.phase === "primary" && mode === "write" && typeof res.finalReply === "string") {
+        // A Codex final reply is distinct from its accumulated transcript; ignore progress tags here.
+        body = terminalReply || "(no text output)";
+        tag = "update";
+      }
       let submittedScheduledRevision = false;
       if (mode === "write" && !managedDevelopment) {
         const isolatedAuthor = isIsolatedWriteSeat(worker);
@@ -7399,7 +7417,7 @@ export class PolySwarmEngine extends EventEmitter {
                 !this.repoContainsHead(swarm, head!)
               );
             })());
-        if (head && headValid && gitOk) {
+        if (head && headValid && gitOk && !terminalNonDelivery && hasTerminalReply) {
           const open = this.db.getOpenDeliverable(worker.id);
           const baseline = open?.source_oid ?? open?.start_oid ?? null;
           const resetToStart = sameOid(open?.start_oid, head) && (scheduled?.phase === "primary" || isolatedAuthor);
@@ -7424,8 +7442,16 @@ export class PolySwarmEngine extends EventEmitter {
         }
       }
 
-      let body = (managedDevelopment ? (res.finalReply ?? (mode === "write" ? res.outputText : null)) : res.outputText) || "(no text output)";
-      let tag = inferMessageTag(body);
+      if (!terminalNonDelivery && terminalLabel === null && scheduled?.phase === "primary" &&
+          mode === "write" && submittedScheduledRevision &&
+          commitRequiredThisTurn && operationProof.satisfied.has("git_commit") &&
+          hasTerminalReply) {
+        // A clean revision submitted in this turn, backed by the required host-verified git proof,
+        // is an unambiguous delivery even when the terminal reply omits [done]. Never infer this
+        // from accumulated progress text, and retain explicit non-delivery labels as such.
+        body = terminalReply;
+        tag = "done";
+      }
       if (!managedDevelopment && !scheduled && mode === "write" && worker.backend === "codex" &&
           isIsolatedWriteSeat(worker) && res.finalReply !== undefined) {
         // The Codex transcript joins progress and reply text. Only the terminal

@@ -400,7 +400,7 @@ describe("automatic Talent Park scheduling", () => {
         await runTestGitAddCommit(input, "notes.txt", "first fixture change", "first-author-commit");
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 2;\n");
         await runTestGitAddCommit(input, "app.ts", "fix test fixture", "second-author-commit");
-        return "Implemented the change and ran fixture checks."; // Runtime uses the submitted revision even without [done].
+        return "Implemented the change and ran fixture checks."; // The host-verified commit should dispatch review without a terminal label.
       } });
       let reviewPrompt = "";
       const reviewer = installFakeAdapter(engine, "grok", { actualModel: "grok-4.7", execute: async (input) => {
@@ -452,6 +452,69 @@ describe("automatic Talent Park scheduling", () => {
       assert.equal((await engine.mergeWorker(swarm.id, writer, { expectedSha: reviewedSha })).ok, true);
     } finally { release(); finishReview(); await engine.shutdown(); db.close(); }
   });
+
+  for (const terminalReply of ["[update] still working", "[blocked] unable to proceed"] as const) {
+    const tag = terminalReply.startsWith("[update]") ? "update" : "blocked";
+    it(`does not publish a committed writer draft or wake the reviewer after terminal [${tag}]`, async () => {
+      const { db, engine } = fixture();
+      try {
+        const repoRoot = await initRepo();
+        roster(db);
+        const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+        const calibrator = createCommitCalibrationExecutor();
+        const author = installFakeAdapter(engine, "codex", {
+          binaryPath: fakeCli,
+          sessionId: calibrator.sessionId,
+          toolCallsCount: 4,
+          actualModel: "gpt-6.2-sol",
+          execute: async (input) => {
+            if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
+            fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 2;\n", "utf8");
+            await runTestGitAddCommit(input, "app.ts", `committed before ${tag}`, `terminal-${tag}`);
+            return terminalReply;
+          },
+        });
+        const reviewer = installFakeAdapter(engine, "grok", {
+          actualModel: "grok-4.7",
+          execute: async () => "[blocked] should remain asleep",
+        });
+        await engine.refreshBackends();
+        const swarm = await engine.createSwarm({ title: `Terminal ${tag} does not deliver`, repo_root: repoRoot });
+        await qualifyTestAuthorCommit(engine, { swarmId: swarm.id, staffId: "senior-writer", workspaceMode: "branch" });
+        const request = STAFF_SCHEDULE_SCHEMA.parse({
+          task: "write",
+          brief: `Make a synthetic change and return ${tag}`,
+          request_id: `terminal-${tag}`,
+          template: "reviewed_change",
+          acceptance: ["A commit may exist before work is complete"],
+          staff: { author: "senior-writer", reviewer: "verifier" },
+          workspace_mode: "branch",
+        });
+        const receipt = await engine.dispatchStaffSchedule(request, { swarmId: swarm.id, repoRoot });
+        assert.equal(receipt.status, "dispatched", JSON.stringify(receipt));
+        const authorName = receipt.workers[0]!;
+        await waitForCondition(() => {
+          const turn = db.getLatestWorkerTurn(swarm.id, authorName);
+          return turn?.status === "completed" && db.getWorker(swarm.id, authorName)?.state !== "working" &&
+            !db.getPendingDispatch(swarm.id, receipt.workers[1]!);
+        });
+        const authorWorker = db.getWorker(swarm.id, authorName)!;
+        assert.equal(author.length, 3, "two calibration turns plus exactly one author turn");
+        assert.equal(reviewer.length, 0);
+        const draftDelivery = db.getOpenDeliverable(authorWorker.id);
+        assert.ok(draftDelivery, "the writable assignment keeps its draft record");
+        assert.equal(draftDelivery.state, "draft");
+        assert.equal(draftDelivery.source_oid, null, "the local commit is not published as a submission before an explicit completion");
+        assert.equal(draftDelivery.submit_seq, null);
+        assert.deepEqual(db.listLatestDeliverableReviews(swarm.id), []);
+        const terminalMessage = db.readBoardTail(swarm.id, 8).find((message) => message.sender === authorName);
+        assert.equal(terminalMessage?.tag, tag);
+      } finally {
+        await engine.shutdown();
+        db.close();
+      }
+    });
+  }
 
   for (const [backend, model, label] of [
     ["agy", "gemini-4-neon-high", "AGY"],

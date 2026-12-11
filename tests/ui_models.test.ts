@@ -7422,20 +7422,43 @@ describe("Poly Swarm UI view models", () => {
     assert.match(html, /交付仍是草稿/);
     assert.match(html, /src\/fix\.ts/);
     assert.match(html, /Git 提交被本机权限拒绝（index\.lock）/);
-    assert.match(html, /未生成交付提交 SHA，正式审校尚未启动/);
+    assert.match(html, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
     assert.match(html, /下一步负责人：协调者/);
     assert.match(html, /不会因这次拒绝自动重试/);
     assert.doesNotMatch(html, /old revision finding|审校未通过 FAIL|review_fail/);
     assert.doesNotMatch(html, /待独立只读审校 PENDING|Strict readonly review PENDING|交付提交 SHA[^<]*a{7}/);
     assert.doesNotMatch(html, /Users\/private|outside\.txt|secret-123|data-action="review-candidates"/);
 
-    const inFlightReviewer = makeWorker({
+    const historicalInFlightReviewer = makeWorker({
       ...oldReviewer,
       state: "working",
-      latest_turn: { ...oldReviewer.latest_turn!, id: "turn-review-current", status: "running", ended_at: null },
+      latest_turn: { ...oldReviewer.latest_turn!, id: "turn-review-old-running", status: "running", ended_at: null },
     });
-    const reviewInFlightHtml = renderDeliverablesPanel({ ...snap, workers: [worker, inFlightReviewer] }, false);
-    assert.doesNotMatch(reviewInFlightHtml, /未生成交付提交 SHA，正式审校尚未启动/);
+    const historicalReviewHtml = renderDeliverablesPanel({ ...snap, workers: [worker, historicalInFlightReviewer] }, false);
+    assert.match(historicalReviewHtml, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
+
+    const currentInFlightReviewer = makeWorker({
+      ...oldReviewer,
+      state: "working",
+      latest_turn: {
+        ...oldReviewer.latest_turn!,
+        id: "turn-review-current",
+        trigger_seq: blocked.seq + 1,
+        status: "running",
+        started_at: blocked.created_at + 1,
+        ended_at: null,
+      },
+    });
+    const reviewInFlightHtml = renderDeliverablesPanel({ ...snap, workers: [worker, currentInFlightReviewer] }, false);
+    assert.doesNotMatch(reviewInFlightHtml, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
+
+    const historicalPendingReviewer = makeWorker({ ...oldReviewer, pending_dispatch_seq: blocked.seq - 1 });
+    const historicalPendingHtml = renderDeliverablesPanel({ ...snap, workers: [worker, historicalPendingReviewer] }, false);
+    assert.match(historicalPendingHtml, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
+
+    const currentPendingReviewer = makeWorker({ ...oldReviewer, pending_dispatch_seq: blocked.seq + 1 });
+    const currentPendingHtml = renderDeliverablesPanel({ ...snap, workers: [worker, currentPendingReviewer] }, false);
+    assert.doesNotMatch(currentPendingHtml, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
   });
 
   it("does not project an old blocked message onto a newer author turn", () => {

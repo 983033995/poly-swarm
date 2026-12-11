@@ -539,7 +539,7 @@ function renderUnsubmittedBlockedDraft(
   return `<div class="deliverable-blocked-banner" role="status">
 <strong>${words("交付仍是草稿", "Delivery remains a draft")}</strong>
 ${fileList}
-<p>${esc(failure)} ${words("未生成交付提交 SHA，正式审校尚未启动。", "No submission SHA was created; formal review has not started.")}</p>
+<p>${esc(failure)} ${words("这份草稿未生成提交 SHA，因此尚未触发正式审校。", "This draft has no submission SHA, so formal review has not started for this draft.")}</p>
 <p>${words("下一步负责人：协调者核对席位能力后决定修复环境或改派；原任务不会因这次拒绝自动重试。", "Next responsible: the coordinator verifies seat capability, then fixes the environment or reassigns. This refused task will not be retried automatically.")}</p>
 </div>`;
 }
@@ -574,7 +574,8 @@ ${rows.map((item) => {
       (evidence?.latest_review && blockedMsg && evidence.latest_review.seq > blockedMsg.seq) ||
       snap.workers.some((candidate) => candidate.review_of === item.workerName &&
         ((candidate.pending_dispatch_seq != null && blockedMsg != null && candidate.pending_dispatch_seq > blockedMsg.seq) ||
-          (candidate.latest_turn?.started_at != null && blockedMsg != null && candidate.latest_turn.started_at >= blockedMsg.created_at))),
+          (candidate.state === "working" && candidate.latest_turn?.status === "running" &&
+            blockedMsg != null && candidate.latest_turn.trigger_seq != null && candidate.latest_turn.trigger_seq > blockedMsg.seq))),
     );
     const unsubmittedBlockedDraft = Boolean(
       blockedMsg && !seatWorker?.pending_dispatch_seq && !reviewStartedForDraft && evidence?.lifecycle_state === "draft" && evidence.dirty === true,
