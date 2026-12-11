@@ -273,6 +273,9 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
       const calls: Array<{ f: string; a: readonly string[] }> = [], fb: string[] = [];
       assert.deepEqual(await openLocalWorkbenchUrl("http://127.0.0.1:18803/?swarm_id=sw-1#action_token=t", { platform: "darwin", existsSync: (x) => x.endsWith("Google Chrome.app"), execFile: async (f, a) => { calls.push({ f, a }); return { stdout: "focused\n", stderr: "" }; }, env: {} }), { status: "focused", browser: "Google Chrome" });
       assert.ok(calls.length === 1 && calls[0]!.f === "osascript" && calls[0]!.a.includes("--"));
+      const focusScript = calls[0]!.a[1]!;
+      assert.ok(focusScript.includes("if c is not u then set URL of t to u"), "an already-open tokenless public link must be upgraded to the authorized URL, while an already-authorized same URL stays focused");
+      assert.equal(focusScript.includes("if c is not n and c is not u then set URL of t to u"), false);
       assert.deepEqual(await openLocalWorkbenchUrl("http://127.0.0.1:18803/?surface=global", { platform: "darwin", existsSync: (x) => x.endsWith("Safari.app"), execFile: async (f) => { fb.push(f); return { stdout: f === "osascript" ? "not_found\n" : "", stderr: "" }; }, env: {} }), { status: "opened" });
       assert.deepEqual(fb, ["osascript", "open"]);
       assert.deepEqual(await openLocalWorkbenchUrl("http://127.0.0.1:18803/", { platform: "linux", env: {} }), { status: "skipped", reason: "unsupported_platform" });

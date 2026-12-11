@@ -551,6 +551,7 @@ let graphReplayTimer: number | null = null;
 let timelineReplayTimer: number | null = null;
 let highlightTimer: number | null = null;
 let mentionBlurTimer: number | null = null;
+let dashboardHashchangeListener: (() => void) | null = null;
 let candidateRequest = 0;
 let hostTheme: "dark" | "light" | undefined;
 let isImeComposing = false;
@@ -7492,6 +7493,10 @@ export function disposeEmbeddedWorkbench(): void {
     document.removeEventListener("keydown", dashboardKeydownListener);
     dashboardKeydownListener = null;
   }
+  if (dashboardHashchangeListener) {
+    window.removeEventListener("hashchange", dashboardHashchangeListener);
+    dashboardHashchangeListener = null;
+  }
   if (dashboardScrollListener) {
     document.removeEventListener("wheel", dashboardScrollListener);
     document.removeEventListener("touchmove", dashboardScrollListener);
@@ -7579,6 +7584,12 @@ export async function startDashboard(embedded?: EmbeddedWorkbench, injectedMcpAp
   const browser = embedded || injectedMcpApp ? null : readBrowserWorkbench();
   isMcpMode = embedded || injectedMcpApp ? true : (browser?.isMcp ?? true);
   if (browser && !browser.isMcp) httpActionToken = readHttpActionToken();
+  if (browser && !browser.isMcp && !dashboardHashchangeListener) {
+    dashboardHashchangeListener = () => {
+      httpActionToken = readHttpActionToken();
+    };
+    window.addEventListener("hashchange", dashboardHashchangeListener);
+  }
   if (embedded) dashboardRootId = embedded.rootId;
   // Dispose any prior scheduler instance and rebuild a fresh active one so re-entry after
   // disposeEmbeddedWorkbench() restores full refresh + periodic polling.
