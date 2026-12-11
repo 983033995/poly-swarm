@@ -4,7 +4,11 @@ import { checkRequiredFiles, resolveLookups, type WorkerInputs } from "./worker_
 const exec = promisify(execFile);
 
 /** Used both when previewing and just before launch. Grants are validated without reading the granted files. */
-export async function prepareWorkerInputs(repo: string, isolated: boolean, inputs?: WorkerInputs) {
+export async function prepareWorkerInputs(repo: string, isolated: boolean, inputs?: WorkerInputs, workspaceLookupsHandled = false) {
+  if (inputs?.workspace_lookups?.length) {
+    if (isolated) throw new Error("Workspace symbol lookup is unavailable for an isolated checkout.");
+    if (!workspaceLookupsHandled) throw new Error("Workspace symbol lookup must be resolved by the assigned-workspace dispatch path.");
+  }
   checkRequiredFiles(repo, isolated, inputs?.required_files);
   for (const grant of inputs?.on_request ?? []) {
     if ("source" in grant) continue;

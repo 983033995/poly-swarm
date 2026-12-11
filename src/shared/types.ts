@@ -130,6 +130,7 @@ export type ErrorKind =
   | "cancelled"
   | "binary_missing"
   | "permission_denied"
+  | "file_lookup_exhausted"
   | "unauthorized_write"
   | "unknown";
 

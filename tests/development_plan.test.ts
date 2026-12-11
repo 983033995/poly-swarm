@@ -174,6 +174,10 @@ it("runs independent authors and review obligations concurrently and gates an ex
     assert.equal(checkB.input.mode, "readonly");
     assert.notEqual(checkA.id, checkB.id);
     assert.ok(checkA.input.prompt.includes("first revision"));
+    const grokReview = [checkA, checkB].find(c => c.id === "grok")!.input;
+    assert.equal(grokReview.formalReview, true);
+    assert.doesNotMatch(grokReview.prompt, /Review the submitted Git object:/); // The plan already supplies its own pinned patch.
+    assert.match(grokReview.prompt.split("Current Trigger Message").at(-1)!, /--- BEGIN GIT DIFF.*\n[\s\S]*\+first revision/);
     checkA.release(`[review_pass] commit: ${aSha}\nVerified first change`);
     await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "passed") || undefined, "Expected first individual pass");
     assert.equal((await status()).tasks[2]?.state, "waiting");

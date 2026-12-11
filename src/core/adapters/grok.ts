@@ -53,6 +53,7 @@ export class GrokAdapter extends BaseCliAdapter {
     }
     if (input.mode === "readonly") {
       args.push("--permission-mode", "dontAsk", "--sandbox", "read-only");
+      if (input.formalReview) args.push("--no-memory", "--disable-web-search");
       for (const rule of READONLY_GROK_DENY_RULES) {
         args.push("--deny", rule);
       }

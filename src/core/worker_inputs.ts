@@ -5,6 +5,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { z } from "zod";
 
 import { MATERIAL_GRANTS } from "./worker_materials.js";
+import { DISPATCH_LOOKUPS } from "./dispatch_lookup.js";
 
 const execGitFile = promisify(execFile);
 const relativeFile = z.string().min(1).max(512).refine(p =>
@@ -29,6 +30,7 @@ export const WORKER_INPUTS = z.strictObject({
     directory: z.union([z.literal("."), relativeFile]),
     contains: z.string().trim().min(1).max(200).regex(/^[^\r\n\0]+$/).optional(),
   })).max(6).optional().describe("Coordinator-provided discovery: list this tracked directory or find tracked text files containing a literal at a full commit in the assigned repo. Only names are delivered."),
+  workspace_lookups: DISPATCH_LOOKUPS.optional().describe("Best-effort symbol locations in the assigned inherited workspace. May include uncommitted files and must not be treated as evidence for a committed or formally reviewed change."),
   sources: z.array(z.strictObject({
     repo: z.string().regex(/^[\p{L}\p{N}_.-]{1,100}$/u),
     commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
@@ -116,4 +118,36 @@ export async function resolveLookups(repo: string, lookups: WorkerInputs["lookup
   }
   if (Buffer.byteLength(JSON.stringify(results)) > 12000) throw new Error("Discovery output too large; narrow the directory or the literal query.");
   return results;
+}
+
+/** Return bounded changed-path metadata for a fixed commit pair; never reads or returns blob text. */
+export async function summarizeCommittedPaths(repo: string, commit: string, startCommit?: string | null) {
+  const fullOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+  if (!fullOid.test(commit) || (startCommit != null && !fullOid.test(startCommit))) {
+    throw new Error("Expected full immutable Git commit IDs for the summary.");
+  }
+  const git = async (args: string[]) => (await execGitFile("git", ["--no-replace-objects", "--literal-pathspecs", ...args],
+    {cwd: repo, encoding: "utf8", timeout: 5000, maxBuffer: 128 * 1024})).stdout;
+  const typeOf = async (oid: string) => (await git(["cat-file", "-t", oid])).trim();
+  if (await typeOf(commit) !== "commit") throw new Error("Summary target is not a committed Git object.");
+  const base = startCommit ?? (await git(["rev-parse", "--verify", `${commit}^1^{commit}`])).trim();
+  if (!fullOid.test(base) || await typeOf(base) !== "commit") throw new Error("Summary base is not a committed Git object.");
+  const raw = await git(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", base, commit, "--"]);
+  const paths = raw.split("\0").filter(Boolean);
+  const visible = paths.filter((file) => relativeFile.safeParse(file).success &&
+    !file.split("/").some((part) => part.startsWith(".") ||
+      /(?:^|[ ._@-])(?:secrets?|tokens?|credentials?|private[-_]?keys?)(?:$|[ ._@-])/i.test(part)));
+  const MAX_PATHS = 40;
+  const MAX_PATH_BYTES = 8 * 1024;
+  const listed: string[] = [];
+  let pathBytes = 0;
+  for (const file of visible) {
+    const bytes = Buffer.byteLength(file) + 3;
+    if (listed.length >= MAX_PATHS || pathBytes + bytes > MAX_PATH_BYTES) break;
+    listed.push(file);
+    pathBytes += bytes;
+  }
+  const rows = listed.length ? listed.map((file) => `- ${file}`).join("\n") : "- No non-sensitive paths were available.";
+  const omitted = paths.length - listed.length;
+  return `Metadata-only Git path summary for base ${base} and commit ${commit}. This is NOT a diff and does NOT establish source contents, complete review coverage, or a formal verdict.\nChanged paths (${paths.length} total; ${visible.length} visible):\n${rows}${omitted ? `\n${omitted} path(s) omitted by the privacy or size limit.` : ""}`;
 }

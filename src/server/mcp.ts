@@ -64,6 +64,7 @@ import {
   renderTaskBrief,
   TASK_BRIEF_SCHEMA,
 } from "../core/task_brief.js";
+import { DISPATCH_LOOKUPS } from "../core/dispatch_lookup.js";
 import { STAFF_SCHEDULE_SCHEMA } from "../core/staff_scheduler.js";
 import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
 import { WORKFLOW_ROUTE_REQUEST, workflowRouteAction } from "./workflow_route_actions.js";
@@ -648,6 +649,7 @@ export function createPolySwarmMcpServer(
               channels: z.array(z.string()).optional(),
               brief: TASK_BRIEF_SCHEMA,
               inputs: WORKER_INPUTS.optional(),
+              lookups: DISPATCH_LOOKUPS.optional().describe("Legacy host-side symbol lookup alias. Prefer inputs.workspace_lookups; results are best-effort against the assigned workspace, including uncommitted files."),
               auto_fallback: z.boolean().optional(),
             }),
           )
@@ -662,6 +664,14 @@ export function createPolySwarmMcpServer(
       const args = withSessionHints(raw, extra, engine);
       try {
         let targetSwarmId = args.swarm_id?.trim() || null;
+        for (const w of args.workers ?? []) {
+          const requested = [...(w.inputs?.workspace_lookups ?? []), ...(w.lookups ?? [])];
+          const unique = new Set(requested.map((item) => item.directory + "\\0" + item.symbol));
+          if (unique.size > 3) return errJson("A worker may request at most three workspace symbol lookups.");
+          if (unique.size && (w.workspace_mode !== "inherit" || (w.role !== "researcher" && w.role !== "verifier"))) {
+            return errJson("Workspace symbol lookups require an explicit researcher or verifier role and an inherited workspace.");
+          }
+        }
         if (codex) {
           if (!args.conversation_id) return errJson("Codex dispatch requires conversation_id: pass the current CODEX_THREAD_ID.");
           const binding = engine.db.getSessionBinding(args.conversation_id);
@@ -719,7 +729,19 @@ export function createPolySwarmMcpServer(
               depends_on: w.depends_on,
               channels: w.channels,
               brief: renderTaskBrief(w.brief),
-              inputs: w.inputs,
+              inputs: (() => {
+                const requested = [...(w.inputs?.workspace_lookups ?? []), ...(w.lookups ?? [])];
+                const unique = [...new Map(requested.map((item) => [
+                  item.directory + "\\0" + item.symbol, item,
+                ])).values()];
+                if (unique.length > 3) throw new Error("A worker may request at most three workspace symbol lookups.");
+                if (unique.length && (w.workspace_mode !== "inherit" || (w.role !== "researcher" && w.role !== "verifier"))) {
+                  throw new Error("Workspace symbol lookups require an explicit researcher or verifier role and an inherited workspace.");
+                }
+                return w.inputs || unique.length
+                  ? { ...w.inputs, ...(unique.length ? { workspace_lookups: unique } : {}) }
+                  : undefined;
+              })(),
               auto_fallback: w.auto_fallback,
             });
             dispatchedWorkers.push(added.worker.name);

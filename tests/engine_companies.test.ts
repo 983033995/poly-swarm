@@ -291,14 +291,18 @@ describe("automatic Talent Park scheduling", () => {
       installFakeAdapter(engine, "codebuddy");
       const author = installFakeAdapter(engine, "codex", { actualModel: "gpt-6.2-sol", execute: async (input) => {
         await writing;
+        fs.writeFileSync(path.join(input.cwd, "notes.txt"), "first commit evidence\n");
+        await runGit(input.cwd, ["add", "notes.txt"]);
+        await runGit(input.cwd, ["commit", "-m", "first fixture change"]);
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 2;\n");
         await runGit(input.cwd, ["add", "app.ts"]);
         await runGit(input.cwd, ["commit", "-m", "fix test fixture"]);
-        return "Implemented and verified the change."; // Runtime uses the submitted revision even without [done].
+        return "Implemented the change and ran fixture checks."; // Runtime uses the submitted revision even without [done].
       } });
+      let reviewPrompt = "";
       const reviewer = installFakeAdapter(engine, "grok", { actualModel: "grok-4.7", execute: async (input) => {
+        reviewPrompt = input.prompt;
         reviewedSha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40})\./)?.[1] ?? "";
-        assert.match((await runGit(input.cwd, ["show", `${reviewedSha}:app.ts`])).stdout, /v = 2/);
         await reviewing;
         return `[review_pass] commit: ${reviewedSha}`;
       } });
@@ -327,21 +331,33 @@ describe("automatic Talent Park scheduling", () => {
       assert.equal(reviewer.length, 1);
       assert.equal(reviewer[0]?.mode, "readonly");
       assert.match(reviewedSha, /^[a-f0-9]{40}$/);
+      const baseSha = (await runGit(repoRoot, ["rev-parse", "HEAD"])).stdout.trim();
+      const patch = reviewPrompt.split("--- BEGIN GIT DIFF ---\n")[1]?.split("\n--- END GIT DIFF ---")[0];
+      assert.ok(reviewPrompt.includes(`from ${baseSha} to that exact object`));
+      assert.match(patch ?? "", /\+first commit evidence/);
+      assert.match(patch ?? "", /-export const v = 1;\n\+export const v = 2;/);
+      assert.doesNotMatch(reviewPrompt, /\bgit show\b/);
+      assert.match(reviewPrompt, /ran fixture checks/);
+      assert.match(reviewPrompt, /claims by the named sender/);
       assert.equal((await engine.mergeWorker(swarm.id, writer, { expectedSha: "a".repeat(40) })).ok, false);
       assert.equal((await engine.mergeWorker(swarm.id, writer, { expectedSha: reviewedSha })).ok, true);
     } finally { release(); finishReview(); await engine.shutdown(); db.close(); }
   });
 
-  it("gives scheduled AGY reviewers an exact Git patch without requiring shell, and blocks oversized evidence", async () => {
+  for (const [backend, model, label] of [
+    ["agy", "gemini-4-neon-high", "AGY"],
+    ["grok", "grok-4.7", "Grok"],
+  ] as const) it(`gives scheduled ${label} reviewers an exact Git patch and blocks oversized evidence`, async () => {
     const { db, engine } = makeEngine({ backends: Object.fromEntries(
-      ["claude-code", "cursor", "opencode", "qoder", "trae", "grok", "codebuddy"].map((id) => [id, { enabled: false }]),
+      ["claude-code", "cursor", "opencode", "qoder", "trae", "grok", "agy", "codebuddy"]
+        .filter((id) => id !== backend).map((id) => [id, { enabled: false }]),
     ) });
     try {
       const repoRoot = await initRepo();
-      for (const backend of ["codex", "agy"] as const) db.upsertCompany({ id: `fixture-${backend}`, backend, name: backend });
+      for (const id of ["codex", backend] as const) db.upsertCompany({ id: `fixture-${id}`, backend: id, name: id });
       db.setAppKv("staff_roster", [
         { id: "writer", name: "Writer", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "fixture-codex" },
-        { id: "reviewer", name: "Reviewer", role: "verifier", backend: "agy", model: "gemini-4-neon-high", company_id: "fixture-agy" },
+        { id: "reviewer", name: "Reviewer", role: "verifier", backend, model, company_id: `fixture-${backend}` },
       ]);
       let sha = "";
       let base = "";
@@ -355,7 +371,7 @@ describe("automatic Talent Park scheduling", () => {
         return "[done]";
       } });
       let reviewPrompt = "";
-      const reviewer = installFakeAdapter(engine, "agy", { actualModel: "gemini-4-neon-high", execute: async (input) => {
+      const reviewer = installFakeAdapter(engine, backend, { actualModel: model, execute: async (input) => {
         reviewPrompt = input.prompt;
         return `[review_pass] commit: ${sha}`;
       } });
@@ -368,7 +384,7 @@ describe("automatic Talent Park scheduling", () => {
 
       const large = await engine.createSwarm({ title: "Large patch", repo_root: repoRoot });
       await engine.dispatchStaffSchedule(STAFF_SCHEDULE_SCHEMA.parse({ task: "write", brief: "Large fixture", request_id: "large" }), { swarmId: large.id, repoRoot });
-      await waitForCondition(() => db.readBoardTail(large.id, 10).some((m) => m.tag === "blocked" && m.text.includes("24 KiB AGY review limit")));
+      await waitForCondition(() => db.readBoardTail(large.id, 10).some((m) => m.tag === "blocked" && m.text.includes(`24 KiB ${label} review limit`)));
       assert.equal(reviewer.length, 1);
       assert.deepEqual(db.listLatestDeliverableReviews(large.id), []);
     } finally { await engine.shutdown(); db.close(); }

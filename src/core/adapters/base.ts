@@ -104,6 +104,8 @@ export interface AdapterRunInput {
   cwd: string;
   prompt: string;
   mode: "readonly" | "write";
+  /** The host has attached evidence for a formal review of a fixed revision. */
+  formalReview?: boolean;
   sessionId?: string | null;
   model?: string | null;
   effort?: string | null;

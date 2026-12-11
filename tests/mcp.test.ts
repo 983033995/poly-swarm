@@ -2163,6 +2163,53 @@ it("includes staff employee display names in WorkerSummary and MCP receipts whil
   }
 });
 
+it("maps legacy dispatch lookups into bounded worker_inputs while retaining their workspace provenance", async () => {
+  const dataDir = makeTempDir("poly-mcp-workspace-lookups-");
+  const repo = makeTempDir("poly-mcp-workspace-lookups-repo-");
+  await runGit(repo, ["init", "-b", "main"]);
+  await runGit(repo, ["config", "user.name", "Poly Test"]);
+  await runGit(repo, ["config", "user.email", "poly@example.com"]);
+  fs.writeFileSync(path.join(repo, "base.ts"), "export const base = true;\\n");
+  await runGit(repo, ["add", "base.ts"]);
+  await runGit(repo, ["commit", "-m", "init"]);
+  const src = path.join(repo, "src");
+  fs.mkdirSync(src);
+  fs.writeFileSync(path.join(src, "reader.ts"), "class LegacySymbol {}\nclass InputSymbol {}\n");
+  const db = new PolySwarmDB(dataDir);
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(dataDir, "backends.json")) });
+  const server = createPolySwarmMcpServer(engine, undefined, false);
+  const dispatch = (server as unknown as {
+    _registeredTools: Record<string, { handler: (args: Record<string, unknown>, extra: unknown) => Promise<{
+      isError?: boolean; content: Array<{ text?: string }>; structuredContent?: Record<string, unknown>;
+    }> }>;
+  })._registeredTools.poly_swarm_dispatch!;
+  try {
+    const result = await dispatch.handler({
+      title: "Workspace lookup alias",
+      repo_root: repo,
+      workers: [{
+        name: "reader", role: "researcher", backend: "mock", workspace_mode: "inherit", brief: "Locate both.",
+        lookups: [{ directory: "src", symbol: "LegacySymbol" }],
+        inputs: { workspace_lookups: [{ directory: "src", symbol: "InputSymbol" }] },
+      }],
+    }, { _meta: { workspacePath: repo } });
+    assert.notEqual(result.isError, true, result.content[0]?.text);
+    const swarmId = (result.structuredContent?.swarm as { id?: string } | undefined)?.id;
+    assert.ok(swarmId);
+    const reader = db.getWorker(swarmId, "reader");
+    assert.ok(reader);
+    const inputs = db.getAppKv<{ workspaceLookupResults?: string }>(`worker-inputs:${reader.id}`);
+    assert.ok(inputs?.workspaceLookupResults?.includes('LegacySymbol in src: "src/reader.ts":1'));
+    assert.ok(inputs?.workspaceLookupResults?.includes('InputSymbol in src: "src/reader.ts":2'));
+    assert.ok(!inputs?.workspaceLookupResults?.includes("class LegacySymbol"));
+  } finally {
+    engine.shutdown();
+    const active = (engine as unknown as { activeTurnPromises: Map<string, Promise<unknown>> }).activeTurnPromises;
+    await Promise.allSettled([...active.values()]);
+    db.close();
+  }
+});
+
 it("enforces poly_swarm_schedule pre-fallback validation, pre-branch idempotency, and dual-mode inline receipts", async () => {
   const dataDir = makeTempDir("poly-mcp-schedule-dual-");
   const repo = fs.realpathSync(makeTempDir("poly-mcp-schedule-repo-"));
