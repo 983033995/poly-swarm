@@ -259,6 +259,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       const wbUrl = new URL(dispatchRes.structuredContent!.workbench_url!);
       assert.equal(wbUrl.pathname, "/");
       assert.ok(wbUrl.searchParams.get("swarm_id"));
+      assert.equal(wbUrl.hash, "", "native WorkBuddy tools must not publish HTTP write credentials in chat");
     } finally {
       await client?.close();
       if (daemon.exitCode === null && daemon.signalCode === null) {

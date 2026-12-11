@@ -482,7 +482,8 @@ export function createPolySwarmMcpServer(
   };
   const getWorkbenchUrl = (swarmId?: string) => {
     const url = getLocalWorkbenchUrl?.(swarmId);
-    return url && isGemini() ? stripActionToken(url) : url;
+    // WorkBuddy performs writes through its native MCP App; the chat link is read-only.
+    return url && (workbuddy || isGemini()) ? stripActionToken(url) : url;
   };
   const tryOpen = async (url?: string) => {
     if (!url || !isGemini() || !options?.openWorkbenchUrl) return undefined;
