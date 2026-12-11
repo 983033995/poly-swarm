@@ -2485,16 +2485,33 @@ export class PolySwarmEngine extends EventEmitter {
     session: { new: "passed" | "failed" | "not_run"; resumed: "passed" | "failed" | "not_run" };
     reason: string;
     valid_for_ms?: number;
+    diagnostics?: Partial<Record<"new" | "resumed", {
+      exit_code: number | null;
+      error_kind: AdapterRunResult["errorKind"];
+      tool_calls: number;
+      git_add_seen: boolean;
+      git_add_succeeded: boolean;
+      git_commit_seen: boolean;
+      git_commit_succeeded: boolean;
+      permission_denied: boolean;
+      head_changed: boolean | null;
+      verified_expected_commit: boolean;
+      worktree_clean: boolean | null;
+      terminal_reply: "blocked" | "present" | "absent" | "unavailable";
+    }>>;
   }> {
     const swarm = this.db.getSwarm(input.swarm_id);
     if (!swarm) throw new Error(`Swarm '${input.swarm_id}' not found.`);
     const staff = this.getStaffRoster().find(member => member.id === input.staff_id);
     if (!staff) throw new Error(`Staff member '${input.staff_id}' is not registered.`);
+    type CalibrationDiagnostics = NonNullable<Awaited<ReturnType<PolySwarmEngine["calibrateGitCommitCapability"]>>["diagnostics"]>;
+    const diagnostics: CalibrationDiagnostics = {};
     const result = (status: "qualified" | "rejected" | "inconclusive" | "unsupported", reason: string,
       session: { new: "passed" | "failed" | "not_run"; resumed: "passed" | "failed" | "not_run" } =
         { new: "not_run", resumed: "not_run" }, valid = false) => ({
       status, backend: staff.backend, workspace_mode: input.workspace_mode, session, reason,
       ...(valid ? { valid_for_ms: 24 * 60 * 60 * 1000 } : {}),
+      ...(Object.keys(diagnostics).length ? { diagnostics: { ...diagnostics } } : {}),
     });
     if ((staff.backend as BackendId) === "mock") return result("unsupported", "Mock seats cannot qualify a real Git write capability.");
     if (input.workspace_mode !== "branch") {
@@ -2607,6 +2624,23 @@ export class PolySwarmEngine extends EventEmitter {
         if (!beforeHead) throw new Error("synthetic workspace head unavailable");
         const tracker = createWorkerOperationProofTracker(["git_commit"], { git_commit: { path: marker } });
         let eventCount = 0;
+        let normalizedToolCalls = 0;
+        let gitAddSeen = false;
+        let gitCommitSeen = false;
+        diagnostics[lifecycle] = {
+          exit_code: null,
+          error_kind: "unknown",
+          tool_calls: 0,
+          git_add_seen: false,
+          git_add_succeeded: false,
+          git_commit_seen: false,
+          git_commit_succeeded: false,
+          permission_denied: false,
+          head_changed: null,
+          verified_expected_commit: false,
+          worktree_clean: null,
+          terminal_reply: "unavailable",
+        };
         const prompt = [
           "This is an isolated, synthetic local capability check. Do not access other repositories, files, network services, or accounts.",
           `The only intended change is the untracked synthetic marker ${marker} already in your current working directory.`,
@@ -2624,13 +2658,57 @@ export class PolySwarmEngine extends EventEmitter {
           onEvent: (event) => {
             eventCount += 1;
             trackWorkerOperationProof(tracker, event);
+            if (event.kind === "tool_call") {
+              normalizedToolCalls = Math.min(100, normalizedToolCalls + 1);
+              for (const pending of tracker.pending.values()) {
+                if (pending.gitAddTarget !== null) gitAddSeen = true;
+                if (pending.gitCommitCommand) gitCommitSeen = true;
+              }
+            }
+            const current = diagnostics[lifecycle]!;
+            current.tool_calls = normalizedToolCalls;
+            current.git_add_seen = gitAddSeen;
+            current.git_add_succeeded = tracker.gitAddTargetsSucceeded.has(marker);
+            current.git_commit_seen = gitCommitSeen;
+            current.git_commit_succeeded = tracker.gitCommitCommandsSucceeded > 0;
+            current.permission_denied = tracker.gitWritePermissionDenied;
           },
         });
         const transition = this.verifyWorkerGitCommit(workspace, beforeHead, marker, markerContent);
+        const afterHead = transition?.sourceOid ?? this.readWorkerGitHead(workspace);
+        const headChanged = afterHead === null ? null : afterHead !== beforeHead;
+        let worktreeClean: boolean | null = transition ? true : null;
+        if (!transition) {
+          try {
+            worktreeClean = runProbeGit(["status", "--porcelain=v1", "--untracked-files=all"]) === "";
+          } catch {
+            worktreeClean = null;
+          }
+        }
         const traceVerified = tracker.gitAddTargetsSucceeded.has(marker) && tracker.gitCommitCommandsSucceeded > 0;
         const sessionMatches = lifecycle === "new" ? true : Boolean(sessionId && run.sessionId === sessionId);
         const verified = run.ok && run.exitCode === 0 && traceVerified && transition?.expectedChangeOnly === true &&
           transition.clean && sessionMatches;
+        const permissionDenied = tracker.gitWritePermissionDenied ||
+          /(?:index\.lock.{0,100}(?:permission denied|operation not permitted)|(?:permission denied|operation not permitted).{0,100}index\.lock)/i.test(run.errorMessage ?? "");
+        const reportedToolCalls = Number.isFinite(run.toolCallsCount)
+          ? Math.max(0, Math.min(100, Math.trunc(run.toolCallsCount))) : 0;
+        diagnostics[lifecycle] = {
+          exit_code: run.exitCode,
+          error_kind: run.errorKind,
+          tool_calls: Math.max(normalizedToolCalls, reportedToolCalls),
+          git_add_seen: gitAddSeen,
+          git_add_succeeded: tracker.gitAddTargetsSucceeded.has(marker),
+          git_commit_seen: gitCommitSeen,
+          git_commit_succeeded: tracker.gitCommitCommandsSucceeded > 0,
+          permission_denied: permissionDenied,
+          head_changed: headChanged,
+          verified_expected_commit: transition !== null,
+          worktree_clean: worktreeClean,
+          terminal_reply: /^\s*\[blocked\](?:\s|$)/i.test(run.finalReply ?? "")
+            ? "blocked"
+            : (run.finalReply?.trim() ? "present" : "absent"),
+        };
         return { run, tracker, eventCount, beforeHead, afterHead: transition?.sourceOid ?? null,
           parentHead: transition?.parentOid ?? null, verified, lifecycle, sessionMatches };
       };
@@ -2638,7 +2716,7 @@ export class PolySwarmEngine extends EventEmitter {
       const first = await runProbeTurn("new", null);
       if (!first.verified) {
         latest = { new: "failed", resumed: "not_run" };
-        if (first.tracker.gitWritePermissionDenied || /(?:index\.lock.{0,100}(?:permission denied|operation not permitted)|(?:permission denied|operation not permitted).{0,100}index\.lock)/i.test(first.run.errorMessage ?? "")) {
+        if (diagnostics.new?.permission_denied) {
           const denied: ExecutionCapabilityObservation = { outcome: "rejected", reason: "permission_denied",
             exit_code: first.run.exitCode, observed_at: Date.now() };
           recordExecutionCapabilityQualification(this.db, newContext, denied);
@@ -2660,7 +2738,7 @@ export class PolySwarmEngine extends EventEmitter {
       const second = await runProbeTurn("resumed", first.run.sessionId);
       if (!second.verified) {
         latest = { new: "passed", resumed: "failed" };
-        if (second.tracker.gitWritePermissionDenied || /(?:index\.lock.{0,100}(?:permission denied|operation not permitted)|(?:permission denied|operation not permitted).{0,100}index\.lock)/i.test(second.run.errorMessage ?? "")) {
+        if (diagnostics.resumed?.permission_denied) {
           recordExecutionCapabilityQualification(this.db, resumedContext, {
             outcome: "rejected", reason: "permission_denied", exit_code: second.run.exitCode, observed_at: Date.now(),
           });

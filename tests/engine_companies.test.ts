@@ -1216,6 +1216,57 @@ describe("reviewed_change team task contract and projection", () => {
     db.upsertCompany({ id: "fixture-grok", backend: "grok", name: "Grok Fixture" });
   }
 
+  it("returns bounded per-session diagnostics when capability calibration is inconclusive", async () => {
+    const { db, engine } = makeEngine({ backends: Object.fromEntries(
+      ["agy", "claude-code", "cursor", "opencode", "qoder", "trae"].map((id) => [id, { enabled: false }]),
+    ) });
+    try {
+      const repoRoot = await initRepo();
+      setupReviewedRoster(db);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-blocked-cli-"));
+      installFakeAdapter(engine, "codex", {
+        binaryPath: fakeCli,
+        toolCallsCount: 0,
+        execute: async () => "[blocked] The synthetic operation was not attempted.",
+      });
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({ title: "Blocked calibration diagnostics", repo_root: repoRoot });
+      const result = await engine.calibrateGitCommitCapability({
+        swarm_id: swarm.id,
+        staff_id: "senior-writer",
+        workspace_mode: "branch",
+      });
+
+      assert.equal(result.status, "inconclusive");
+      assert.deepEqual(result.session, { new: "failed", resumed: "not_run" });
+      assert.deepEqual(result.diagnostics?.new, {
+        exit_code: 0,
+        error_kind: "none",
+        tool_calls: 0,
+        git_add_seen: false,
+        git_add_succeeded: false,
+        git_commit_seen: false,
+        git_commit_succeeded: false,
+        permission_denied: false,
+        head_changed: false,
+        verified_expected_commit: false,
+        worktree_clean: false,
+        terminal_reply: "blocked",
+      });
+      assert.equal(result.diagnostics?.resumed, undefined);
+      const serialized = JSON.stringify(result.diagnostics);
+      assert.doesNotMatch(serialized, /blocked calibration diagnostics|poly-swarm-capability-|synthetic operation was not attempted|git add|git commit/);
+      assert.deepEqual(Object.keys(result.diagnostics?.new ?? {}).sort(), [
+        "error_kind", "exit_code", "git_add_seen",
+        "git_add_succeeded", "git_commit_seen", "git_commit_succeeded", "head_changed",
+        "permission_denied", "terminal_reply", "tool_calls", "verified_expected_commit", "worktree_clean",
+      ]);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   function baseFacts(overrides: Partial<TeamTaskProjectionFacts> = {}): TeamTaskProjectionFacts {
     const receipt: StaffScheduleReceipt = {
       status: "dispatched",
@@ -1335,13 +1386,45 @@ describe("reviewed_change team task contract and projection", () => {
       assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM turns WHERE swarm_id = ?").get(swarm.id)?.n, 0);
       assert.equal(authorPrompts.length, 0);
 
-      const calibration = await qualifyTestAuthorCommit(engine, {
-        swarmId: swarm.id,
-        staffId: "senior-writer",
-        workspaceMode: "branch",
+      const calibration = await engine.calibrateGitCommitCapability({
+        swarm_id: swarm.id,
+        staff_id: "senior-writer",
+        workspace_mode: "branch",
       });
+      assert.equal(calibration.status, "qualified");
+      assert.deepEqual(calibration.session, { new: "passed", resumed: "passed" });
       assert.equal(calibration.backend, "codex");
       assert.deepEqual(calibrator.observedSessionIds, [null, calibrator.sessionId]);
+      assert.deepEqual(calibration.diagnostics, {
+        new: {
+          exit_code: 0,
+          error_kind: "none",
+          tool_calls: 4,
+          git_add_seen: true,
+          git_add_succeeded: true,
+          git_commit_seen: true,
+          git_commit_succeeded: true,
+          permission_denied: false,
+          head_changed: true,
+          verified_expected_commit: true,
+          worktree_clean: true,
+          terminal_reply: "present",
+        },
+        resumed: {
+          exit_code: 0,
+          error_kind: "none",
+          tool_calls: 4,
+          git_add_seen: true,
+          git_add_succeeded: true,
+          git_commit_seen: true,
+          git_commit_succeeded: true,
+          permission_denied: false,
+          head_changed: true,
+          verified_expected_commit: true,
+          worktree_clean: true,
+          terminal_reply: "present",
+        },
+      });
       assert.equal(await engine.hasGitCommitQualification({
         backend: "codex",
         staffId: "same-company-unqualified",
