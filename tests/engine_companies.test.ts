@@ -411,7 +411,10 @@ describe("automatic Talent Park scheduling", () => {
       assert.match(patch ?? "", /\+first commit evidence/);
       assert.match(patch ?? "", /-export const v = 1;\n\+export const v = 2;/);
       assert.doesNotMatch(reviewPrompt, /\bgit show\b/);
-      assert.match(reviewPrompt, /ran fixture checks/);
+      const authorWorker = db.getWorker(swarm.id, writer)!;
+      const delivery = db.getOpenDeliverable(authorWorker.id)!;
+      assert.ok(reviewPrompt.includes(`Host-verified delivery metadata (author message body omitted): board #${delivery.submit_seq}; author @${writer}; status [done]; submitted SHA ${reviewedSha};`));
+      assert.doesNotMatch(reviewPrompt, /ran fixture checks/);
       assert.match(reviewPrompt, /claims by the named sender/);
       assert.equal((await engine.mergeWorker(swarm.id, writer, { expectedSha: "a".repeat(40) })).ok, false);
       assert.equal((await engine.mergeWorker(swarm.id, writer, { expectedSha: reviewedSha })).ok, true);
