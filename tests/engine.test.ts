@@ -2362,17 +2362,19 @@ console.log(JSON.stringify({
     const engine = new PolySwarmEngine({ db, config });
     installApprovalMock(engine);
     let approvalRequests = 0;
+    let pendingNotice: ReturnType<typeof engine.waitForBoard> | undefined;
     const requestApproval = engine.approvals.requestApproval.bind(engine.approvals);
     engine.approvals.requestApproval = (async (...args: Parameters<typeof engine.approvals.requestApproval>) => {
       approvalRequests += 1;
+      const id = args[0].swarmId;
+      pendingNotice = engine.waitForBoard({
+        swarm_id: id, since: db.readBoardTail(id, 1)[0]?.seq ?? 0,
+        mentions_only_for: "coordinator", timeout_ms: 5000,
+      });
       return requestApproval(...args);
     }) as typeof engine.approvals.requestApproval;
     try {
       const swarm = await engine.createSwarm({ title: "Approval allow", repo_root: repo });
-      const pendingNotice = engine.waitForBoard({
-        swarm_id: swarm.id, since: db.readBoardTail(swarm.id, 1)[0]?.seq ?? 0,
-        mentions_only_for: "coordinator", timeout_ms: 5000,
-      });
       await engine.addWorker({
         swarm_id: swarm.id,
         name: "dev",
@@ -2387,6 +2389,7 @@ console.log(JSON.stringify({
       assert.equal(dash.pending_approval_count, 1);
       assert.equal(dash.pending_approvals?.[0]?.title, "Edit app.ts");
       assert.equal(dash.ui_focus.worker_name, "dev");
+      assert.ok(pendingNotice);
       const notices = await pendingNotice;
       const notice = notices.find(m => m.tag === "system" && m.text.includes("等待工具审批"));
       assert.ok(notice);
