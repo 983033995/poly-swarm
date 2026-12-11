@@ -8,6 +8,7 @@ const ACCOUNT_SWITCH_REAUTH_ERROR =
 
 export function isAgyAccountVerificationRequired(message: string): boolean {
   return ACCOUNT_ELIGIBILITY_ERROR.test(message) || ACCOUNT_SWITCH_REAUTH_ERROR.test(message) ||
+    /\bverify your (?:google )?account in (?:your |a |the )?browser\b/i.test(message) ||
     message.startsWith(AGY_ACCOUNT_VERIFICATION_GUIDANCE);
 }
 

@@ -709,6 +709,9 @@ if (args.includes("--slow")) {
   });
 
   it("sanitizes AGY account-verification challenges before returning or publishing diagnostics", async () => {
+    const browserCheck = { exitCode: 1, stderr: "Please verify your account in your browser.", timedOut: false, cancelled: false };
+    assert.equal(classifyError({ ...browserCheck, backend: "agy" }), "auth_error");
+    assert.equal(classifyError({ ...browserCheck, backend: "grok" }), "unknown");
     const dir = makeTempDir("poly-agy-account-verification-");
     const fake = path.join(dir, "agy-fixture");
     const secretUrl = "https://accounts.example.invalid/verify?access_token=fixture-secret&state=fixture-state";
