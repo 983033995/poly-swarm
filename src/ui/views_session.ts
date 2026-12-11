@@ -515,6 +515,35 @@ export function renderRepeatRepairGateCard(
 </section>`;
 }
 
+function safeDraftFileLabels(paths: string[]): string[] {
+  return [...new Set(paths.map((raw) => {
+    const normalized = raw.replace(/\\/g, "/").replace(/[\u0000-\u001f\u007f]/g, "").replace(/^\.\//, "");
+    if (!normalized || normalized.startsWith("/") || /^[a-z]:\//i.test(normalized) || normalized.split("/").includes("..")) return null;
+    return normalized.length <= 160 ? normalized : `${normalized.slice(0, 157)}…`;
+  }).filter((value): value is string => Boolean(value)))].slice(0, 8);
+}
+
+function renderUnsubmittedBlockedDraft(
+  dirtyFiles: string[],
+  ...diagnostics: Array<string | null | undefined>
+): string {
+  const detail = diagnostics.filter(Boolean).join(" ");
+  const permissionRejected = /index\.lock/i.test(detail) && /(operation not permitted|permission denied|eacces|eperm)/i.test(detail);
+  const files = safeDraftFileLabels(dirtyFiles);
+  const fileList = files.length
+    ? `<ul>${files.map((file) => `<li><code>${esc(file)}</code></li>`).join("")}${dirtyFiles.length > files.length ? `<li>${esc(words(`另有 ${dirtyFiles.length - files.length} 个文件`, `${dirtyFiles.length - files.length} more files`))}</li>` : ""}</ul>`
+    : `<p>${words("工作区有未提交改动，文件清单暂不可用。", "The workspace has uncommitted changes; the file list is unavailable.")}</p>`;
+  const failure = permissionRejected
+    ? words("失败步骤：Git 提交被本机权限拒绝（index.lock）。", "Failed step: the local OS denied Git commit access to index.lock.")
+    : words("失败步骤：作者提交未完成。", "Failed step: the author submission did not complete.");
+  return `<div class="deliverable-blocked-banner" role="status">
+<strong>${words("交付仍是草稿", "Delivery remains a draft")}</strong>
+${fileList}
+<p>${esc(failure)} ${words("未生成交付提交 SHA，正式审校尚未启动。", "No submission SHA was created; formal review has not started.")}</p>
+<p>${words("下一步负责人：协调者核对席位能力后决定修复环境或改派；原任务不会因这次拒绝自动重试。", "Next responsible: the coordinator verifies seat capability, then fixes the environment or reassigns. This refused task will not be retried automatically.")}</p>
+</div>`;
+}
+
 export function renderDeliverablesPanel(snap: DashboardSnapshot, readOnly: boolean): string {
   const rows = projectDeliverables(snap);
   const task = projectTeamTaskCard(snap);
@@ -531,45 +560,64 @@ ${rows.map((item) => {
     const worker = esc(item.workerName);
     const disabled = item.canMerge ? "" : "disabled";
     const evidence = snap.deliverables?.[item.workerName];
+    const visibleDirtyFiles = safeDraftFileLabels(item.dirtyFiles);
     const latestReviewTag = evidence?.latest_review?.tag ?? null;
-    const hasDrift = Boolean(item.headSha && item.reviewedSha && item.headSha !== item.reviewedSha) || (!item.merged && item.status === "stale");
-    const blockedMsg = [...boardPool]
-      .reverse()
-      .find((m) => m.tag === "blocked" && (m.sender === item.workerName || m.text.toLowerCase().includes(`@${item.workerName.toLowerCase()}`)));
-    const reviewStatusBadge = latestReviewTag === "review_pass" && !hasDrift && !item.independentReviewNeeded
+    const seatWorker = snap.workers.find((candidate) => candidate.name === item.workerName);
+    const latestTurn = seatWorker?.latest_turn;
+    const blockedMsg = latestTurn && latestTurn.status !== "running"
+      ? [...boardPool]
+          .filter((m) => m.tag === "blocked" && (m.sender === item.workerName || m.text.toLowerCase().includes(`@${item.workerName.toLowerCase()}`)))
+          .filter((m) => m.turn_id === latestTurn.id || (!m.turn_id && latestTurn.trigger_seq != null && m.seq > latestTurn.trigger_seq))
+          .sort((a, b) => b.seq - a.seq)[0]
+      : undefined;
+    const reviewStartedForDraft = Boolean(
+      (evidence?.latest_review && blockedMsg && evidence.latest_review.seq > blockedMsg.seq) ||
+      snap.workers.some((candidate) => candidate.review_of === item.workerName &&
+        ((candidate.pending_dispatch_seq != null && blockedMsg != null && candidate.pending_dispatch_seq > blockedMsg.seq) ||
+          (candidate.latest_turn?.started_at != null && blockedMsg != null && candidate.latest_turn.started_at >= blockedMsg.created_at))),
+    );
+    const unsubmittedBlockedDraft = Boolean(
+      blockedMsg && !seatWorker?.pending_dispatch_seq && !reviewStartedForDraft && evidence?.lifecycle_state === "draft" && evidence.dirty === true,
+    );
+    const hasDrift = !unsubmittedBlockedDraft &&
+      (Boolean(item.headSha && item.reviewedSha && item.headSha !== item.reviewedSha) || (!item.merged && item.status === "stale"));
+    const reviewStatusBadge = unsubmittedBlockedDraft
+      ? ""
+      : latestReviewTag === "review_pass" && !hasDrift && !item.independentReviewNeeded
       ? badge("badge-ok", esc(words("独立只读审校 PASS", "Strict readonly review PASS")))
       : latestReviewTag === "review_fail"
         ? badge("badge-err", esc(words("审校未通过 FAIL", "Strict readonly review FAIL")))
         : !item.merged
           ? badge("badge-warn", esc(words("待独立只读审校 PENDING", "Strict readonly review PENDING")))
           : "";
-    const blockedBanner = blockedMsg
-      ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${esc(blockedMsg.text.replace(/\s+/g, " ").trim().slice(0, 140))}</div>`
+    const blockedBanner = unsubmittedBlockedDraft && evidence
+      ? renderUnsubmittedBlockedDraft(evidence.dirty_files, latestTurn?.error_message, seatWorker?.last_error, blockedMsg?.text)
+      : blockedMsg
+      ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${words("该席位报告阻塞；请由协调者核对本轮失败步骤。", "This seat reported a blocker; the coordinator should inspect this turn's failed step.")}</div>`
       : item.status === "review_failed"
         ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${esc(words("审校未通过，合入已锁定。", "Review verdict FAIL; merge locked."))}</div>`
         : "";
-    const seatWorker = snap.workers.find((candidate) => candidate.name === item.workerName);
-    const repeatGateCard = seatWorker ? renderRepeatRepairGateCard(seatWorker, readOnly, "deliv") : "";
+    const repeatGateCard = seatWorker && !unsubmittedBlockedDraft ? renderRepeatRepairGateCard(seatWorker, readOnly, "deliv") : "";
     return `<article class="deliverable-row delivery-${item.merged || item.canMerge ? "green" : "amber"}">
 <div class="section-head"><button ${buttonAttrs("open-worker-detail", "link-btn")} data-worker="${worker}" title="@${worker}">${esc(workerLabel)}</button>
 ${item.dirty === true ? badge("badge-warn", label("dirty")) : item.dirty === null ? badge("badge-warn", words("未核实", "Unverified")) : item.headSha ? badge("badge-ok", label("clean")) : ""}</div>
 <div class="mono">${esc(item.branch || "—")} → ${esc(item.targetBranch || "—")}</div>
-<div class="deliverable-sha-row mono"><span>HEAD <code title="${esc(item.headSha || "—")}">${esc(shortSha(item.headSha))}</code></span>${item.reviewedSha ? `<span>${esc(words("审校基准", "Reviewed"))} <code title="${esc(item.reviewedSha)}">${esc(shortSha(item.reviewedSha))}</code></span>` : ""}</div>
+${unsubmittedBlockedDraft ? `<div class="deliverable-sha-row mono">${words("交付提交 SHA", "Submission SHA")} —</div>` : `<div class="deliverable-sha-row mono"><span>HEAD <code title="${esc(item.headSha || "—")}">${esc(shortSha(item.headSha))}</code></span>${item.reviewedSha ? `<span>${esc(words("审校基准", "Reviewed"))} <code title="${esc(item.reviewedSha)}">${esc(shortSha(item.reviewedSha))}</code></span>` : ""}</div>`}
 <div class="pill-row">
 ${item.merged ? badge("badge-ok", esc(item.mergedCount > 1 ? `${words("已合入", "Merged")} ×${item.mergedCount}` : words("已合入", "Merged"))) : item.status === "accepted" ? badge("badge-ok", label("reviewPassed")) : ""}
 ${reviewStatusBadge}
 ${!item.merged && item.shaMatches ? badge("badge-ok", label("shaMatch")) : ""}
 ${hasDrift ? badge("badge-warn", esc(words("HEAD 已漂移 · 需重新审校", "HEAD drifted · re-review required"))) : ""}
-${!item.merged && snap.deliverables?.[item.workerName]?.latest_review?.tag === "review_fail" ? badge("badge-err", label("reviewFailed")) : ""}
-${item.independentReviewNeeded ? badge("badge-warn", label("independentReview")) : ""}
-${item.reviewSeq ? jump(item.reviewSeq) : ""}
+${!unsubmittedBlockedDraft && !item.merged && snap.deliverables?.[item.workerName]?.latest_review?.tag === "review_fail" ? badge("badge-err", label("reviewFailed")) : ""}
+${item.independentReviewNeeded && !unsubmittedBlockedDraft ? badge("badge-warn", label("independentReview")) : ""}
+${item.reviewSeq && !unsubmittedBlockedDraft ? jump(item.reviewSeq) : ""}
 </div>
 ${blockedBanner}
 ${repeatGateCard}
-${item.reviewText ? `<details><summary>${words("审校证据", "Review evidence")} · <code title="${esc(item.reviewedSha ?? "—")}">${esc(shortSha(item.reviewedSha))}</code></summary><p class="review-text">${esc(item.reviewText)}</p></details>` : ""}
-${item.dirtyFiles.length ? `<div class="muted mono">${item.dirtyFiles.map(esc).join(" · ")}</div>` : ""}
+${item.reviewText && !unsubmittedBlockedDraft ? `<details><summary>${words("审校证据", "Review evidence")} · <code title="${esc(item.reviewedSha ?? "—")}">${esc(shortSha(item.reviewedSha))}</code></summary><p class="review-text">${esc(item.reviewText)}</p></details>` : ""}
+${visibleDirtyFiles.length ? `<div class="muted mono">${visibleDirtyFiles.map(esc).join(" · ")}</div>` : item.dirtyFiles.length ? `<div class="muted">${words("部分文件路径已隐藏", "Some file paths are hidden")}</div>` : ""}
 ${readOnly ? "" : `<div class="pill-row">
-${item.independentReviewNeeded ? `<button ${buttonAttrs("review-candidates")} data-worker="${worker}">${label("reviewCandidates")}</button>` : ""}
+${item.independentReviewNeeded && !unsubmittedBlockedDraft ? `<button ${buttonAttrs("review-candidates")} data-worker="${worker}">${label("reviewCandidates")}</button>` : ""}
 <button ${buttonAttrs("copy-merge")} data-worker="${worker}" ${disabled}>${label("copyMerge")}</button>
 <button ${buttonAttrs("safe-merge", "btn btn-sm-pad btn-primary delivery-cta")} data-worker="${worker}" data-expected-sha="${esc(item.headSha || "")}" ${disabled}>${label("safeMerge")}</button>
 </div>`}</article>`;

@@ -7362,6 +7362,112 @@ describe("Poly Swarm UI view models", () => {
     assert.ok(html.includes("已合入") || html.includes("Merged"));
   });
 
+  it("shows a safe, current-turn blocked draft receipt without offering a retry", () => {
+    const turn = {
+      id: "turn-current",
+      swarm_id: "sw-test",
+      worker_name: "analyst",
+      backend: "codex",
+      model: null,
+      mode: "write",
+      trigger_seq: 12,
+      prompt_preview: "",
+      status: "completed",
+      error_kind: "permission_denied",
+      error_message: "EPERM: operation not permitted, open '/Users/private/project/.git/index.lock'",
+      output_text: null,
+      structured_json: null,
+      session_id_used: null,
+      session_id_returned: null,
+      duration_ms: 10,
+      tool_calls_count: 2,
+      started_at: 1_700_000_000_000,
+      ended_at: 1_700_000_000_010,
+    } satisfies TurnRecord;
+    const worker = makeWorker({ name: "analyst", state: "error", latest_turn: turn, last_error: turn.error_message });
+    const blocked = { ...boardMessage(13, "blocked", worker.name), turn_id: turn.id, text: "[blocked] commit failed at /Users/private/project/.git/index.lock token=secret-123" };
+    const oldReview = { ...boardMessage(8, "review_fail", "reviewer"), text: "[review_fail] old revision finding" };
+    const oldReviewer = makeWorker({
+      name: "reviewer",
+      role: "verifier",
+      review_of: worker.name,
+      state: "waiting",
+      latest_turn: { ...turn, id: "turn-old-review", worker_name: "reviewer", trigger_seq: 7, error_kind: "none", error_message: null, started_at: 1_000, ended_at: 1_005 },
+    });
+    const snap = makeSnapshot({
+      workers: [worker, oldReviewer],
+      board_tail: [oldReview, blocked],
+      deliverables: {
+        analyst: {
+          worker_name: worker.name,
+          branch: "poly-swarm/sw-test/analyst",
+          target_branch: "main",
+          head_sha: "a".repeat(40),
+          head_oid: "a".repeat(40),
+          dirty: true,
+          dirty_verified: true,
+          dirty_files: ["src/fix.ts", "/Users/private/project/.git/index.lock", "../outside.txt"],
+          latest_review: oldReview,
+          reviewed_sha: "b".repeat(40),
+          needs_independent_reviewer: true,
+          sha_matches: false,
+          stale: false,
+          deliverable_id: "draft-1",
+          lifecycle_state: "draft",
+        },
+      },
+    });
+
+    const html = renderDeliverablesPanel(snap, false);
+    assert.match(html, /交付仍是草稿/);
+    assert.match(html, /src\/fix\.ts/);
+    assert.match(html, /Git 提交被本机权限拒绝（index\.lock）/);
+    assert.match(html, /未生成交付提交 SHA，正式审校尚未启动/);
+    assert.match(html, /下一步负责人：协调者/);
+    assert.match(html, /不会因这次拒绝自动重试/);
+    assert.doesNotMatch(html, /old revision finding|审校未通过 FAIL|review_fail/);
+    assert.doesNotMatch(html, /待独立只读审校 PENDING|Strict readonly review PENDING|交付提交 SHA[^<]*a{7}/);
+    assert.doesNotMatch(html, /Users\/private|outside\.txt|secret-123|data-action="review-candidates"/);
+
+    const inFlightReviewer = makeWorker({
+      ...oldReviewer,
+      state: "working",
+      latest_turn: { ...oldReviewer.latest_turn!, id: "turn-review-current", status: "running", ended_at: null },
+    });
+    const reviewInFlightHtml = renderDeliverablesPanel({ ...snap, workers: [worker, inFlightReviewer] }, false);
+    assert.doesNotMatch(reviewInFlightHtml, /未生成交付提交 SHA，正式审校尚未启动/);
+  });
+
+  it("does not project an old blocked message onto a newer author turn", () => {
+    const turn = {
+      id: "turn-new",
+      swarm_id: "sw-test",
+      worker_name: "analyst",
+      backend: "codex",
+      model: null,
+      mode: "write",
+      trigger_seq: 20,
+      prompt_preview: "",
+      status: "completed",
+      error_kind: "none",
+      error_message: null,
+      output_text: null,
+      structured_json: null,
+      session_id_used: null,
+      session_id_returned: null,
+      duration_ms: 10,
+      tool_calls_count: 1,
+      started_at: 1_700_000_000_000,
+      ended_at: 1_700_000_000_010,
+    } satisfies TurnRecord;
+    const worker = makeWorker({ name: "analyst", state: "waiting", latest_turn: turn });
+    const oldBlock = { ...boardMessage(10, "blocked", worker.name), turn_id: "turn-old", text: "[blocked] old failure" };
+    const snap = makeSnapshot({ workers: [worker], board_tail: [oldBlock] });
+
+    const html = renderDeliverablesPanel(snap, false);
+    assert.doesNotMatch(html, /交付仍是草稿|old failure|该席位报告阻塞/);
+  });
+
   it("renders v0.6 3-station Team Flow canvas, 2-pill campus dock, host-aware council badges, and advanced rules modal", () => {
     const prior = getPreferences();
     try {
