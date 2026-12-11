@@ -1234,7 +1234,7 @@ export function createPolySwarmMcpServer(
                 `- ${formatWorkerReceiptLabel(w)} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}${w.repeat_repair_gate ? ` repeat_gate=${w.repeat_repair_gate.status}(sha=${w.repeat_repair_gate.source_oid.slice(0, 8)},verdict=#${w.repeat_repair_gate.verdict_seq},findings=${w.repeat_repair_gate.finding_ids.join(",")})` : ""}`,
             );
             return okJson(
-              `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)}\n${lines.join("\n") || "(no workers)"}`,
+              `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)} | pending_approvals=${snap.pending_approval_count ?? 0}\n${lines.join("\n") || "(no workers)"}`,
               snap as unknown as Record<string, unknown>,
             );
           }

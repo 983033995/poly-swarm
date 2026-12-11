@@ -540,6 +540,19 @@ export interface IdleTimeoutControl {
 const CLI_KILL_GRACE_MS = 3_000;
 const CLI_KILL_DRAIN_MS = 300;
 
+/** A worker is a new seat, not a continuation of its host conversation. Only
+ * an explicitly supplied per-seat profile directory survives this filter. */
+export function workerProcessEnv(overrides: Record<string, string> = {}, replace = false): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...(replace ? {} : process.env), PATH: buildAugmentedPath(), ...overrides };
+  for (const key of Object.keys(env)) {
+    if (/^(?:POLY_SWARM_|ANTIGRAVITY_|CODEX_THREAD_ID$)/i.test(key) &&
+        !(key === "POLY_SWARM_PROFILE_DIR" && Object.hasOwn(overrides, key))) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
 export function spawnStreamingCli(params: {
   command: string;
   args: string[];
@@ -560,11 +573,7 @@ export function spawnStreamingCli(params: {
   return new Promise((resolve, reject) => {
     const child = spawn(params.command, params.args, {
       cwd: params.cwd,
-      env: {
-        ...(params.replaceEnv ? {} : process.env),
-        PATH: buildAugmentedPath(),
-        ...params.env,
-      },
+      env: workerProcessEnv(params.env, params.replaceEnv),
       detached: true,
       stdio: [useStdinPipe ? "pipe" : "ignore", "pipe", "pipe"],
     });

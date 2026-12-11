@@ -387,6 +387,7 @@ export function renderPendingApprovalCards(
       <div class="approval-card-title">${esc(t("toolApprovalTitle"))} · ${esc(item.title)}</div>
       <div class="approval-card-kinds"><span class="badge badge-warn">${esc(item.action_kind)}</span><span class="badge">${label("pendingApproval")}</span></div>
       <pre class="approval-preview">${esc(item.preview)}</pre>
+      <small>${label("approvalScope")}</small>
       ${buttons.length ? `<div class="approval-actions">${buttons.join("")}</div>` : ""}
     </article>`;
   });

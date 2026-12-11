@@ -2382,6 +2382,11 @@ console.log(JSON.stringify({
       const dash = await engine.getDashboardSnapshot(swarm.id);
       assert.equal(dash.pending_approval_count, 1);
       assert.equal(dash.pending_approvals?.[0]?.title, "Edit app.ts");
+      assert.equal(dash.ui_focus.worker_name, "dev");
+      const notices = await engine.waitForBoard({ swarm_id: swarm.id, since: 0, mentions_only_for: "coordinator", timeout_ms: 300 });
+      const notice = notices.find(m => m.tag === "system" && m.text.includes("等待工具审批"));
+      assert.ok(notice);
+      assert.doesNotMatch(notice.text, /Edit app|patch <script>|action_token/);
       assert.equal(dash.ui_action_token, engine.getUiActionToken());
       assert.equal(dash.workers.find((worker) => worker.name === "dev")?.pending_approval_count, 1);
       assert.equal(dash.workers.find((worker) => worker.name === "dev")?.takeover?.supported, false);

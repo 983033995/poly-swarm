@@ -167,6 +167,9 @@ echo '{"models":[{"id":"custom-trae","display_name":"TRAE Custom"}]}'
     fs.writeFileSync(path.join(dir, "src", "secrets", "private-data.json"), "{}");
     fs.writeFileSync(path.join(outside, "note-outside.md"), "");
     fs.symlinkSync(outside, path.join(dir, "docs"), "dir");
+    fs.mkdirSync(path.join(dir, "packages", "ui", "source", "v1"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "packages", "ui", "source", "v1", "widget.ts"), "");
+    fs.symlinkSync(path.join(dir, "packages", "ui", "source", "v1"), path.join(dir, "app"), "dir");
     const fake = path.join(dir, "agy-fixture");
     fs.writeFileSync(fake, `#!/usr/bin/env node
 const assert = require("node:assert/strict");
@@ -176,6 +179,10 @@ const instructions = args[args.indexOf("-p") + 1];
 assert.equal(args[args.indexOf("--mode") + 1], "plan");
 assert.ok(!args.includes("--dangerously-skip-permissions"));
 assert.match(instructions, /Locate before reading/);
+assert.ok(instructions.includes("packages/ui/source/v1/widget.ts"));
+assert.equal(process.env.POLY_SWARM_HOST, undefined);
+assert.equal(process.env.CODEX_THREAD_ID, undefined);
+assert.equal(process.env.ANTIGRAVITY_SESSION, undefined);
 assert.ok(instructions.includes("desktop/native/cloud.mjs"));
 assert.match(instructions, /"README.md"/);
 assert.match(instructions, /"tests\\/test_media_pipeline.py"/);
@@ -187,7 +194,7 @@ process.stdout.write(JSON.stringify({event:"result",result:{status:"success",res
 `, { mode: 0o700 });
     const adapter = new AgyAdapter();
     const input = { prompt: "Find the playout implementation.", cwd: dir, mode: "readonly" as const,
-      timeoutMs: 4000, hookMetricsDir: dir, onEvent: () => {}, override: { command: fake } };
+      timeoutMs: 4000, hookMetricsDir: dir, onEvent: () => {}, override: { command: fake, env: { POLY_SWARM_HOST: "fixture", CODEX_THREAD_ID: "fixture", ANTIGRAVITY_SESSION: "fixture" } } };
     const result = await adapter.runTurn(input);
     assert.equal(result.ok, true, result.errorMessage ?? undefined);
     assert.equal(result.outputText, "verified known path");

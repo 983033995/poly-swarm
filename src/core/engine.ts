@@ -631,6 +631,15 @@ export class PolySwarmEngine extends EventEmitter {
     super();
     this.db = params.db;
     this.approvals = new ApprovalManager(this.db, {
+      onWritePending: (swarmId, workerName) => {
+        // Board waiters need a signal, not the private command, paths, or an approval capability.
+        const { message } = this.db.postBoardMessage({
+          swarm_id: swarmId, sender: "coordinator", tag: "system", suppress_wake: true,
+          text: `@coordinator [system] ${workerName} 正等待工具审批，请在该成员的工作台详情处理本次请求。`,
+        });
+        this.setUiFocus({ swarm_id: swarmId, worker_name: workerName, tab: "detail" });
+        this.emit("board:message", message);
+      },
       onPendingChanged: (swarmId) => {
         this.emit("approval:pending", { swarmId });
       },

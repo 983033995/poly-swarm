@@ -47,9 +47,14 @@ function readonlyWorkspacePaths(cwd: string): string {
   for (const relative of candidates) {
     const absolute = path.join(root, relative);
     try {
-      // Do not offer names obtained by following a symlink, even one inside the workspace.
-      if (fs.realpathSync(absolute) !== absolute) continue;
-      const dir = fs.opendirSync(absolute);
+      // Report canonical paths only. A checkout alias may point at another
+      // visible source directory here, never at Git metadata or outside it.
+      const canonical = fs.realpathSync.native(absolute);
+      const hintRoot = path.relative(root, canonical).split(path.sep).join("/");
+      if (path.isAbsolute(hintRoot) || hintRoot.split("/").some(part =>
+        part.startsWith(".") || /^(?:node_modules|vendor|dist(?:-tests)?|build|out|target|coverage|cache|runtime)$/i.test(part) ||
+        /(?:^|[ ._@-])(?:secrets?|tokens?|credentials?|private[-_]?keys?)(?:$|[ ._@-])/i.test(part))) continue;
+      const dir = fs.opendirSync(canonical);
       const entries: string[] = [];
       try {
         for (let i = 0; i < 80; i++) {
@@ -58,7 +63,7 @@ function readonlyWorkspacePaths(cwd: string): string {
           const name = entry.name;
           if (!/^[\p{L}\p{N}][\p{L}\p{N} ._@-]{0,79}$/u.test(name)) continue;
           if (/(?:^|[ ._@-])(?:secrets?|tokens?|credentials?|private[-_]?keys?)(?:$|[ ._@-])/i.test(name)) continue;
-          const child = path.posix.join(relative, name);
+          const child = path.posix.join(hintRoot, name);
           if (entry.isFile() && entries.length < 12 &&
               /\.(?:md|txt|py|ts|tsx|js|jsx|mjs|cjs|go|rs|rb|java|swift|yaml|yml|toml|json|sql|sh|vue|svelte|css|html)$/i.test(name)) {
             entries.push(child);
@@ -74,7 +79,7 @@ function readonlyWorkspacePaths(cwd: string): string {
   }
   const listing: string[] = [];
   let bytes = 0;
-  for (const name of names) {
+  for (const name of new Set(names)) {
     const line = JSON.stringify(name);
     bytes += Buffer.byteLength(line) + 1;
     if (bytes > 3000) break;
