@@ -74,6 +74,12 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* WorkBuddy reports a ceiling for inline cards; keep long teams scrollable within it. */
+:root[data-host="workbuddy"] .inline-shell {
+  max-height: var(--workbuddy-inline-max-height, none);
+  overflow-y: auto;
+}
+
 .inline-header,
 .badge-brand,
 .inline-tools,

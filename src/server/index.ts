@@ -131,7 +131,7 @@ async function main(): Promise<void> {
       ? `${buildWorkbenchUrl(address.port, flags.host, swarmId ?? undefined)}#${new URLSearchParams({ action_token: engine.getUiActionToken() })}`
       : undefined;
   };
-  const createMcpServer = () => createPolySwarmMcpServer(engine, workbenchUrl, isCodexHost);
+  const createMcpServer = () => createPolySwarmMcpServer(engine, workbenchUrl, isCodexHost, { host: flags.host });
   let socketServer: net.Server | undefined;
 
   const cleanup = () => {
