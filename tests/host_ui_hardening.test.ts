@@ -932,7 +932,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
     }
   });
 
-  it("decouples avatars_3d from assets_studio.generated.ts with safe inline SVG fallbacks", async () => {
+  it("embeds only built-in employee portraits in the compact inline card and keeps safe SVG fallbacks", async () => {
     const avatarsSrc = fs.readFileSync(path.join(ROOT, "src", "ui", "avatars_3d.ts"), "utf8");
     assert.equal(
       /from\s+["'][^"']*assets_studio\.generated/.test(avatarsSrc),
@@ -943,11 +943,24 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
     const inlineHtml = fs.readFileSync(path.join(ROOT, "dist", "inline-nodes.html"), "utf8");
     const dashboardHtml = fs.readFileSync(path.join(ROOT, "dist", "dashboard.html"), "utf8");
     const studioSrc = fs.readFileSync(path.join(ROOT, "src", "ui", "assets_studio.generated.ts"), "utf8");
-    for (const key of ["STUDIO_BG_URI", "STUDIO_DESK_GIFS", "STUDIO_DESK_STATIC_URIS", "STUDIO_AVATAR_URIS"]) {
-      const m = studioSrc.slice(studioSrc.indexOf(key)).match(/data:image\/\w+;base64,([A-Za-z0-9+/=]{24})/);
-      assert.ok(m, `Expected ${key} base64 snippet in assets_studio.generated.ts`);
-      assert.equal(inlineHtml.includes(m[1]!), false, `dist/inline-nodes.html must not embed ${key}`);
-      assert.equal(dashboardHtml.includes(m[1]!), true, `dist/dashboard.html must retain ${key}`);
+    const snippetsFor = (key: string) => {
+      const start = studioSrc.indexOf(`export const ${key}`);
+      assert.notEqual(start, -1, `Expected ${key} in assets_studio.generated.ts`);
+      const next = studioSrc.indexOf("\nexport const ", start + 1);
+      const block = studioSrc.slice(start, next < 0 ? undefined : next);
+      return [...block.matchAll(/data:image\/\w+;base64,([A-Za-z0-9+/=]{24})/g)].map((m) => m[1]!);
+    };
+    const avatarSnippets = snippetsFor("STUDIO_AVATAR_URIS");
+    assert.ok(avatarSnippets.length >= 5, "Expected the built-in employee portrait set");
+    for (const snippet of avatarSnippets) {
+      assert.equal(inlineHtml.includes(snippet), true, "Compact inline cards must use built-in employee portraits");
+      assert.equal(dashboardHtml.includes(snippet), true, "The workbench must retain its built-in employee portraits");
+    }
+    for (const key of ["STUDIO_BG_URI", "STUDIO_DESK_GIFS", "STUDIO_DESK_STATIC_URIS"]) {
+      const [snippet] = snippetsFor(key);
+      assert.ok(snippet, `Expected ${key} asset data`);
+      assert.equal(inlineHtml.includes(snippet), false, `dist/inline-nodes.html must not embed ${key}`);
+      assert.equal(dashboardHtml.includes(snippet), true, `dist/dashboard.html must retain ${key}`);
     }
 
     const prevStudio = registerStudioAssets(null);

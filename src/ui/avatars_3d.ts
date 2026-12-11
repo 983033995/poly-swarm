@@ -153,15 +153,23 @@ export interface StudioAssetsBundle {
 }
 
 let registeredStudioAssets: StudioAssetsBundle | null = null;
+let registeredEmployeeAvatarAssets: Record<string, string> | null = null;
 
 /**
- * Registers full 3D studio raster assets for the workbench surface.
- * Lightweight inline surfaces omit `assets_studio.generated.ts` and rely on inline SVG fallbacks.
+ * Registers the full 3D studio bundle for workbench views.
+ * Compact inline surfaces can register employee portraits separately and fall back for other assets.
  */
 export function registerStudioAssets(assets: StudioAssetsBundle | null): StudioAssetsBundle | null {
   const prev = registeredStudioAssets;
   registeredStudioAssets = assets;
   return prev;
+}
+
+/** Registers only the employee portraits for compact surfaces that omit the full studio bundle. */
+export function registerEmployeeAvatarAssets(avatars: Record<string, string> | null): Record<string, string> | null {
+  const previous = registeredEmployeeAvatarAssets;
+  registeredEmployeeAvatarAssets = avatars;
+  return previous;
 }
 
 const CLASSIC_FALLBACK_STYLE: Record<StudioClassicAvatarId, { bg: string; accent: string; initial: string }> = {
@@ -270,7 +278,7 @@ export function employeeAvatarDataUri(params: EmployeeAvatarIdentity): string {
     name: params.name,
     role: params.role,
   });
-  const studio = registeredStudioAssets?.avatars;
+  const studio = registeredEmployeeAvatarAssets ?? registeredStudioAssets?.avatars;
   return studio?.[charId] ?? studio?.aria ?? CLASSIC_FALLBACK_AVATAR_URIS[charId];
 }
 

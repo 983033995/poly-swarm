@@ -9,7 +9,8 @@ import type {
   WorkerState,
   WorkerSummary,
 } from "../shared/types.js";
-import { renderBrandLogoSvg, renderEmployeeAvatarSvg } from "./avatars_3d.js";
+import { STUDIO_AVATAR_URIS } from "./assets_studio.generated.js";
+import { registerEmployeeAvatarAssets, renderBrandLogoSvg, renderEmployeeAvatarSvg } from "./avatars_3d.js";
 import { readBrowserWorkbench } from "./browser_workbench.js";
 import { applyPreferences, getLanguage, getPreferences, hydratePreferences, t } from "./i18n.js";
 import { esc, renderMarkdown } from "./markdown.js";
@@ -57,6 +58,8 @@ import {
   type PendingDetailRetry,
   type TurnCatchUpController,
 } from "./polling.js";
+
+registerEmployeeAvatarAssets(STUDIO_AVATAR_URIS);
 
 const MAX_INLINE_TURN_EVENTS = 200;
 const MAX_INLINE_CATCHUP_BATCHES = 2;
