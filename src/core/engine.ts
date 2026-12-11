@@ -107,6 +107,11 @@ import { extractBlockedAction } from "./adapters/permissions.js";
 import { AdapterRegistry, REAL_BACKEND_IDS } from "./adapters/registry.js";
 import { AgyAccounts, isDisabledAgyAccount, type AgyLaunchProfile } from "./agy_accounts.js";
 import {
+  AGY_ACCOUNT_VERIFICATION_GUIDANCE,
+  isAgyAccountVerificationRequired,
+  sanitizeAgyErrorMessage,
+} from "./agy_account_verification.js";
+import {
   BUILTIN_REAL_BACKEND_IDS,
   DEFAULT_ROUTES,
   deleteCustomAgentSpec,
@@ -431,7 +436,7 @@ function requiresExplicitWorkerRetry(worker: WorkerRecord, db: PolySwarmDB): boo
   const reason = worker.last_error ?? "";
   return worker.state === "error" && (isMissingWorkerEnvironment(reason) ||
     Boolean(worker.agy_account_id && (isDisabledAgyAccount(reason) ||
-      reason.includes("The selected AGY company is disabled."))) ||
+      isAgyAccountVerificationRequired(reason) || reason.includes("The selected AGY company is disabled."))) ||
     Boolean(worker.company_id && /company .*?(?:disabled|cooling)/i.test(reason)));
 }
 
@@ -5223,6 +5228,22 @@ export class PolySwarmEngine extends EventEmitter {
 
       let res = await this.executeSingleTurn(swarmId, worker, triggerSeq, undefined, claimEpoch, attempt > 0);
       if (res.handledStaleTarget) return;
+      if (!res.ok && worker.backend === "agy" && isAgyAccountVerificationRequired(res.errorMessage ?? "")) {
+        const until = Date.now() + this.config.cooldownMs;
+        if (worker.agy_account_id) {
+          const id = companyIdFor(worker.agy_account_id);
+          const existing = this.db.listAgyCompanies().find((company) => company.id === id)?.cooldown_until ?? 0;
+          this.db.setAgyCompanyCooldown(id, Math.max(existing, until));
+        } else if (worker.company_id) {
+          const existing = this.db.getCompany(worker.company_id)?.cooldown_until ?? 0;
+          this.db.setCompanyCooldown(worker.company_id, Math.max(existing, until), AGY_ACCOUNT_VERIFICATION_GUIDANCE);
+        } else {
+          const existing = this.db.getBackendHealth("agy")?.cooldown_until ?? 0;
+          this.db.setBackendCooldown("agy", Math.max(existing, until), AGY_ACCOUNT_VERIFICATION_GUIDANCE);
+        }
+        res = { ...res, ok: false, outputText: "", errorKind: "auth_error",
+          errorMessage: AGY_ACCOUNT_VERIFICATION_GUIDANCE };
+      }
       // Retrying the same read-only backend does not enable cross-backend fallback.
       if (res.errorKind === "connection_error" && worker.backend === "cursor" &&
           !res.outputText.trim() && res.toolCallsCount === 0 && isReadonlyRole(worker.role) && !this.isShutdown &&
@@ -6176,9 +6197,11 @@ export class PolySwarmEngine extends EventEmitter {
           this.requireAgyCompany(companyIdFor(worker.agy_account_id));
           agyProfile = this.agyAccounts.prepare(worker.agy_account_id);
         } catch (err) {
+          const errorMessage = err instanceof Error ? err.message : "Unable to prepare the bound AGY account.";
+          const verificationRequired = isAgyAccountVerificationRequired(errorMessage);
           return Promise.resolve<AdapterRunResult>({
-            ok: false, outputText: "", errorKind: "config_error",
-            errorMessage: err instanceof Error ? err.message : "Unable to prepare the bound AGY account.",
+            ok: false, outputText: "", errorKind: verificationRequired ? "auth_error" : "config_error",
+            errorMessage: verificationRequired ? AGY_ACCOUNT_VERIFICATION_GUIDANCE : sanitizeAgyErrorMessage(errorMessage),
             usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: null },
             durationMs: 0, toolCallsCount: 0, exitCode: 1,
           });
@@ -6406,6 +6429,14 @@ export class PolySwarmEngine extends EventEmitter {
             };
           }
         }
+      }
+
+      if (worker.backend === "agy" && res.errorMessage) {
+        const verificationRequired = isAgyAccountVerificationRequired(res.errorMessage);
+        res = verificationRequired
+          ? { ...res, ok: false, outputText: "", finalReply: null, errorKind: "auth_error",
+              errorMessage: AGY_ACCOUNT_VERIFICATION_GUIDANCE }
+          : { ...res, errorMessage: sanitizeAgyErrorMessage(res.errorMessage) };
       }
 
       // Readonly enforcement for verifier/researcher
@@ -6705,6 +6736,20 @@ export class PolySwarmEngine extends EventEmitter {
 
       let body = (managedDevelopment ? (res.finalReply ?? (mode === "write" ? res.outputText : null)) : res.outputText) || "(no text output)";
       let tag = inferMessageTag(body);
+      if (!managedDevelopment && !scheduled && mode === "write" && worker.backend === "codex" &&
+          isIsolatedWriteSeat(worker) && res.finalReply !== undefined) {
+        // The Codex transcript joins progress and reply text. Only the terminal
+        // reply can trigger a submission; postMessage still checks the Git HEAD.
+        const reply = res.finalReply?.trim();
+        const terminalTag = reply ? inferMessageTag(reply.split(/\r?\n/, 1)[0]!) : "update";
+        if (terminalTag === "done") {
+          body = reply!;
+          tag = "done";
+        } else if (tag === "blocked" || terminalTag === "stall" || tag === "done") {
+          body = reply || "(no terminal delivery confirmation)";
+          tag = terminalTag === "blocked" || terminalTag === "stall" ? terminalTag : "update";
+        }
+      }
       let forceSuppressWake = false;
       if (worker.role === "verifier" && res.finalReply !== undefined && (pinnedReview || scheduled?.phase === "review")) {
         const reply = res.finalReply?.trim();
@@ -8442,7 +8487,9 @@ export class PolySwarmEngine extends EventEmitter {
     const company = this.db.listAgyCompanies().find((c) => c.id === id);
     if (!company) throw new Error("The selected AGY company does not exist.");
     if (!company.enabled) throw new Error("The selected AGY company is disabled.");
-    if ((company.cooldown_until ?? 0) > Date.now()) throw new Error("The selected AGY company is cooling down after reaching its quota.");
+    if ((company.cooldown_until ?? 0) > Date.now()) {
+      throw new Error(`The selected AGY company is cooling down until ${new Date(company.cooldown_until!).toISOString()}.`);
+    }
     return company;
   }
 

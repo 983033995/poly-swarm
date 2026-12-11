@@ -101,6 +101,8 @@ function lifecycleBadgeText(key: string, count: number | null): LifecycleBadgeTe
       return { text: zh ? "待审校" : "Awaiting review", tone: "info" };
     case "changes_requested":
       return { text: zh ? "需返修" : "Changes requested", tone: "err" };
+    case "unsubmitted_draft":
+      return { text: zh ? "未提交草稿" : "Unsubmitted draft", tone: "warn" };
     case "coding":
       return { text: zh ? "编码中" : "Coding", tone: "info" };
     case "superseded":

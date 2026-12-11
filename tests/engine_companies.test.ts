@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { AdapterRunInput, AdapterRunResult, WorkerAdapter } from "../src/core/adapters/base.js";
 import { AdapterRegistry } from "../src/core/adapters/registry.js";
+import { AgyAccounts } from "../src/core/agy_accounts.js";
 import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
@@ -257,6 +258,79 @@ describe("automatic Talent Park scheduling", () => {
       assert.equal((await plan("rigorous")).primary, null);
       assert.deepEqual(captures.map((capture) => capture.length), [0, 0, 0]);
     } finally { await engine.shutdown(); db.close(); }
+  });
+
+  it("cools only the bound AGY account, redacts verification links, and requires an explicit retry", async () => {
+    const repoRoot = await initRepo();
+    const dataDir = makeTempDir("poly-agy-verification-cooldown-");
+    const configPath = path.join(dataDir, "backends.json");
+    fs.writeFileSync(configPath, JSON.stringify({
+      cooldownMs: 60_000,
+      backends: Object.fromEntries(["claude-code", "codebuddy", "codex", "cursor", "grok", "opencode", "qoder", "trae"]
+        .map((id) => [id, { enabled: false }])),
+    }));
+    const profile = { home: dataDir, sandbox: "(version 1)" };
+    const accounts = {
+      list: () => [], assertAvailable: () => {}, prepare: () => profile,
+      prepareForLaunch: async () => profile,
+    } as unknown as AgyAccounts;
+    const db = new PolySwarmDB(dataDir);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(configPath), agyAccounts: accounts });
+    const accountId = "a".repeat(24);
+    const otherAccountId = "b".repeat(24);
+    const companyId = `agy-${accountId}`;
+    const rawDiagnostic = "Eligibility check failed: Your current account is not eligible for Antigravity. Verify at https://accounts.example.invalid/verify?access_token=fixture-secret&state=fixture-state";
+    let launches = 0;
+    try {
+      installFakeAdapter(engine, "agy");
+      const adapters = (engine.registry as unknown as { adapters: Map<BackendId, WorkerAdapter> }).adapters;
+      adapters.get("agy")!.runTurn = async () => {
+        launches++;
+        if (launches === 1) return {
+          ok: false, outputText: "", errorKind: "auth_error", errorMessage: rawDiagnostic,
+          usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, cost_usd: null },
+          durationMs: 1, toolCallsCount: 0, exitCode: 1,
+        };
+        return {
+          ok: true, outputText: "[done] Browser verification completed.", sessionId: "agy-verified",
+          errorKind: "none", usage: { accuracy: "estimated", input_tokens: 1, output_tokens: 1, cost_usd: null },
+          durationMs: 1, toolCallsCount: 0, exitCode: 0,
+        };
+      };
+      await engine.refreshBackends();
+      engine.addAgyCompanies([accountId, otherAccountId]);
+      const swarm = await engine.createSwarm({ title: "AGY account verification", repo_root: repoRoot });
+      const { worker } = await engine.addWorker({
+        swarm_id: swarm.id, name: "agy-seat", role: "author", backend: "agy", company_id: companyId,
+        workspace_mode: "inherit", brief: "Check account-bound work.",
+      });
+      await waitForCondition(() => db.listWorkerTurns(swarm.id, worker.name).some((turn) => turn.status === "failed"));
+
+      const failedTurn = db.getLatestWorkerTurn(swarm.id, worker.name)!;
+      const company = db.listAgyCompanies().find((item) => item.id === companyId)!;
+      assert.ok((company.cooldown_until ?? 0) > Date.now());
+      assert.equal(company.enabled, true, "verification must cool the bound account without disabling it");
+      assert.equal(db.listAgyCompanies().find((item) => item.id === `agy-${otherAccountId}`)?.cooldown_until, null);
+      assert.equal(db.getBackendHealth("agy")?.cooldown_until, null, "an account failure must not cool the global backend");
+      assert.match(failedTurn.error_message ?? "", /browser check/i);
+      assert.doesNotMatch(failedTurn.error_message ?? "", /https?:|fixture-secret|fixture-state/);
+      const blocked = db.readBoardTail(swarm.id).find((message) => message.tag === "blocked");
+      assert.match(blocked?.text ?? "", /open.+Google|official/i);
+      assert.doesNotMatch(blocked?.text ?? "", /https?:|fixture-secret|fixture-state/);
+
+      engine.handleCompaniesRequest({ op: "clear_cooldown", id: companyId });
+      await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "update", text: "@agy-seat continue" });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(db.listWorkerTurns(swarm.id, worker.name).length, 1, "ordinary updates must not retry an account-verification failure");
+
+      await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "@agy-seat retry after browser verification" });
+      await waitForCondition(() => db.listWorkerTurns(swarm.id, worker.name).length === 2 &&
+        db.getLatestWorkerTurn(swarm.id, worker.name)?.status === "completed");
+      assert.equal(launches, 2);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
   });
 
   it("keeps a separately configured company eligible when the default account is disabled or cooling", async () => {

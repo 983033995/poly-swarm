@@ -861,8 +861,11 @@ export function workerLifecycleBadge(w: WorkerSummary, snap: DashboardSnapshot):
     if (state === "submitted") return { key: "submitted", count: null };
     if (state === "merged") return { key: "merged", count: mergedCount || 1 };
     if (mergedCount > 0 && state === null && w.state !== "working") return { key: "merged", count: mergedCount };
-    if (w.state === "working" || (state === "draft" && workerHasDirtyDraft(w, snap))) {
+    if (w.state === "working") {
       return { key: "coding", count: null };
+    }
+    if (w.state === "waiting" && state === "draft" && workerHasDirtyDraft(w, snap)) {
+      return { key: "unsubmitted_draft", count: null };
     }
     if (w.state === "stopped") return { key: "stopped", count: null };
     return { key: "idle", count: null };
