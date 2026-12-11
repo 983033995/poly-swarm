@@ -1941,7 +1941,15 @@ emit({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } });
         const message = deliveryMessage()!;
         assert.equal(message.tag, tag, message.text);
         const revision = db.getOpenDeliverable(worker.id);
-        assert.equal(revision?.source_oid, sha);
+        // This commit predates the worker turn. A terminal refusal preserves
+        // it in the checkout without registering it as a submitted delivery.
+        assert.equal((await runGit(worker.workspace_path, ["rev-parse", "HEAD"])).stdout.trim(), sha);
+        if (tag === "blocked") {
+          assert.equal(revision?.state, "draft");
+          assert.equal(revision?.source_oid, null);
+        } else {
+          assert.equal(revision?.source_oid, sha);
+        }
         assert.equal(revision?.submit_seq, tag === "done" ? message.seq : null);
         if (tag === "done") assert.equal(message.text, `@coordinator [done] commit: ${sha}`);
         if (tag === "blocked") assert.equal(message.text, "@coordinator [blocked] Input needed before delivery.");
