@@ -202,9 +202,11 @@ function sameProfile(p: ScheduledStaffProfile | undefined, expected: ScheduledSt
 async function prepareSeat(engine: PolySwarmEngine, run: Run, p: ScheduledStaffProfile, name: string, inputs?: WorkerInputs) {
   const existing = engine.db.getWorker(run.swarm_id, name);
   if (existing) {
-    const persisted = engine.db.getAppKv<WorkerInputs & { lookupResults?: unknown }>(`worker-inputs:${existing.id}`);
+    const persisted = engine.db.getAppKv<WorkerInputs & { lookupResults?: unknown; workspaceLookupResults?: unknown }>(`worker-inputs:${existing.id}`);
     if (persisted) {
-      const { lookupResults: _lookupResults, ...storedInputs } = persisted;
+      // These results are derived at dispatch time and stored beside the request inputs.
+      // Strip them before parsing the immutable request with the strict input schema.
+      const { lookupResults: _lookupResults, workspaceLookupResults: _workspaceLookupResults, ...storedInputs } = persisted;
       if (hash(WORKER_INPUTS.parse(storedInputs)) !== hash(inputs ? WORKER_INPUTS.parse(inputs) : undefined)) {
         throw new Error("既有席位的材料输入与固定分工不一致，不能启动。");
       }
