@@ -348,6 +348,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
     };
 
     const docListeners = new Map<string, Array<{ fn: unknown; capture: boolean }>>();
+    const windowListeners = new Map<string, Set<unknown>>();
     const mockButtons = new Map<string, () => Promise<void>>();
     const parseButtons = (html: string, sel: string) => {
       const attr = sel === "[data-action]" ? "data-action" : "data-global-tab";
@@ -435,6 +436,13 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
 
     const replaceCalls: string[] = [];
     const postHeadersFromApp: Array<{ url: string; headers: Record<string, string> }> = [];
+    const makeMockLocation = (search: string, hash = "") => {
+      const location = { origin: "http://127.0.0.1:4100", pathname: "/", search, hash };
+      Object.defineProperty(location, "href", {
+        get: () => `${location.origin}${location.pathname}${location.search}${location.hash}`,
+      });
+      return location;
+    };
     const mockHistory = {
       state: null as unknown,
       replaceState: (s: unknown, _t: string, u: string | URL) => {
@@ -446,13 +454,21 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       },
     };
     const mockWindow: Record<string, unknown> = {
-      location: { origin: "http://127.0.0.1:4100", pathname: "/", search: "?surface=global", hash: "" },
+      location: makeMockLocation("?surface=global"),
       history: mockHistory,
       matchMedia: (q: string) => makeMediaList(q),
       setTimeout: mockSetTimeout,
       clearTimeout: mockClearTimeout,
       requestAnimationFrame: () => 0,
       cancelAnimationFrame: () => {},
+      addEventListener: (type: string, fn: unknown) => {
+        const listeners = windowListeners.get(type) ?? new Set<unknown>();
+        listeners.add(fn);
+        windowListeners.set(type, listeners);
+      },
+      removeEventListener: (type: string, fn: unknown) => {
+        windowListeners.get(type)?.delete(fn);
+      },
     };
     mockWindow.parent = mockWindow;
 
@@ -567,6 +583,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       dashboardTitles.push("Session1-Initial", "Session1-Poll", "Session2-Initial", "Session2-Poll");
       await startDashboard();
       assert.equal(dashboardFetchCount, 1);
+      assert.equal(windowListeners.get("hashchange")?.size, 1);
       assert.equal(docListeners.get("visibilitychange")?.length, 1);
       assert.equal(docListeners.get("keydown")?.length, 1);
       assert.equal(docListeners.get("wheel")?.length, 1);
@@ -577,11 +594,26 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       assert.equal(mediaListeners.get("(min-width: 960px)")?.size, 1);
       assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size, 1);
       assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size, 1);
+
+      // A Gemini browser handoff can add the action token after this HTTP page is already running.
+      // The hashchange must capture it, scrub the fragment, and authorize the next write.
+      const handedOffToken = "c".repeat(48);
+      mockWindow.location = makeMockLocation("?surface=global", `#action_token=${handedOffToken}`);
+      for (const listener of windowListeners.get("hashchange") ?? []) {
+        (listener as (event: Event) => void)({ type: "hashchange" } as Event);
+      }
+      assert.equal((mockWindow.location as { hash: string }).hash, "");
+      assert.equal(replaceCalls.at(-1), "http://127.0.0.1:4100/?surface=global");
+      await clickRendered("data-action", "toggle-language");
+      assert.equal(postHeadersFromApp.at(-1)?.url, "/api/preferences");
+      assert.equal(postHeadersFromApp.at(-1)?.headers["X-Poly-Swarm-Action-Token"], handedOffToken);
+
       await firePollTimer();
       assert.equal(dashboardFetchCount, 2);
 
       disposeEmbeddedWorkbench();
       assert.equal(timers.size, 0, "dispose must cancel active poll timers");
+      assert.equal(windowListeners.get("hashchange")?.size ?? 0, 0);
       assert.equal(docListeners.get("visibilitychange")?.length ?? 0, 0);
       assert.equal(docListeners.get("keydown")?.length ?? 0, 0);
       assert.equal(docListeners.get("wheel")?.length ?? 0, 0);
@@ -596,6 +628,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       // keep periodic polling alive, and register exactly 1 copy of each listener.
       await startDashboard();
       assert.equal(dashboardFetchCount, 3);
+      assert.equal(windowListeners.get("hashchange")?.size, 1);
       assert.ok(mockRoot.innerHTML.includes("build-dash-3"), "re-entered startDashboard must render fresh snapshot");
       assert.equal(docListeners.get("keydown")?.length, 1);
       assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size, 1);

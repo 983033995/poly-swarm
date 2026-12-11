@@ -40,7 +40,7 @@ export function parseSafeLocalWorkbenchUrl(rawUrl: string): URL | null {
 }
 
 const focusScript = (app: string, safari: boolean) =>
-  `on run argv\nset {o,p,n,u} to {item 1 of argv,item 2 of argv,item 3 of argv,item 4 of argv}\nif application "${app}" is running then\ntell application "${app}"\nrepeat with w in windows\n${safari ? "" : "set i to 0\n"}repeat with t in tabs of w\n${safari ? "" : "set i to i+1\n"}set c to (URL of t as text)\nif c is o or c starts with p then\nif c is not n and c is not u then set URL of t to u\n${safari ? "set current tab of w to t" : "set active tab index of w to i"}\nset index of w to 1\nactivate\nreturn "focused"\nend if\nend repeat\nend repeat\nend tell\nend if\nreturn "not_found"\nend run`;
+  `on run argv\nset {o,p,u} to {item 1 of argv,item 2 of argv,item 3 of argv}\nif application "${app}" is running then\ntell application "${app}"\nrepeat with w in windows\n${safari ? "" : "set i to 0\n"}repeat with t in tabs of w\n${safari ? "" : "set i to i+1\n"}set c to (URL of t as text)\nif c is o or c starts with p then\n-- Replace tokenless public URLs; keep an already-authorized exact URL in place.\nif c is not u then set URL of t to u\n${safari ? "set current tab of w to t" : "set active tab index of w to i"}\nset index of w to 1\nactivate\nreturn "focused"\nend if\nend repeat\nend repeat\nend tell\nend if\nreturn "not_found"\nend run`;
 
 export async function openLocalWorkbenchUrl(
   rawUrl: string,
@@ -56,7 +56,7 @@ export async function openLocalWorkbenchUrl(
   for (const [app, safari] of [["Google Chrome", false], ["Microsoft Edge", false], ["Brave Browser", false], ["Safari", true]] as const) {
     if (!["/Applications", "/System/Applications", path.join(home, "Applications")].some((d) => exists(path.join(d, `${app}.app`)))) continue;
     try {
-      const { stdout } = await run("osascript", ["-e", focusScript(app, safari), "--", parsed.origin, `${parsed.origin}/`, `${parsed.origin}${parsed.pathname}${parsed.search}`, parsed.href], { timeout: 2500 });
+      const { stdout } = await run("osascript", ["-e", focusScript(app, safari), "--", parsed.origin, `${parsed.origin}/`, parsed.href], { timeout: 2500 });
       if (stdout.trim() === "focused") return { status: "focused", browser: app };
     } catch { /* fallback */ }
   }
