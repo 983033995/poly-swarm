@@ -141,11 +141,19 @@ it("runs independent authors and review obligations concurrently and gates an ex
       if (!("swarm_id" in value)) throw new Error("Missing run");
       return value;
     };
-    const take = (needle: string, index = 0) => waitFor(
-      () => registry.calls.filter(c => c.input.prompt.includes("Current Trigger Message") &&
-        c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle))[index],
-      `Expected assignment: ${needle} / ${index}: ${registry.calls.length}`,
-    );
+    const take = async (needle: string, index = 0) => {
+      try {
+        return await waitFor(
+          () => registry.calls.filter(c => c.input.prompt.includes("Current Trigger Message") &&
+            c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle))[index],
+          `Expected assignment: ${needle} / ${index}`,
+        );
+      } catch (error) {
+        const current = await status();
+        const tasks = current.tasks.map(task => `${task.id}:${task.state}${task.error ? ` (${task.error.slice(0, 160)})` : ""}`);
+        throw new Error(`${String(error)}; calls=${registry.calls.length}; state=${current.state}; tasks=${tasks.join(", ")}`);
+      }
+    };
     const commit = async (input: AdapterRunInput, file: string, content: string) => {
       await fs.writeFile(path.join(input.cwd, file), content);
       await git(input.cwd, "add", file);

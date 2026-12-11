@@ -375,13 +375,46 @@ function onMessageBody(msg) {
         send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
       }
       const afterExit = logPath + ".after";
-      const kid = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); setTimeout(() => { require('fs').writeFileSync(process.argv[1], 'after-exit'); }, 40); setInterval(()=>{}, 1000);", afterExit], {
-        stdio: "inherit",
+      const disconnected = afterExit + ".disconnected";
+      const kidCode = [
+        "const fs = require('node:fs');",
+        "process.on('SIGTERM', () => {});",
+        "process.on('message', (message) => { if (message === 'disconnect') process.send('disconnect-ready'); });",
+        "process.once('disconnect', () => {",
+        "  fs.writeFileSync(process.argv[1] + '.disconnected', 'disconnected');",
+        "  setTimeout(() => fs.writeFileSync(process.argv[1], 'after-exit'), 40);",
+        "});",
+        "setInterval(() => {}, 1000);",
+        "process.send('ready');",
+      ].join("\\n");
+      const kid = spawn(process.execPath, ["-e", kidCode, afterExit], {
+        stdio: ["inherit", "inherit", "inherit", "ipc"],
       });
       marks.grandchild = kid.pid || 0;
       marks.leaderExit = 1;
       dump();
-      process.exit(0);
+      kid.on("message", (message) => {
+        if (message === "ready") {
+          kid.send("disconnect");
+          return;
+        }
+        if (message !== "disconnect-ready") return;
+        kid.disconnect();
+        const deadline = Date.now() + 2000;
+        const waitForDisconnect = () => {
+          if (require("node:fs").existsSync(disconnected)) {
+            process.exit(0);
+            return;
+          }
+          if (Date.now() >= deadline) {
+            process.stderr.write("helper IPC disconnect handshake timed out\\n");
+            process.exit(1);
+            return;
+          }
+          setTimeout(waitForDisconnect, 5);
+        };
+        waitForDisconnect();
+      });
       return;
     }
     if (scenario === "group-kill") {
