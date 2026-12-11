@@ -562,12 +562,19 @@ function hostFromHint(hint: string): { host: HostClientKind; vendor_family: stri
 }
 
 export function detectHostContext(opts?: {
+  explicitHost?: string | null;
   clientName?: string | null;
   dataDir?: string | null;
   env?: Record<string, string | undefined>;
   transport?: "mcp" | "http";
 }): HostContext {
   const clientName = normOpt(opts?.clientName);
+  const explicit = opts?.explicitHost ? hostFromHint(opts.explicitHost) : null;
+  if (explicit) return { ...explicit, client_name: clientName };
+  if (opts?.explicitHost?.trim().toLowerCase() === "generic") {
+    return { host: "unknown", vendor_family: null, client_name: clientName };
+  }
+
   const envHost = opts?.env?.POLY_SWARM_HOST ? hostFromHint(opts.env.POLY_SWARM_HOST) : null;
   if (envHost) return { ...envHost, client_name: clientName };
 
@@ -582,7 +589,7 @@ export function detectHostContext(opts?: {
   if (normalizedDir.includes(".gemini/antigravity") || normalizedDir.includes("/antigravity")) {
     return { host: "antigravity", vendor_family: "google", client_name: clientName };
   }
-  if (normalizedDir.includes("/gemini-app") || normalizedDir.includes("/.poly-swarm/gemini")) {
+  if (/(?:^|\/)gemini-app(?:\/|$)/.test(normalizedDir) || /\/\.poly-swarm\/gemini(?:\/|$)/.test(normalizedDir)) {
     return { host: "gemini-app", vendor_family: "google", client_name: clientName };
   }
   if (normalizedDir.includes("/.codex") || normalizedDir.includes("/codex/")) {

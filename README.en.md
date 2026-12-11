@@ -58,7 +58,10 @@ pnpm install --frozen-lockfile
 | **Antigravity (MCP App)** | `pnpm run install-plugin` | Reopen Antigravity and ask Poly Swarm to inspect backends or open the workbench (inline chat cards + side/global workbench). |
 | **Codex desktop (macOS)** | `pnpm run install-codex-plugin` | Installs the per-user LaunchAgent and **Poly Swarm Local** marketplace plugin; invoke `@Poly Swarm` in a new chat. |
 | **WorkBuddy (macOS)** | `pnpm run install-workbuddy-plugin` | Shares employee/account rosters via `--share-talent` and exposes a dedicated local workbench port. |
+| **Gemini App (macOS)** | `pnpm run install-gemini-plugin` | Starts a dedicated local service and prints MCP bridge settings; register the command in Gemini App's local MCP connector. `poly_swarm_open` and `poly_swarm_hub` open the workbench in a local browser. |
 | **Local browser dashboard** | `pnpm run build` | Run `node dist/server.mjs --data-dir ~/.poly-swarm/data --http-port 8799`, then visit `http://127.0.0.1:8799` (loopback only). |
+
+The Gemini installer does not edit Gemini configuration files or register the connector for you. Copy the command and args from `~/.poly-swarm/gemini-app/mcp.json` into Gemini App's local MCP connector. The authorization token is passed only to the local browser action and is omitted from chat receipts.
 
 ### Zero-cost preview prompt
 

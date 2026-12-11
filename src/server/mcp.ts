@@ -87,6 +87,8 @@ import type {
 
 export const APP_URI = "ui://poly-swarm/dashboard.html";
 export const INLINE_APP_URI = "ui://poly-swarm/inline-nodes.html";
+const GEMINI_OPEN_DEDUPE_MS = 30_000;
+const recentGeminiWorkbenchOpens = new Map<string, number>();
 
 /** Accepts every builtin backend, `custom:<slug>`, and `mock` without pinning a static enum. */
 const BACKEND_ENUM = z.string().refine((value) => isValidBackendId(value), {
@@ -429,17 +431,59 @@ function formatSwarmRosterReceipt(
 
 export function createPolySwarmMcpServer(
   engine: PolySwarmEngine,
-  getWorkbenchUrl?: (swarmId?: string) => string | undefined,
+  getLocalWorkbenchUrl?: (swarmId?: string) => string | undefined,
   codex = false,
+  options?: { host?: string; openWorkbenchUrl?: (url: string) => Promise<Record<string, unknown>> },
 ): McpServer {
   const server = new McpServer({
     name: "poly-swarm",
     version: engine.version,
   }, {
-    instructions: "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.",
+    instructions: options?.host === "gemini-app"
+      ? "In Gemini App, use poly_swarm_open or poly_swarm_hub to open the Poly Swarm workbench locally. The local browser action carries its authorization URL on this machine; never request or reproduce its action token in chat."
+      : "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.",
   });
   const workflowRunner = new WorkflowRunner(engine);
-  const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : undefined);
+  const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : options?.host !== "generic" ? options?.host : undefined);
+  const isGemini = () => options?.host === "generic" ? false : options?.host
+    ? options.host === "gemini-app"
+    : engine.resolveHostContext({ clientName: detectedClientName(), transport: "mcp" }).host === "gemini-app";
+  const stripActionToken = (url: string): string => {
+    try {
+      const parsed = new URL(url);
+      const params = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+      params.delete("action_token");
+      parsed.hash = params.size > 0 ? params.toString() : "";
+      return parsed.href;
+    } catch {
+      return url;
+    }
+  };
+  const getWorkbenchUrl = (swarmId?: string) => {
+    const url = getLocalWorkbenchUrl?.(swarmId);
+    return url && isGemini() ? stripActionToken(url) : url;
+  };
+  const tryOpen = async (url?: string) => {
+    if (!url || !isGemini() || !options?.openWorkbenchUrl) return undefined;
+    const key = stripActionToken(url);
+    const now = Date.now();
+    for (const [openedUrl, openedAt] of recentGeminiWorkbenchOpens) {
+      if (now - openedAt >= GEMINI_OPEN_DEDUPE_MS) recentGeminiWorkbenchOpens.delete(openedUrl);
+    }
+    const openedAt = recentGeminiWorkbenchOpens.get(key);
+    if (openedAt !== undefined && now - openedAt < GEMINI_OPEN_DEDUPE_MS) {
+      return { status: "skipped", reason: "already_opened_recently" };
+    }
+    const result = await options.openWorkbenchUrl(url).catch(() => ({ status: "failed", reason: "browser_open_failed" }));
+    if (result.status === "opened" || result.status === "focused") {
+      recentGeminiWorkbenchOpens.set(key, now);
+      if (recentGeminiWorkbenchOpens.size > 64) {
+        const oldestKey = recentGeminiWorkbenchOpens.keys().next().value;
+        if (oldestKey) recentGeminiWorkbenchOpens.delete(oldestKey);
+      }
+    }
+    return result;
+  };
   const runDevelopmentPlan = async (raw: z.infer<typeof DEVELOPMENT_PLAN_OPERATION>, extra: unknown) => {
     const hints = extractHostSessionHints(extra);
     if (hints.conversationId && raw.conversation_id && hints.conversationId !== raw.conversation_id) {
@@ -563,10 +607,16 @@ export function createPolySwarmMcpServer(
         ? `Opened Poly Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}): ${snapshot.workers.length} worker(s), ${snapshot.usage_totals.total_tokens} tokens.`
         : codex ? "没有找到这个 Codex 聊天的任务。请使用聊天中的派发记录，或打开 Poly Swarm 总控查看历史。"
           : `Poly Swarm ready. Select a team or swarm to continue. ${snapshot.backends.filter((b) => b.installed === 1).length} CLI backend(s) detected.`;
-      const workbenchUrl = snapshot.swarm && getWorkbenchUrl?.(snapshot.swarm.id);
-      return okJson(`${summary} Match: ${snapshot.match_reason}.${codex && workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`, {
+      const geminiApp = isGemini();
+      const geminiGlobal = geminiApp && (surface === "global" || !snapshot.swarm);
+      const workbenchUrl = geminiGlobal ? getWorkbenchUrl?.() : snapshot.swarm ? getWorkbenchUrl?.(snapshot.swarm.id) : undefined;
+      const localWorkbenchUrl = geminiGlobal ? getLocalWorkbenchUrl?.() : snapshot.swarm ? getLocalWorkbenchUrl?.(snapshot.swarm.id) : undefined;
+      const workbenchOpen = await tryOpen(geminiApp ? localWorkbenchUrl : workbenchUrl);
+      const label = surface === "global" || !snapshot.swarm ? "打开 Poly Swarm 总控" : "打开本次工作台";
+      return okJson(`${summary} Match: ${snapshot.match_reason}.${(codex || geminiApp) && workbenchUrl ? `\n[${label}](${workbenchUrl})` : ""}`, {
         ...(snapshot as unknown as Record<string, unknown>),
         ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+        ...(workbenchOpen ? { workbench_open: workbenchOpen } : {}),
       });
     },
   );
@@ -603,11 +653,13 @@ export function createPolySwarmMcpServer(
       });
       const onlineCount = snapshot.backends.filter((b) => b.installed === 1).length;
       const summary = `Poly Swarm Global HR Hub: ${onlineCount}/${snapshot.backends.length} CLI vendor(s) ready, ${(snapshot.teams ?? []).length} project team(s).`;
-      const workbenchUrl = codex ? getWorkbenchUrl?.() : undefined;
+      const workbenchUrl = (codex || isGemini()) ? getWorkbenchUrl?.() : undefined;
+      const workbenchOpen = await tryOpen(isGemini() ? getLocalWorkbenchUrl?.() : workbenchUrl);
       return okJson(workbenchUrl ? `${summary}\n[打开 Poly Swarm 总控](${workbenchUrl})` : summary, {
         ...(snapshot as unknown as Record<string, unknown>),
         surface: "global",
         ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+        ...(workbenchOpen ? { workbench_open: workbenchOpen } : {}),
       });
     },
   );

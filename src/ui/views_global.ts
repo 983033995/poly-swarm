@@ -1771,6 +1771,8 @@ export function renderTeamCards(teams: TeamSummary[], options: TeamCardRenderOpt
           })));
           const latest = preferredWave ?? waves.find((wave) => wave.id === team.active_swarm_id) ?? waves[0];
           const active = waves.find((wave) => wave.id === team.active_swarm_id) ?? latest;
+          const liveActive = waves.find((wave) => wave.id === team.active_swarm_id && wave.status === "active")
+            ?? waves.find((wave) => wave.status === "active") ?? null;
           const current = is_bound_to_current || options.currentTeam === team.id;
           const target = (wave: typeof latest) => `data-team-id="${esc(team.id)}"${wave ? ` data-swarm-id="${esc(wave.id)}"` : ""}`;
           const disabled = options.busy ? "disabled" : "";
@@ -1817,6 +1819,7 @@ export function renderTeamCards(teams: TeamSummary[], options: TeamCardRenderOpt
         <time class="muted" title="${esc(new Date(team.updated_at).toLocaleString(lang))}">${esc(formatRelativeTime(team.updated_at, lang))}</time>
         <div class="pill-row">
           ${latest ? `<button type="button" class="btn btn-sm-pad" data-action="open-history-swarm" ${target(latest)}>${esc(t("archiveReviewWave"))}</button>` : ""}
+          ${intent === "browse" && liveActive ? renderEnterWorkbenchButton(liveActive.id, team.id, Boolean(options.busy), "") : ""}
           ${attachBtn}
         </div>
       </footer>
@@ -1825,6 +1828,24 @@ export function renderTeamCards(teams: TeamSummary[], options: TeamCardRenderOpt
       )
       .join("") || `<p class="muted">${label("noRecords")}</p>`
   );
+}
+
+function renderEnterWorkbenchButton(
+  swarmId: string,
+  teamId: string | null | undefined,
+  busy = false,
+  suffix = " ›",
+): string {
+  return `<button type="button" class="btn btn-sm-pad btn-primary" data-action="enter-workbench" data-swarm-id="${esc(swarmId)}"${teamId ? ` data-team-id="${esc(teamId)}"` : ""}${busy ? " disabled" : ""}>${words("进入实时工作台", "Enter live workbench")}${suffix}</button>`;
+}
+
+function renderArchiveWaveActions(
+  wave: ConversationWaveSummary,
+  opts: { busy: boolean; reviewPrimaryWhenInactive?: boolean },
+): string {
+  const isActive = wave.swarm.status === "active";
+  const reviewCls = isActive || !opts.reviewPrimaryWhenInactive ? "btn btn-sm-pad" : "btn btn-sm-pad btn-primary";
+  return `<button type="button" class="${reviewCls}" data-action="open-history-swarm" data-swarm-id="${esc(wave.swarm.id)}" ${wave.team_id ? `data-team-id="${esc(wave.team_id)}"` : ""}>${esc(t("archiveReviewWave"))} ›</button>${isActive ? renderEnterWorkbenchButton(wave.swarm.id, wave.team_id, opts.busy) : ""}`;
 }
 
 export interface ArchiveViewState {
@@ -2179,7 +2200,7 @@ function renderSessionArchiveDetail(
       </div>
       <div class="pill-row">
         ${w.is_manual_assignment ? `<button type="button" class="btn btn-sm-pad" data-action="unassign-wave-conv" data-swarm-id="${esc(w.swarm.id)}" ${disabled}>${esc(t("archiveUnassign"))}</button>` : ""}
-        <button type="button" class="btn btn-sm-pad btn-primary" data-action="open-history-swarm" data-swarm-id="${esc(w.swarm.id)}" ${w.team_id ? `data-team-id="${esc(w.team_id)}"` : ""}>${esc(t("archiveReviewWave"))} ›</button>
+        ${renderArchiveWaveActions(w, { busy: state.busy, reviewPrimaryWhenInactive: true })}
       </div>
     </article>`;
   }).join("") || `<p class="muted">${esc(t("noRecords"))}</p>`;
@@ -2337,7 +2358,7 @@ export function renderGlobalHistory(snap: DashboardSnapshot, stateOrBusy: Archiv
                     </div>
                     <div class="pill-row">
                       ${assignSelect}
-                      <button type="button" class="btn btn-sm-pad" data-action="open-history-swarm" data-swarm-id="${esc(w.swarm.id)}" ${w.team_id ? `data-team-id="${esc(w.team_id)}"` : ""}>${esc(t("archiveReviewWave"))} ›</button>
+                      ${renderArchiveWaveActions(w, { busy: archiveState.busy })}
                     </div>
                   </article>`;
                 }).join("")}
