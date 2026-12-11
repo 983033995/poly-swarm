@@ -1,6 +1,6 @@
-export declare function installGeminiPlugin(options?: {
+export declare function installGeminiPlugin(options: {
   root?: string;
-  home?: string;
+  home: string;
   platform?: NodeJS.Platform;
   domain?: string;
   userId?: number;

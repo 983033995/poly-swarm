@@ -102,7 +102,7 @@ import {
 } from "./adapters/base.js";
 import { ApprovalManager } from "./approvals.js";
 import { buildTerminalTakeover } from "./terminal_takeover.js";
-import { getStaticFallbackModels } from "./adapters/models.js";
+import { getStaticFallbackModels, MODEL_CATALOG_TIMEOUT_MS } from "./adapters/models.js";
 import { extractBlockedAction } from "./adapters/permissions.js";
 import { AdapterRegistry, REAL_BACKEND_IDS } from "./adapters/registry.js";
 import { AgyAccounts, isDisabledAgyAccount, type AgyLaunchProfile } from "./agy_accounts.js";
@@ -9319,9 +9319,15 @@ export class PolySwarmEngine extends EventEmitter {
         const adapter = this.registry.get(id);
         const override = this.config.backends[id];
         const fallback = id === "codex" ? [] : getStaticFallbackModels(id, override);
+        let timer: NodeJS.Timeout | undefined;
         try {
           const rawList = adapter.listAvailableModels
-            ? await adapter.listAvailableModels(override)
+            ? await Promise.race([
+                adapter.listAvailableModels(override),
+                new Promise<BackendModelOption[]>((resolve) => {
+                  timer = setTimeout(() => resolve(fallback), MODEL_CATALOG_TIMEOUT_MS);
+                }),
+              ])
             : fallback;
           const configured = override?.defaultModel?.trim();
           const seen = new Set<string>();
@@ -9358,6 +9364,8 @@ export class PolySwarmEngine extends EventEmitter {
           return [id, merged] as const;
         } catch {
           return [id, fallback] as const;
+        } finally {
+          if (timer) clearTimeout(timer);
         }
       }),
     );

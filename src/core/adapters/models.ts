@@ -89,6 +89,8 @@ function stripAnsi(str: string): string {
   return str.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
 }
 
+export const MODEL_CATALOG_TIMEOUT_MS = 5_000;
+
 export async function runCliListCmd(
   binaryPath: string,
   args: string[],
@@ -97,7 +99,8 @@ export async function runCliListCmd(
 ): Promise<string | null> {
   try {
     const { stdout, stderr } = await execFileAsync(binaryPath, args, {
-      timeout: timeoutMs,
+      timeout: Math.min(timeoutMs, MODEL_CATALOG_TIMEOUT_MS),
+      killSignal: "SIGKILL",
       maxBuffer: 2 * 1024 * 1024,
       env: workerProcessEnv(opts?.env),
     });

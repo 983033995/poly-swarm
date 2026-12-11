@@ -68,17 +68,19 @@ it("calls poly_swarm_open directly and applies the returned focus for the same t
   assert.equal(state.sidebarBusy, false);
 });
 
-it("ignores a stale focus response and still releases queued focus", async () => {
+it("leaves a rebound card and its focus queue untouched when the old response arrives", async () => {
   const state = makeState({ lastFocusSeq: 11 });
   let settle: ((value: { ui_focus: UiFocusState }) => void) | undefined;
   const { io, focuses, counters } = makeIo(() => new Promise((resolve) => { settle = resolve; }));
   const opening = openWorkBuddyPanelViaTool(state, io);
+  // bindSwarm clears the old busy flag and focus queue as soon as it changes epoch.
   state.bindEpoch += 1;
+  state.sidebarBusy = false;
   settle!({ ui_focus: focus("sw-7f6f49cd", 12) });
   assert.equal(await opening, false);
   assert.deepEqual(focuses, []);
   assert.equal(state.sidebarBusy, false);
-  assert.equal(counters.drains, 1);
+  assert.deepEqual(counters, { renders: 1, drains: 0 });
 });
 
 it("does not let an old request clear the new task's busy state", async () => {

@@ -133,9 +133,10 @@ function assemble(paths) {
   }));
 }
 
-export async function installGeminiPlugin(options = {}) {
+export async function installGeminiPlugin(options) {
+  if (!options?.home || !path.isAbsolute(options.home)) throw new Error("An explicit absolute installation home is required.");
   const root = path.resolve(options.root ?? path.resolve(import.meta.dirname, ".."));
-  const home = options.home ?? os.homedir();
+  const home = options.home;
   const platform = options.platform ?? process.platform;
   const domain = options.domain ?? `gui/${options.userId ?? process.getuid?.()}`;
   const runCommand = options.runCommand ?? command;
@@ -211,6 +212,6 @@ export async function installGeminiPlugin(options = {}) {
 
 const directEntry = process.argv[1] && path.basename(process.argv[1]) === "install-gemini-plugin.mjs" &&
   pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (directEntry) {
-  installGeminiPlugin().catch((err) => { console.error(err.message); process.exitCode = 1; });
+if (directEntry && !process.env.NODE_TEST_CONTEXT) {
+  installGeminiPlugin({ home: os.homedir() }).catch((err) => { console.error(err.message); process.exitCode = 1; });
 }

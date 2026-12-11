@@ -344,6 +344,25 @@ fs.writeFileSync(file,JSON.stringify(a));
     await assert.rejects(managed.prepareForLaunch(id), /Authorize this account again/);
   });
 
+  it("returns the other model catalogs while a single backend stalls", async (t) => {
+    const dir = makeTempDir("poly-catalog-timeout-");
+    const db = new PolySwarmDB(dir);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(dir, "config.json")) });
+    try {
+      // Model discovery is local-fixture only; no installed vendor binary is invoked.
+      t.mock.method(engine.registry, "get", (id: string) => ({
+        listAvailableModels: () => id === "agy" ? new Promise(() => {})
+          : Promise.resolve([{ id: "fixture-model", label: "fixture model", source: "detected" }]),
+      }));
+      const catalogs = await engine.listAllBackendModels(true);
+      assert.ok(catalogs.agy?.some(m => m.source === "fallback"));
+      assert.ok(catalogs.codex?.some(m => m.id === "fixture-model" && m.source === "detected"));
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   it("migrates legacy seats and keeps AGY company settings, execution and usage separate", { skip: process.platform !== "darwin" }, async () => {
     const dataDir = makeTempDir("poly-agy-");
     const source = fs.realpathSync(makeTempDir("poly-agy-vault-"));
