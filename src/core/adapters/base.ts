@@ -17,6 +17,7 @@ import type {
 } from "../../shared/types.js";
 import { buildAugmentedPath, type BackendOverrideConfig } from "../config.js";
 import { agyProfileCommand, type AgyLaunchProfile } from "../agy_accounts.js";
+import { isAgyAccountVerificationRequired } from "../agy_account_verification.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -451,6 +452,7 @@ export function classifyError(params: {
   if (/agent turn stopped after repeated resume attempts made no progress|^\s*(?:error:\s*)?\[unavailable\]\s*$/m.test(combined)) {
     return "connection_error";
   }
+  if (params.backend === "agy" && isAgyAccountVerificationRequired(combined)) return "auth_error";
   if (
     /\b401\b|\b403\b|unauthorized|not logged in|login required|authentication required|please use \/login|please run \/login|invalid api key|auth_unavailable|not authenticated|workspace trust required|do you trust the contents of this directory|no trae auth token|headless codebase git authentication failed/.test(
       combined,
@@ -515,7 +517,7 @@ export async function probeBinaryVersion(
   try {
     const { stdout, stderr } = await execFileAsync(binaryPath, versionArgs, {
       timeout: 3000,
-      env: { ...process.env, PATH: buildAugmentedPath() },
+      env: workerProcessEnv(),
     });
     const text = (stdout || stderr || "").trim();
     return text.split(/\r?\n/)[0]?.slice(0, 120) || null;
@@ -542,6 +544,19 @@ export interface IdleTimeoutControl {
 const CLI_KILL_GRACE_MS = 3_000;
 const CLI_KILL_DRAIN_MS = 300;
 
+/** A worker is a new seat, not a continuation of its host conversation. Only
+ * an explicitly supplied per-seat profile directory survives this filter. */
+export function workerProcessEnv(overrides: Record<string, string> = {}, replace = false): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...(replace ? {} : process.env), PATH: buildAugmentedPath(), ...overrides };
+  for (const key of Object.keys(env)) {
+    if (/^(?:POLY_SWARM_|ANTIGRAVITY_|CODEX_THREAD_ID$)/i.test(key) &&
+        !(key === "POLY_SWARM_PROFILE_DIR" && Object.hasOwn(overrides, key))) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
 export function spawnStreamingCli(params: {
   command: string;
   args: string[];
@@ -562,11 +577,7 @@ export function spawnStreamingCli(params: {
   return new Promise((resolve, reject) => {
     const child = spawn(params.command, params.args, {
       cwd: params.cwd,
-      env: {
-        ...(params.replaceEnv ? {} : process.env),
-        PATH: buildAugmentedPath(),
-        ...params.env,
-      },
+      env: workerProcessEnv(params.env, params.replaceEnv),
       detached: true,
       stdio: [useStdinPipe ? "pipe" : "ignore", "pipe", "pipe"],
     });

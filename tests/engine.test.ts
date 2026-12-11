@@ -1873,6 +1873,68 @@ console.log(JSON.stringify({
     }
   });
 
+  it("uses only the terminal Codex author reply to recognize a formal delivery", async () => {
+    const repo = await initTempRepo();
+    const db = new PolySwarmDB(makeTempDir("poly-delivery-output-data-"));
+    const fakeCodex = path.join(makeTempDir("poly-delivery-output-bin-"), "fake-codex.mjs");
+    fs.writeFileSync(fakeCodex, `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli fixture");
+  process.exit(0);
+}
+readFileSync(0, "utf8");
+const replyMode = readFileSync("app.ts", "utf8");
+const premature = replyMode.includes("author-progress");
+const terminalBlocked = replyMode.includes("author-progress-blocked");
+const sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+const message = (text, phase) =>
+  emit({ type: "item.completed", item: { type: "agent_message", text, phase } });
+message(premature ? "[done] commit: " + sha + "\\n" : "[update] Inspecting the revision.", "commentary");
+message(terminalBlocked ? "[blocked] Input needed before delivery." : premature ? "Still checking the revision." : "[done] commit: " + sha, "final_answer");
+emit({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } });
+`, { mode: 0o755 });
+    const config: PolySwarmConfig = {
+      ...loadPolySwarmConfig("/nonexistent-path"),
+      backends: { codex: { command: fakeCodex } },
+    };
+    const engine = new PolySwarmEngine({ db, config });
+    try {
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({ title: "Author delivery framing", repo_root: repo, base_branch: "main" });
+      for (const [name, brief, tag] of [
+        ["author-terminal", "fixture-terminal-done", "done"],
+        ["author-progress", "fixture-progress-only", "update"],
+        ["author-progress-blocked", "fixture-terminal-blocked", "blocked"],
+      ] as const) {
+        const { worker } = await engine.addWorker({
+          swarm_id: swarm.id, name, role: "author", backend: "codex", workspace_mode: "share", brief: "",
+        });
+        fs.writeFileSync(path.join(worker.workspace_path, "app.ts"), `export const author = ${JSON.stringify(name)};\n`);
+        await runGit(worker.workspace_path, ["add", "app.ts"]);
+        await runGit(worker.workspace_path, ["commit", "-m", "Deliver fixture revision"]);
+        const sha = (await runGit(worker.workspace_path, ["rev-parse", "HEAD"])).stdout.trim();
+        await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `@${name} ${brief}` });
+        const deliveryMessage = () => db.readBoardTail(swarm.id).find((message) => message.sender === name && message.turn_id);
+        await waitForCondition(() => Boolean(deliveryMessage()));
+        const message = deliveryMessage()!;
+        assert.equal(message.tag, tag, message.text);
+        const revision = db.getOpenDeliverable(worker.id);
+        assert.equal(revision?.source_oid, sha);
+        assert.equal(revision?.submit_seq, tag === "done" ? message.seq : null);
+        if (tag === "done") assert.equal(message.text, `@coordinator [done] commit: ${sha}`);
+        if (tag === "blocked") assert.equal(message.text, "@coordinator [blocked] Input needed before delivery.");
+      }
+    } finally {
+      engine.shutdown();
+      const active = (engine as unknown as { activeTurnPromises: Map<string, Promise<unknown>> }).activeTurnPromises;
+      await Promise.allSettled([...active.values()]);
+      db.close();
+    }
+  });
+
   it("resumes pending dispatches on restart while warning instead of re-running uncertain write dispatches", async () => {
     const repo = await initTempRepo();
     const dataDir = makeTempDir("poly-eng-resume-data-");
@@ -2474,9 +2536,15 @@ console.log(JSON.stringify({
     const engine = new PolySwarmEngine({ db, config });
     installApprovalMock(engine);
     let approvalRequests = 0;
+    let pendingNotice: ReturnType<typeof engine.waitForBoard> | undefined;
     const requestApproval = engine.approvals.requestApproval.bind(engine.approvals);
     engine.approvals.requestApproval = (async (...args: Parameters<typeof engine.approvals.requestApproval>) => {
       approvalRequests += 1;
+      const id = args[0].swarmId;
+      pendingNotice = engine.waitForBoard({
+        swarm_id: id, since: db.readBoardTail(id, 1)[0]?.seq ?? 0,
+        mentions_only_for: "coordinator", timeout_ms: 5000,
+      });
       return requestApproval(...args);
     }) as typeof engine.approvals.requestApproval;
     try {
@@ -2494,6 +2562,12 @@ console.log(JSON.stringify({
       const dash = await engine.getDashboardSnapshot(swarm.id);
       assert.equal(dash.pending_approval_count, 1);
       assert.equal(dash.pending_approvals?.[0]?.title, "Edit app.ts");
+      assert.equal(dash.ui_focus.worker_name, "dev");
+      assert.ok(pendingNotice);
+      const notices = await pendingNotice;
+      const notice = notices.find(m => m.tag === "system" && m.text.includes("等待工具审批"));
+      assert.ok(notice);
+      assert.doesNotMatch(notice.text, /Edit app|patch <script>|action_token/);
       assert.equal(dash.ui_action_token, engine.getUiActionToken());
       assert.equal(dash.workers.find((worker) => worker.name === "dev")?.pending_approval_count, 1);
       assert.equal(dash.workers.find((worker) => worker.name === "dev")?.takeover?.supported, false);

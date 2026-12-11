@@ -172,6 +172,7 @@ export class ApprovalManager {
     private readonly db: PolySwarmDB,
     private readonly opts?: {
       onPendingChanged?: (swarmId: string) => void;
+      onWritePending?: (swarmId: string, workerName: string) => void;
       defaultTimeoutMs?: number;
     },
   ) {}
@@ -375,6 +376,7 @@ export class ApprovalManager {
         if (signal.aborted) onAbort();
         else signal.addEventListener("abort", onAbort, { once: true });
       }
+      if (this.waiters.has(record.id)) this.opts?.onWritePending?.(ctx.swarmId, ctx.workerName);
       this.opts?.onPendingChanged?.(ctx.swarmId);
     });
   }

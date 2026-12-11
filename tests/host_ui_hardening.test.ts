@@ -13,11 +13,22 @@ import {
   renderMiniOfficeSvg,
 } from "../src/ui/avatars_3d.js";
 import {
+  buildWorkbenchSyncUrl,
+  canReturnToSessionFromGlobal,
+  effectiveSurface,
+  resolveLiveWorkbenchSwarm,
+  switchStateToGlobal,
+  switchStateToWorkbench,
+  type SurfaceSwitchState,
+} from "../src/ui/swarm_view_model.js";
+import {
   renderAgyCompanyImport,
   renderAdvancedRulesModal,
   renderCompanyEditorModal,
   renderCustomAgentEditorModal,
+  renderGlobalHistory,
   renderStaffEditorModal,
+  renderTeamCards,
 } from "../src/ui/views_global.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -129,6 +140,27 @@ function makeDummySnapshot(overrides: Partial<DashboardSnapshot> = {}): Dashboar
     ...overrides,
   };
 }
+
+const ZERO_USAGE = {
+  ...makeDummySnapshot().usage_totals, uncached_input_tokens: 0, total_input_tokens: 0, cache_hit_rate: null,
+  known_cost_usd: 0, estimated_cost_usd: 0, priced_turns: 0, unpriced_turns: 0, avg_output_tps: null, by_backend: [],
+};
+const mkSwarm = (id: string, status: "active" | "done" | "archived", extra: Record<string, unknown> = {}) => ({
+  id, title: `Wave ${id}`, repo_root: "/tmp/repo-a", base_branch: "main", status, plan_json: null, wave_index: 1, created_at: 1, updated_at: 1, ...extra,
+});
+const mkWave = (id: string, status: "active" | "done", teamId = "tm-1") => ({
+  swarm: mkSwarm(id, status, { team_id: teamId }), team_id: teamId, team_name: teamId, team_status: "active" as const,
+  is_workflow: false, is_manual_assignment: false, worker_count: 1, active_worker_count: status === "active" ? 1 : 0,
+  backends: ["codex" as const], known_cost_usd: 0, priced_turns: 0, unpriced_turns: 0, total_tokens: 0,
+  latest_signal: null, last_activity_at: 100, usage: ZERO_USAGE,
+});
+const mkConv = (conversation_id: string, waves: ReturnType<typeof mkWave>[], bound_team_id = "tm-1") => ({
+  conversation_id, title: conversation_id, custom_title: null, host_title: conversation_id, title_source: "host" as const,
+  is_current: false, bound_team_id, bound_swarm_id: waves[0]?.swarm.id ?? null, repo_roots: ["/tmp/repo-a"],
+  primary_repo_root: "/tmp/repo-a", team_ids: [bound_team_id], wave_count: waves.length, real_wave_count: waves.length,
+  workflow_wave_count: 0, worker_count: 1, backends: ["codex" as const], known_cost_usd: 0, priced_turns: 0,
+  unpriced_turns: 0, total_tokens: 0, latest_signal: null, last_activity_at: 200, updated_at: 200, usage: ZERO_USAGE, waves,
+});
 
 describe("Stage 0 Wave 2 host & UI hardening", () => {
   it("parses explicit --host values, keeps --mcp-socket backward-compatible as codex, and builds host-scoped workbench URLs", async () => {
@@ -316,6 +348,29 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
     };
 
     const docListeners = new Map<string, Array<{ fn: unknown; capture: boolean }>>();
+    const mockButtons = new Map<string, () => Promise<void>>();
+    const parseButtons = (html: string, sel: string) => {
+      const attr = sel === "[data-action]" ? "data-action" : "data-global-tab";
+      const key = sel === "[data-action]" ? "action" : "globalTab";
+      for (const k of [...mockButtons.keys()]) if (k.startsWith(`${attr}:`)) mockButtons.delete(k);
+      return [...html.matchAll(new RegExp(`<button\\b([^>]*)${attr}="([^"]+)"([^>]*)>`, "g"))].map((m) => {
+        const attrs = `${m[1]} ${m[3]}`, val = m[2]!, dataset: Record<string, string> = { [key]: val };
+        for (const [a, k] of [["data-swarm-id", "swarmId"], ["data-team-id", "teamId"], ["data-conv-id", "convId"]] as const) {
+          const hit = attrs.match(new RegExp(`${a}="([^"]+)"`));
+          if (hit) dataset[k] = hit[1]!;
+        }
+        const fns: Array<(ev: unknown) => unknown> = [];
+        const btn = { dataset, classList: { contains: () => false }, addEventListener: (t: string, fn: (ev: unknown) => unknown) => { if (t === "click") fns.push(fn); } };
+        if (!mockButtons.has(`${attr}:${val}`)) mockButtons.set(`${attr}:${val}`, async () => { for (const fn of fns) await fn({ target: btn }); });
+        return btn;
+      });
+    };
+    const clickRendered = async (attr: "data-action" | "data-global-tab", val: string) => {
+      const fn = mockButtons.get(`${attr}:${val}`);
+      assert.ok(fn, `Expected [${attr}="${val}"]`);
+      await fn();
+      await flushMicrotasks();
+    };
     const mediaListeners = new Map<string, Set<unknown>>();
     const makeMediaList = (query: string) => {
       let set = mediaListeners.get(query);
@@ -352,7 +407,10 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       },
       getElementById: (id: string) => (id === "root" ? mockRoot : null),
       querySelector: () => null,
-      querySelectorAll: () => [],
+      querySelectorAll: (selector: string) =>
+        selector === "[data-action]" || selector === "[data-global-tab], [data-hr-section]"
+          ? parseButtons(mockRoot.innerHTML, selector)
+          : [],
       addEventListener: (type: string, fn: unknown, opts?: boolean | { capture?: boolean }) => {
         const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
         const list = docListeners.get(type) ?? [];
@@ -375,8 +433,21 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       timers.delete(Number(id));
     }) as typeof clearTimeout;
 
+    const replaceCalls: string[] = [];
+    const postHeadersFromApp: Array<{ url: string; headers: Record<string, string> }> = [];
+    const mockHistory = {
+      state: null as unknown,
+      replaceState: (s: unknown, _t: string, u: string | URL) => {
+        mockHistory.state = s;
+        const raw = String(u);
+        replaceCalls.push(raw);
+        const p = new URL(raw, "http://127.0.0.1:4100");
+        Object.assign(mockWindow.location as Record<string, string>, { pathname: p.pathname, search: p.search, hash: p.hash });
+      },
+    };
     const mockWindow: Record<string, unknown> = {
-      location: { origin: "http://127.0.0.1:4100", search: "?surface=global" },
+      location: { origin: "http://127.0.0.1:4100", pathname: "/", search: "?surface=global", hash: "" },
+      history: mockHistory,
       matchMedia: (q: string) => makeMediaList(q),
       setTimeout: mockSetTimeout,
       clearTimeout: mockClearTimeout,
@@ -387,14 +458,19 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
 
     let dashboardFetchCount = 0;
     const dashboardTitles: string[] = [];
+    const dashboardRequests: string[] = [];
+    let forceDashboardMode: "normal" | "bidirectional_global" = "normal";
 
     try {
       g.window = mockWindow;
       g.document = mockDocument;
       globalThis.setTimeout = mockSetTimeout;
       globalThis.clearTimeout = mockClearTimeout;
-      g.fetch = async (url: unknown) => {
+      g.fetch = async (url: unknown, init?: RequestInit) => {
         const u = String(url);
+        if (init?.method === "POST") {
+          postHeadersFromApp.push({ url: u, headers: (init.headers as Record<string, string>) ?? {} });
+        }
         if (u.startsWith("/api/preferences")) {
           return {
             ok: true,
@@ -413,6 +489,31 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
         }
         if (u.startsWith("/api/dashboard")) {
           dashboardFetchCount += 1;
+          dashboardRequests.push(u);
+          if (forceDashboardMode === "bidirectional_global") {
+            const parsedUrl = new URL(u, "http://127.0.0.1:4100");
+            const reqSwarmId = parsedUrl.searchParams.get("swarm_id");
+            const isWb = parsedUrl.searchParams.get("surface") === "workbench" || Boolean(reqSwarmId);
+            const activeSwarm = mkSwarm("sw-live-1", "active", { team_id: "tm-live-1" });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => makeDummySnapshot({
+                surface: isWb ? "workbench" : "global",
+                swarm: isWb && reqSwarmId === "sw-live-1" ? activeSwarm : null,
+                swarms: [activeSwarm],
+                team: isWb ? {
+                  id: "tm-live-1", name: "Live Team 1", goal: null, repo_root: "/tmp/repo-a",
+                  status: "active", active_swarm_id: "sw-live-1", created_at: 1, updated_at: 1,
+                } : null,
+                conversation_archives: {
+                  sessions: [mkConv("conv-live-1", [mkWave("sw-live-1", "active", "tm-live-1")], "tm-live-1")],
+                  unassigned_waves: [], total_sessions: 1, total_unassigned: 0,
+                },
+              }),
+              text: async () => "{}",
+            };
+          }
           const title = dashboardTitles.shift() ?? `Global Fetch #${dashboardFetchCount}`;
           return {
             ok: true,
@@ -751,6 +852,43 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       assert.equal(mediaListeners.get("(min-width: 960px)")?.size ?? 0, 0);
       assert.equal(mediaListeners.get("(prefers-color-scheme: light)")?.size ?? 0, 0);
       assert.equal(mediaListeners.get("(prefers-reduced-motion: reduce)")?.size ?? 0, 0);
+
+      // Bidirectional ?surface=global <-> live workbench switching in HTTP browser mode:
+      const actionTok = "a".repeat(48);
+      forceDashboardMode = "bidirectional_global";
+      replaceCalls.length = dashboardRequests.length = postHeadersFromApp.length = 0;
+      mockWindow.location = { origin: "http://127.0.0.1:4100", pathname: "/", search: "?surface=global", hash: `#action_token=${actionTok}` };
+      await startDashboard();
+      assert.ok(mockRoot.innerHTML.includes("is-global-surface"));
+      assert.ok(mockRoot.innerHTML.includes('data-action="enter-workbench"'));
+      assert.ok(mockRoot.innerHTML.includes('data-swarm-id="sw-live-1"'));
+      assert.equal(mockRoot.innerHTML.includes('data-action="back-session"'), false);
+
+      await clickRendered("data-action", "enter-workbench");
+      assert.equal(replaceCalls.at(-1), `/?swarm_id=sw-live-1#action_token=${actionTok}`);
+      assert.equal((mockWindow.location as { search: string }).search, "?swarm_id=sw-live-1");
+      assert.equal((mockWindow.location as { hash: string }).hash, `#action_token=${actionTok}`);
+      assert.ok(dashboardRequests.at(-1)?.includes("surface=workbench") && dashboardRequests.at(-1)?.includes("swarm_id=sw-live-1"));
+      assert.ok(postHeadersFromApp.some((p) => p.url === "/api/focus" && p.headers["X-Poly-Swarm-Action-Token"] === actionTok));
+      assert.equal(mockRoot.innerHTML.includes("is-global-surface") || mockRoot.innerHTML.includes("readonly-banner"), false);
+      assert.ok(mockRoot.innerHTML.includes('data-action="go-global-hr"'));
+
+      await clickRendered("data-action", "go-global-hr");
+      assert.ok(mockRoot.innerHTML.includes("is-global-surface") && mockRoot.innerHTML.includes('data-action="back-session"'));
+      await clickRendered("data-action", "back-session");
+      assert.equal(mockRoot.innerHTML.includes("is-global-surface") || mockRoot.innerHTML.includes("readonly-banner"), false);
+
+      await clickRendered("data-action", "go-global-hr");
+      await clickRendered("data-global-tab", "history");
+      await clickRendered("data-action", "open-archive-session");
+      assert.ok(mockRoot.innerHTML.includes('data-action="open-history-swarm"') && mockRoot.innerHTML.includes('data-action="enter-workbench"'));
+      await clickRendered("data-action", "open-history-swarm");
+      assert.ok(mockRoot.innerHTML.includes("readonly-banner") && mockRoot.innerHTML.includes('data-action="enter-workbench"'));
+      await clickRendered("data-action", "enter-workbench");
+      assert.equal(mockRoot.innerHTML.includes("readonly-banner"), false);
+      assert.equal(replaceCalls.at(-1), `/?swarm_id=sw-live-1#action_token=${actionTok}`);
+      disposeEmbeddedWorkbench();
+      assert.equal(timers.size, 0);
     } finally {
       g.window = saved.window;
       g.document = saved.document;
@@ -956,6 +1094,68 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       g.HTMLButtonElement = saved.HTMLButtonElement;
       g.HTMLInputElement = saved.HTMLInputElement;
     }
+  });
+
+  it("resolves live workbench targets, transitions surface state bidirectionally, and distinguishes active waves in project archive", () => {
+    const focus = (swarm_id: string) => ({ swarm_id, worker_name: null, tab: "detail" as const, seq: 2, updated_at: 2, workbench_alive: true });
+    const pick = (o: Parameters<typeof makeDummySnapshot>[0]) => resolveLiveWorkbenchSwarm(makeDummySnapshot(o))?.swarmId ?? null;
+    assert.equal(pick({ swarms: [mkSwarm("sw-wf", "active", { auto_created_by_workflow: 1 }), mkSwarm("sw-real", "active")] }), "sw-real");
+    assert.equal(pick({ swarms: [mkSwarm("sw-a", "active"), mkSwarm("sw-b", "active")], ui_focus: focus("sw-b") }), "sw-b");
+    assert.equal(pick({ swarms: [mkSwarm("sw-done", "done"), mkSwarm("sw-live", "active")], ui_focus: focus("sw-done") }), "sw-live");
+    assert.equal(pick({ swarms: [mkSwarm("sw-done", "done")], ui_focus: focus("sw-done") }), "sw-done");
+    assert.equal(pick({ swarms: [mkSwarm("sw-done", "done"), mkSwarm("sw-arch", "archived")] }), null);
+    assert.equal(
+      resolveLiveWorkbenchSwarm(makeDummySnapshot({ swarms: [], ui_focus: focus("sw-missing") }), { selectedSwarmId: "sw-other", historySwarmId: "sw-archived" }),
+      null,
+      "stale focus, selection, and history IDs must not produce a live-workbench target",
+    );
+
+    assert.equal(buildWorkbenchSyncUrl("sw-42", { pathname: "/", hash: "#action_token=tok123" }), "/?swarm_id=sw-42#action_token=tok123");
+    assert.equal(buildWorkbenchSyncUrl("sw-42", { pathname: "/codex", hash: "#action_token=tok123" }), "/codex?swarm_id=sw-42#action_token=tok123");
+    assert.equal(buildWorkbenchSyncUrl("sw-42", { pathname: "/", hash: "" }), "/?swarm_id=sw-42");
+
+    const lockedState: SurfaceSwitchState = {
+      surfaceMode: "global", globalOverride: true, historyBrowsingMode: true, historyDrawerOpen: true, historyFromGlobal: true,
+      historySwarmId: "sw-old", historyTeamId: "tm-old", selectedSwarmId: null, selectedTeamId: null,
+      activeTab: "graph", matchReason: "none", teamDockOpen: true, advancedRulesOpen: true,
+    };
+    const wbState = switchStateToWorkbench(lockedState, { swarmId: "sw-42", teamId: "tm-42" });
+    assert.deepEqual(
+      [wbState.surfaceMode, wbState.globalOverride, wbState.historyBrowsingMode, wbState.historySwarmId, wbState.historyTeamId, wbState.historyFromGlobal, wbState.selectedSwarmId, wbState.selectedTeamId, wbState.activeTab, effectiveSurface(wbState), canReturnToSessionFromGlobal(wbState)],
+      ["workbench", false, false, null, null, false, "sw-42", "tm-42", "detail", "workbench", false],
+    );
+    const backGlobal = switchStateToGlobal(wbState);
+    assert.deepEqual([effectiveSurface(backGlobal), canReturnToSessionFromGlobal(backGlobal)], ["global", true]);
+
+    const archiveSnap = makeDummySnapshot({
+      conversation_archives: {
+        sessions: [mkConv("conv-active", [mkWave("sw-active", "active"), mkWave("sw-done", "done")])],
+        unassigned_waves: [mkWave("sw-unassigned-active", "active"), mkWave("sw-unassigned-done", "done")],
+        total_sessions: 1, total_unassigned: 2,
+      },
+    });
+    const archiveState = {
+      query: "", repoFilter: "all", sort: "recent" as const, viewMode: "cards" as const, selectedConvId: "conv-active" as string | null,
+      unassignedOpen: true, renamingConvId: null, busy: false, canSendMessage: false, canBackToSession: false, currentConversationId: null, currentTeamId: null,
+    };
+    const detailHtml = renderGlobalHistory(archiveSnap, archiveState);
+    assert.match(detailHtml, /data-action="open-history-swarm" data-swarm-id="sw-active"/);
+    assert.match(detailHtml, /data-action="enter-workbench" data-swarm-id="sw-active" data-team-id="tm-1"/);
+    assert.match(detailHtml, /data-action="open-history-swarm" data-swarm-id="sw-done"/);
+    assert.doesNotMatch(detailHtml, /data-action="enter-workbench" data-swarm-id="sw-done"/);
+
+    const overviewHtml = renderGlobalHistory(archiveSnap, { ...archiveState, selectedConvId: null });
+    assert.match(overviewHtml, /data-action="enter-workbench" data-swarm-id="sw-unassigned-active"/);
+    assert.doesNotMatch(overviewHtml, /data-action="enter-workbench" data-swarm-id="sw-unassigned-done"/);
+
+    const mkTeam = (id: string, wave: ReturnType<typeof mkSwarm>, status: "active" | "paused") => ({
+      team: { id, name: id, goal: null, repo_root: `/tmp/${id}`, status, active_swarm_id: wave.id, created_at: 1, updated_at: 1 },
+      waves: [wave], wave_count: 1, bound_conversations: 0, is_bound_to_current: false, latest_blackboard: [],
+      worker_count: 1, active_worker_count: status === "active" ? 1 : 0, backends: ["codex" as const], known_cost_usd: 0, priced_turns: 0, unpriced_turns: 0, total_tokens: 0,
+    });
+    const teamCardsHtml = renderTeamCards([mkTeam("tm-1", mkSwarm("sw-active", "active"), "active"), mkTeam("tm-2", mkSwarm("sw-done", "done"), "paused")], { intent: "browse" });
+    assert.match(teamCardsHtml, /data-action="enter-workbench" data-swarm-id="sw-active"/);
+    assert.doesNotMatch(teamCardsHtml, /data-action="enter-workbench" data-swarm-id="sw-done"/);
   });
 
   it("enforces <= 2 MiB budget in CI workflow and built UI artifacts", () => {

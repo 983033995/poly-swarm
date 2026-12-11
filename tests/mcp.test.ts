@@ -16,7 +16,12 @@ import { PolySwarmEngine } from "../src/core/engine.js";
 import { fetchHostConversationMeta } from "../src/core/host_conversations.js";
 import { runGit, WorkspaceManager } from "../src/core/worktree.js";
 import { startDashboardHttpServer } from "../src/server/http.js";
-import { createPolySwarmMcpServer, INLINE_APP_URI } from "../src/server/mcp.js";
+import {
+  buildWorkbenchToolMeta,
+  createPolySwarmMcpServer,
+  INLINE_APP_URI,
+  instructionsForMcpHost,
+} from "../src/server/mcp.js";
 import { STAFF_SCHEDULE_SCHEMA, staffScheduleFingerprint, staffScheduleKey, type StaffScheduleReceipt } from "../src/core/staff_scheduler.js";
 import type { AgyCompanyView, BackendModelOption, BoardMessage, CandidateEvaluation, DashboardSnapshot, StaffRosterMember, TeamAttachResult, TeamSummary, ToolApprovalRecord, UiPreferencesRecord } from "../src/shared/types.js";
 
@@ -95,6 +100,69 @@ class StdioMcpClient {
 afterEach(() => {
   while (tmpDirs.length > 0) {
     fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+it("routes WorkBuddy workbench tools to its native panel without weakening other hosts", () => {
+  assert.deepEqual(buildWorkbenchToolMeta("workbuddy", "workbench"), {
+    ui: { resourceUri: "ui://poly-swarm/dashboard.html" },
+    workbuddy: { ui: { launchSurface: "panel" } },
+    "com.google.antigravity/ui": { entrypoints: [{ type: "aux_pane", title: "Poly Swarm" }] },
+  });
+  assert.deepEqual(buildWorkbenchToolMeta("workbuddy", "global"), {
+    ui: { resourceUri: "ui://poly-swarm/dashboard.html" },
+    workbuddy: { ui: { launchSurface: "panel" } },
+    "com.google.antigravity/ui": { entrypoints: [{ type: "global", title: "Poly Swarm" }] },
+  });
+  assert.deepEqual(buildWorkbenchToolMeta("antigravity", "workbench"), {
+    ui: { resourceUri: "ui://poly-swarm/dashboard.html" },
+    "com.google.antigravity/ui": { entrypoints: [{ type: "aux_pane", title: "Poly Swarm" }] },
+  });
+  assert.match(instructionsForMcpHost("workbuddy"), /explicit swarm_id/);
+  assert.match(instructionsForMcpHost("codex"), /open_in_codex/);
+});
+
+it("does not let WorkBuddy implicitly select a task or repository", async () => {
+  const root = makeTempDir("poly-workbuddy-strict-");
+  await runGit(root, ["init", "-b", "main"]);
+  await runGit(root, ["config", "user.name", "Test"]);
+  await runGit(root, ["config", "user.email", "test@example.invalid"]);
+  fs.writeFileSync(path.join(root, "README.md"), "test\n");
+  await runGit(root, ["add", "README.md"]);
+  await runGit(root, ["commit", "-m", "init"]);
+
+  const dataDir = makeTempDir("poly-workbuddy-data-");
+  const db = new PolySwarmDB(dataDir);
+  const config = loadPolySwarmConfig(path.join(dataDir, "missing-config.json"));
+  config.backends = Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }]));
+  const engine = new PolySwarmEngine({ db, config });
+  const mcp = createPolySwarmMcpServer(engine, (id) => `http://127.0.0.1:18801/?${id ? `swarm_id=${id}` : "surface=global"}`, false, { host: "workbuddy" });
+  type ToolReply = { isError?: boolean; content: Array<{ type?: string; text?: string }>; structuredContent?: Record<string, unknown> };
+  const tools = (mcp as unknown as {
+    _registeredTools: Record<string, {
+      handler: (args: Record<string, unknown>, extra: unknown) => Promise<ToolReply>;
+    }>;
+  })._registeredTools;
+  try {
+    const latest = await engine.createSwarm({ title: "Existing", repo_root: root, base_branch: "main" });
+    const implicit = await tools.poly_swarm_open!.handler({ auto_select: true }, {});
+    assert.equal(implicit.structuredContent?.swarm, null);
+
+    const explicitRepo = await tools.poly_swarm_open!.handler({ repo_root: root, auto_select: false }, {});
+    assert.equal((explicitRepo.structuredContent?.swarm as { id: string }).id, latest.id);
+
+    const explicit = await tools.poly_swarm_open!.handler({ swarm_id: latest.id }, {});
+    assert.equal((explicit.structuredContent?.swarm as { id: string }).id, latest.id);
+    assert.equal((explicit.structuredContent?.ui_focus as { swarm_id: string }).swarm_id, latest.id);
+
+    const invalidRoot = await tools.poly_swarm_dispatch!.handler({
+      title: "Must not infer a workspace", repo_root: "relative/repo", workers: [],
+    }, {});
+    assert.equal(invalidRoot.isError, true);
+    assert.match(invalidRoot.content[0]?.text ?? "", /absolute repo_root/);
+  } finally {
+    engine.shutdown();
+    db.close();
   }
 });
 

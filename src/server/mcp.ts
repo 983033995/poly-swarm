@@ -88,6 +88,27 @@ import type {
 
 export const APP_URI = "ui://poly-swarm/dashboard.html";
 export const INLINE_APP_URI = "ui://poly-swarm/inline-nodes.html";
+const GEMINI_OPEN_DEDUPE_MS = 30_000;
+const recentGeminiWorkbenchOpens = new Map<string, number>();
+
+export type McpHostMode = "antigravity" | "gemini-app" | "codex" | "workbuddy" | "generic";
+
+export function buildWorkbenchToolMeta(host: McpHostMode, surface: "workbench" | "global"): Record<string, unknown> {
+  return {
+    ui: { resourceUri: APP_URI },
+    ...(host === "workbuddy" ? { workbuddy: { ui: { launchSurface: "panel" } } } : {}),
+    "com.google.antigravity/ui": {
+      entrypoints: [{ type: surface === "global" ? "global" : "aux_pane", title: "Poly Swarm" }],
+    },
+  };
+}
+
+export function instructionsForMcpHost(host: McpHostMode): string {
+  if (host === "gemini-app") return "In Gemini App, use poly_swarm_open or poly_swarm_hub to open the Poly Swarm workbench locally. The local browser action carries its authorization URL on this machine; never request or reproduce its action token in chat.";
+  return host === "workbuddy"
+    ? "Poly Swarm renders an inline card in the conversation. Call poly_swarm_open with the explicit swarm_id to open that task in the WorkBuddy side panel. Pass an absolute repo_root when creating a task; never infer a repository or select the latest task."
+    : "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.";
+}
 
 /** Accepts every builtin backend, `custom:<slug>`, and `mock` without pinning a static enum. */
 const BACKEND_ENUM = z.string().refine((value) => isValidBackendId(value), {
@@ -430,17 +451,60 @@ function formatSwarmRosterReceipt(
 
 export function createPolySwarmMcpServer(
   engine: PolySwarmEngine,
-  getWorkbenchUrl?: (swarmId?: string) => string | undefined,
+  getLocalWorkbenchUrl?: (swarmId?: string) => string | undefined,
   codex = false,
+  options?: { host?: McpHostMode; openWorkbenchUrl?: (url: string) => Promise<Record<string, unknown>> },
 ): McpServer {
+  const host = options?.host ?? (codex ? "codex" : "generic");
+  const workbuddy = host === "workbuddy";
+  const strictHost = codex || workbuddy;
   const server = new McpServer({
     name: "poly-swarm",
     version: engine.version,
   }, {
-    instructions: "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.",
+    instructions: instructionsForMcpHost(host),
   });
   const workflowRunner = new WorkflowRunner(engine);
-  const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : undefined);
+  const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : options?.host !== "generic" ? options?.host : undefined);
+  const isGemini = () => options?.host === "generic" ? false : options?.host
+    ? options.host === "gemini-app"
+    : engine.resolveHostContext({ clientName: detectedClientName(), transport: "mcp" }).host === "gemini-app";
+  const stripActionToken = (url: string): string => {
+    try {
+      const parsed = new URL(url);
+      const params = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+      params.delete("action_token");
+      parsed.hash = params.size > 0 ? params.toString() : "";
+      return parsed.href;
+    } catch {
+      return url;
+    }
+  };
+  const getWorkbenchUrl = (swarmId?: string) => {
+    const url = getLocalWorkbenchUrl?.(swarmId);
+    return url && isGemini() ? stripActionToken(url) : url;
+  };
+  const tryOpen = async (url?: string) => {
+    if (!url || !isGemini() || !options?.openWorkbenchUrl) return undefined;
+    const key = stripActionToken(url);
+    const now = Date.now();
+    for (const [openedUrl, openedAt] of recentGeminiWorkbenchOpens) {
+      if (now - openedAt >= GEMINI_OPEN_DEDUPE_MS) recentGeminiWorkbenchOpens.delete(openedUrl);
+    }
+    const openedAt = recentGeminiWorkbenchOpens.get(key);
+    if (openedAt !== undefined && now - openedAt < GEMINI_OPEN_DEDUPE_MS) {
+      return { status: "skipped", reason: "already_opened_recently" };
+    }
+    const result = await options.openWorkbenchUrl(url).catch(() => ({ status: "failed", reason: "browser_open_failed" }));
+    if (result.status === "opened" || result.status === "focused") {
+      recentGeminiWorkbenchOpens.set(key, now);
+      if (recentGeminiWorkbenchOpens.size > 64) {
+        const oldestKey = recentGeminiWorkbenchOpens.keys().next().value;
+        if (oldestKey) recentGeminiWorkbenchOpens.delete(oldestKey);
+      }
+    }
+    return result;
+  };
   const runDevelopmentPlan = async (raw: z.infer<typeof DEVELOPMENT_PLAN_OPERATION>, extra: unknown) => {
     const hints = extractHostSessionHints(extra);
     if (hints.conversationId && raw.conversation_id && hints.conversationId !== raw.conversation_id) {
@@ -520,19 +584,12 @@ export function createPolySwarmMcpServer(
         surface: SURFACE.optional(),
         auto_select: z.boolean().optional(),
       }),
-      _meta: {
-        ui: { resourceUri: APP_URI },
-        "com.google.antigravity/ui": {
-          entrypoints: [
-            { type: "aux_pane", title: "Poly Swarm" },
-          ],
-        },
-      },
+      _meta: buildWorkbenchToolMeta(host, "workbench"),
     },
     async (raw, extra) => {
       const args = withSessionHints(raw, extra, engine);
       const surface = args.surface ?? "workbench";
-      const autoSelectLatest = !codex && (args.auto_select ??
+      const autoSelectLatest = !strictHost && (args.auto_select ??
         (surface === "workbench" && !args.swarm_id && !args.team_id && !args.conversation_id));
       const allowRepoHint = Boolean(args.conversation_id || raw.repo_root?.trim() || autoSelectLatest);
       let repoRoot = !codex && allowRepoHint ? args.repo_root : undefined;
@@ -547,7 +604,7 @@ export function createPolySwarmMcpServer(
         autoSelectLatest,
         clientName: detectedClientName(),
         transport: "mcp",
-        ...(codex ? { bind: false } : {}),
+        ...(strictHost ? { bind: false } : {}),
       });
       const trustedMatch = Boolean(
         snapshot.swarm &&
@@ -564,10 +621,16 @@ export function createPolySwarmMcpServer(
         ? `Opened Poly Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}): ${snapshot.workers.length} worker(s), ${snapshot.usage_totals.total_tokens} tokens.`
         : codex ? "没有找到这个 Codex 聊天的任务。请使用聊天中的派发记录，或打开 Poly Swarm 总控查看历史。"
           : `Poly Swarm ready. Select a team or swarm to continue. ${snapshot.backends.filter((b) => b.installed === 1).length} CLI backend(s) detected.`;
-      const workbenchUrl = snapshot.swarm && getWorkbenchUrl?.(snapshot.swarm.id);
-      return okJson(`${summary} Match: ${snapshot.match_reason}.${codex && workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`, {
+      const geminiApp = isGemini();
+      const geminiGlobal = geminiApp && (surface === "global" || !snapshot.swarm);
+      const workbenchUrl = geminiGlobal ? getWorkbenchUrl?.() : snapshot.swarm ? getWorkbenchUrl?.(snapshot.swarm.id) : undefined;
+      const localWorkbenchUrl = geminiGlobal ? getLocalWorkbenchUrl?.() : snapshot.swarm ? getLocalWorkbenchUrl?.(snapshot.swarm.id) : undefined;
+      const workbenchOpen = await tryOpen(geminiApp ? localWorkbenchUrl : workbenchUrl);
+      const label = surface === "global" || !snapshot.swarm ? "打开 Poly Swarm 总控" : "打开本次工作台";
+      return okJson(`${summary} Match: ${snapshot.match_reason}.${(codex || geminiApp) && workbenchUrl ? `\n[${label}](${workbenchUrl})` : ""}`, {
         ...(snapshot as unknown as Record<string, unknown>),
         ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+        ...(workbenchOpen ? { workbench_open: workbenchOpen } : {}),
       });
     },
   );
@@ -584,12 +647,7 @@ export function createPolySwarmMcpServer(
         ...SESSION_FIELDS,
         surface: SURFACE.optional(),
       }),
-      _meta: {
-        ui: { resourceUri: APP_URI },
-        "com.google.antigravity/ui": {
-          entrypoints: [{ type: "global", title: "Poly Swarm" }],
-        },
-      },
+      _meta: buildWorkbenchToolMeta(host, "global"),
     },
     async (raw, extra) => {
       const args = withSessionHints(raw, extra, engine);
@@ -604,11 +662,13 @@ export function createPolySwarmMcpServer(
       });
       const onlineCount = snapshot.backends.filter((b) => b.installed === 1).length;
       const summary = `Poly Swarm Global HR Hub: ${onlineCount}/${snapshot.backends.length} CLI vendor(s) ready, ${(snapshot.teams ?? []).length} project team(s).`;
-      const workbenchUrl = codex ? getWorkbenchUrl?.() : undefined;
+      const workbenchUrl = (codex || isGemini()) ? getWorkbenchUrl?.() : undefined;
+      const workbenchOpen = await tryOpen(isGemini() ? getLocalWorkbenchUrl?.() : workbenchUrl);
       return okJson(workbenchUrl ? `${summary}\n[打开 Poly Swarm 总控](${workbenchUrl})` : summary, {
         ...(snapshot as unknown as Record<string, unknown>),
         surface: "global",
         ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+        ...(workbenchOpen ? { workbench_open: workbenchOpen } : {}),
       });
     },
   );
@@ -683,6 +743,9 @@ export function createPolySwarmMcpServer(
           }
         }
         const repoRoot = args.repo_root ?? (args.team_id ? engine.db.getTeam(args.team_id)?.repo_root : undefined);
+        if (workbuddy && repoRoot && !path.isAbsolute(repoRoot)) {
+          return errJson("WorkBuddy requires an absolute repo_root path.");
+        }
         if (!targetSwarmId && args.title && repoRoot) {
           const created = await engine.createSwarm({
             ...args, title: args.title, repo_root: repoRoot,
@@ -750,7 +813,7 @@ export function createPolySwarmMcpServer(
 
         const snapshot = await engine.getModelSnapshot(targetSwarmId, {
           teamId: args.team_id, conversationId: args.conversation_id, surface: "inline",
-          ...(codex ? { bind: false } : {}),
+          ...(strictHost ? { bind: false } : {}),
         });
         const focusTarget = args.focus_worker ?? dispatchedWorkers[0] ?? snapshot.workers[0]?.name ?? null;
         if (snapshot.swarm && focusTarget) {
@@ -1245,8 +1308,8 @@ export function createPolySwarmMcpServer(
           case "status": {
             const snap = await engine.getModelSnapshot(args.swarm_id ?? null, {
               teamId: args.team_id, conversationId: args.conversation_id,
-              repoRoot: codex ? undefined : args.repo_root, autoSelectLatest: !codex,
-              ...(codex ? { bind: false } : {}),
+              repoRoot: codex ? undefined : args.repo_root, autoSelectLatest: !strictHost,
+              ...(strictHost ? { bind: false } : {}),
             });
             if (!snap.swarm) {
               return okJson("No swarms created yet.", snap as unknown as Record<string, unknown>);
@@ -1256,7 +1319,7 @@ export function createPolySwarmMcpServer(
                 `- ${formatWorkerReceiptLabel(w)} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}${w.repeat_repair_gate ? ` repeat_gate=${w.repeat_repair_gate.status}(sha=${w.repeat_repair_gate.source_oid.slice(0, 8)},verdict=#${w.repeat_repair_gate.verdict_seq},findings=${w.repeat_repair_gate.finding_ids.join(",")})` : ""}`,
             );
             return okJson(
-              `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)}\n${lines.join("\n") || "(no workers)"}`,
+              `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)} | pending_approvals=${snap.pending_approval_count ?? 0}\n${lines.join("\n") || "(no workers)"}`,
               snap as unknown as Record<string, unknown>,
             );
           }

@@ -58,7 +58,10 @@ pnpm install --frozen-lockfile
 | **Antigravity (MCP App)** | `pnpm run install-plugin` | 重启 Antigravity 加载插件，在聊天中让 Poly Swarm 检查可用后端或打开工作台（主对话内嵌卡片 + 侧栏/全局总控）。 |
 | **Codex 桌面端（macOS）** | `pnpm run install-codex-plugin` | 启动本机 LaunchAgent 并安装至 **Poly Swarm Local** 市场；新聊天使用 `@Poly Swarm` 派发成员或通过回执链接打开面板。 |
 | **WorkBuddy（macOS）** | `pnpm run install-workbuddy-plugin` | 通过 `--share-talent` 共享同一套员工与账号名册，并监听独立本地端口接入看板。 |
+| **Gemini App（macOS）** | `pnpm run install-gemini-plugin` | 启动独立本地服务并输出 MCP 桥接参数；再到 Gemini App 的本地 MCP 连接器中登记命令。使用 `poly_swarm_open` 或 `poly_swarm_hub` 时，由本机在浏览器打开工作台。 |
 | **独立本地浏览器看板** | `pnpm run build` | 运行 `node dist/server.mjs --data-dir ~/.poly-swarm/data --http-port 8799`，打开 `http://127.0.0.1:8799`（仅监听 `127.0.0.1`）。 |
+
+Gemini App 安装器不会改写 Gemini 的配置文件，也不会自动注册连接器。运行后按终端提示把 `~/.poly-swarm/gemini-app/mcp.json` 中的 command 和 args 填入 Gemini App 的本地 MCP 连接器。授权 token 只随本机浏览器打开请求传递，不出现在聊天回执中。
 
 ### 一条零成本预览指令（先试再派）
 

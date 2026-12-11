@@ -776,7 +776,8 @@ describe("Poly Swarm UI view models", () => {
         account_available: true, cooldown_until: null,
       });
       const a = company("a".repeat(24), "主号公司", "model-a");
-      const b = company("b".repeat(24), "副号公司", "model-b");
+      const cooldownUntil = Date.now() + 60_000;
+      const b = { ...company("b".repeat(24), "副号公司", "model-b"), cooldown_until: cooldownUntil };
       const reg = (id: string, name: string, backend: RegisteredCompanyView["backend"], default_model: string | null): RegisteredCompanyView => ({
         id, backend, name, account_id: null, account_email: null, account_label: null,
         profile_hint: null, has_profile_dir: false, has_env_file: false,
@@ -787,7 +788,7 @@ describe("Poly Swarm UI view models", () => {
       const codexCo = reg("codex-co1", "Codex Co", "codex", "gpt-6.2");
       const snap = makeSnapshot({
         agy_companies: [a, b],
-        companies: [reg(a.id, a.name, "agy", a.default_model), reg(b.id, b.name, "agy", b.default_model), regularAgy, codexCo],
+        companies: [reg(a.id, a.name, "agy", a.default_model), { ...reg(b.id, b.name, "agy", b.default_model), cooldown_until: cooldownUntil }, regularAgy, codexCo],
         agy_company_usage: [{ ...makeWorker({ name: "fixture" }).usage, key: b.id, turns: 3, total_tokens: 456 }],
       });
       const viewState = {
@@ -807,6 +808,7 @@ describe("Poly Swarm UI view models", () => {
       assert.ok(html.includes(`data-action="select-agy-company" data-company="${a.id}" aria-pressed="false"`));
       assert.ok(html.includes(`data-action="select-agy-company" data-company="${b.id}" aria-pressed="true"`));
       assert.ok(html.includes(`class="company-registry-card is-selected" data-company-id="${b.id}"`));
+      assert.ok(html.includes(`data-action="clear-company-cooldown" data-company="${b.id}"`));
       assert.equal(html.includes(`data-action="select-agy-company" data-company="${regularAgy.id}"`), false, "ordinary AGY company must not get account details button");
       assert.equal(html.includes(`data-action="select-agy-company" data-company="${codexCo.id}"`), false);
       assert.ok(html.includes(`data-action="edit-company" data-company="${regularAgy.id}"`));
@@ -2026,6 +2028,26 @@ describe("Poly Swarm UI view models", () => {
     assert.ok(html.includes("已退回"));
     assert.ok(html.includes("调研中"));
     assert.equal(html.includes("待验收"), false, "the generic acceptance badge must be gone");
+  });
+
+  it("shows a waiting writer's dirty, unsubmitted draft as a distinct lifecycle badge", () => {
+    const worker = makeWorker({ name: "author-unsubmitted", state: "waiting", deliverable_state: "draft" });
+    const snap = makeSnapshot({
+      workers: [worker],
+      deliverables: {
+        [worker.name]: {
+          worker_name: worker.name, branch: "sw/main", target_branch: "main", head_sha: "abc1234",
+          dirty: true, dirty_files: ["src/a.ts"], latest_review: null, reviewed_sha: null,
+          needs_independent_reviewer: false, sha_matches: true, stale: false, lifecycle_state: "draft",
+        },
+      },
+    });
+    assert.deepEqual(workerLifecycleBadge(worker, snap), { key: "unsubmitted_draft", count: null });
+    const html = renderCompanyOverview(snap, {
+      filter: "all", officeExpanded: false, showOffice: false, animated: false,
+      selectedName: null, studioPeekWorker: null, readOnly: false,
+    });
+    assert.ok(html.includes("未提交草稿"));
   });
 
   it("switches finished swarms to read-only review tabs and keeps killed early seats visible", () => {
@@ -5814,6 +5836,7 @@ describe("Poly Swarm UI view models", () => {
       flushMicrotasks: () => Promise<void>;
       getMarkup: () => string;
     }) => Promise<void>,
+    injectedMcpApp?: Parameters<typeof bootInlineUiForTest>[0],
   ): Promise<void> {
     const g = globalThis as Record<string, unknown>;
     const saved = {
@@ -5872,7 +5895,7 @@ describe("Poly Swarm UI view models", () => {
     const docListeners = new Map<string, Set<() => void>>();
 
     const mockWindow: Record<string, unknown> = {
-      location: { origin: "http://127.0.0.1:4100", search },
+      location: { origin: injectedMcpApp ? "null" : "http://127.0.0.1:4100", search },
       frameElement: null,
       setInterval: () => nextIntervalId++,
       clearInterval: () => {},
@@ -5886,6 +5909,7 @@ describe("Poly Swarm UI view models", () => {
       documentElement: {
         dataset: {} as Record<string, string>,
         lang: "",
+        style: { setProperty: () => {}, removeProperty: () => {} },
         classList: { toggle: () => {} },
         toggleAttribute: () => {},
       },
@@ -5927,7 +5951,7 @@ describe("Poly Swarm UI view models", () => {
         };
       };
 
-      await bootInlineUiForTest();
+      await bootInlineUiForTest(injectedMcpApp);
       await flushMicrotasks();
 
       const clickAction = (action: string, worker?: string) => {
@@ -5972,6 +5996,61 @@ describe("Poly Swarm UI view models", () => {
       g.HTMLInputElement = saved.HTMLInputElement;
     }
   }
+
+  it("opens the WorkBuddy panel directly from the inline card and approval badge", async () => {
+    const swarmId = "sw-7f6f49cd";
+    const author = makeWorker({ name: "author" });
+    const reviewer = makeWorker({ name: "reviewer", role: "verifier", review_of: "author", pending_approval_count: 1 });
+    const snap = makeSnapshot({
+      swarm: { ...makeSnapshot().swarm!, id: swarmId },
+      workers: [author, reviewer],
+      ui_focus: {
+        swarm_id: swarmId, worker_name: null, tab: "detail", seq: 1,
+        updated_at: Date.now(), workbench_alive: false,
+      },
+    });
+    const calls: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
+    const mcpApp: {
+      ontoolinput?: (params: { arguments?: Record<string, unknown> }) => void;
+      ontoolresult?: (result: { structuredContent?: Record<string, unknown> }) => void;
+      ontoolcancelled?: () => void;
+      onhostcontextchanged?: (ctx: Record<string, unknown>) => void;
+      onteardown?: () => Promise<Record<string, unknown>>;
+      connect: () => Promise<void>;
+      getHostContext: () => Record<string, unknown>;
+      getHostCapabilities: () => Record<string, unknown>;
+      getHostVersion: () => { name: string; version: string };
+      callServerTool: (req: { name: string; arguments?: Record<string, unknown> }) => Promise<{ structuredContent: unknown }>;
+    } = {
+      connect: async () => {},
+      getHostContext: () => ({ workbuddy: true, containerDimensions: { maxHeight: 180 } }),
+      getHostCapabilities: () => ({}),
+      getHostVersion: () => ({ name: "WorkBuddy", version: "1" }),
+      callServerTool: async (request) => {
+        calls.push(request);
+        assert.equal(request.name, "poly_swarm_open");
+        return { structuredContent: { ui_focus: { ...snap.ui_focus, worker_name: request.arguments?.worker_name ?? null, seq: calls.length + 1, workbench_alive: true } } };
+      },
+    };
+
+    await withInlineTestHarness("", async () => ({ ok: true, body: {} }), async (ctx) => {
+      mcpApp.ontoolresult?.({ structuredContent: snap as unknown as Record<string, unknown> });
+      assert.match(ctx.getMarkup(), /data-action="open-workbuddy-sidebar"/);
+      ctx.clickAction("open-workbuddy-sidebar");
+      await ctx.flushMicrotasks();
+      assert.deepEqual(calls[0], {
+        name: "poly_swarm_open",
+        arguments: { swarm_id: swarmId, worker_name: "author", tab: "detail", auto_select: false },
+      });
+
+      ctx.clickAction("approval-focus", "reviewer");
+      await ctx.flushMicrotasks();
+      assert.deepEqual(calls[1], {
+        name: "poly_swarm_open",
+        arguments: { swarm_id: swarmId, worker_name: "reviewer", tab: "detail", auto_select: false },
+      });
+    }, mcpApp as unknown as Parameters<typeof bootInlineUiForTest>[0]);
+  });
 
   it("coalesces in-flight retry loadDetail across 6 collapse/re-expand cycles, applies valid response to 620, and stops polling", async () => {
     const mkEv = (id: number, turnId = "turn-coalesce"): WorkerEvent => ({
