@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import net from "node:net";
+import { readHostBackendsConfig, writeInitialHostBackendsConfig } from "./host-install-config.mjs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -84,15 +85,6 @@ function isListening(address) {
   });
 }
 
-/** 写入规范的 backends.json：复用可测的纯函数，保留用户既有字段。 */
-function canonicalBackends(target) {
-  let current = {};
-  if (fs.existsSync(target)) {
-    try { current = JSON.parse(fs.readFileSync(target, "utf8")); } catch { current = {}; }
-  }
-  return canonicalizeBackends(current);
-}
-
 /** 生成 server 的 LaunchAgent plist：关键是 --share-talent。 */
 function writePlist(argv) {
   fs.mkdirSync(launchAgents, { recursive: true });
@@ -144,10 +136,11 @@ async function main() {
     if (err.status === null) throw err;
   }
 
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-  assemble();
   const configPath = path.join(base, "backends.json");
-  json(configPath, canonicalBackends(configPath));
+  const config = readHostBackendsConfig(configPath, canonicalizeBackends);
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  if (config.needsWrite) writeInitialHostBackendsConfig(configPath, config.config);
+  assemble();
 
   // parseCliFlags 要求 --mcp-socket 必须配 --http-port；显式传入 --host workbuddy 区分 Codex 宿主。
   // --share-talent 让 server 打开共享 talent.db，三端花名册一致。

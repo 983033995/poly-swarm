@@ -5,7 +5,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { readGeminiBackendsConfig, writeInitialGeminiBackendsConfig } from "./gemini-install-config.mjs";
+import { readHostBackendsConfig, writeInitialHostBackendsConfig } from "./host-install-config.mjs";
 
 // 以下纯函数与 src/core/gemini_config.ts 保持等价；
 // 安装脚本为独立 .mjs，内联实现以避免运行时依赖 TS 编译，并由 gemini_config.test.ts 校验无漂移。
@@ -169,7 +169,7 @@ export async function installGeminiPlugin(options) {
     throw new Error(`The Poly Swarm Gemini App workbench port ${port} is already in use.`);
   }
 
-  const backendConfig = readGeminiBackendsConfig(configPath, (current) => canonicalizeBackends(current, env));
+  const backendConfig = readHostBackendsConfig(configPath, (current) => canonicalizeBackends(current, env));
 
   fs.mkdirSync(paths.base, { recursive: true, mode: 0o700 });
   assemble(paths);
@@ -179,7 +179,7 @@ export async function installGeminiPlugin(options) {
   for (const f of [...DIST_FILES.map((x) => path.join(paths.runtime, x)), path.join(paths.scriptsDestDir, "worker-source.mjs"), path.join(paths.skillDestDir, "SKILL.md")]) {
     if (fs.existsSync(f)) fs.chmodSync(f, 0o600);
   }
-  if (backendConfig.needsWrite) writeInitialGeminiBackendsConfig(configPath, backendConfig.config);
+  if (backendConfig.needsWrite) writeInitialHostBackendsConfig(configPath, backendConfig.config);
 
   const argv = buildGeminiServerArgs({
     node: process.execPath,

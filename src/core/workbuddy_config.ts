@@ -100,13 +100,13 @@ export function buildWorkbuddyServerArgs(options: {
   httpPort: number;
 }): string[] {
   // parseCliFlags（src/server/index.ts:56-57）要求 --mcp-socket 必须配 --http-port。
-  // --host 不被解析，故不传入；WorkBuddy 身份由插件 --mcp-connect 链路决定。
+  // The daemon owns its host identity; the stdio client simply bridges the socket.
   return [
     options.node, options.bundle,
     "--mcp-socket", options.socket,
     "--http-port", String(options.httpPort),
     "--data-dir", options.dataDir,
     "--config", options.configPath,
-    "--share-talent",
+    "--share-talent", "--host", "workbuddy",
   ];
 }

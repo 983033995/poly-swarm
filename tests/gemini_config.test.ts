@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { installGeminiPlugin } from "../scripts/install-gemini-plugin.mjs";
-import { readGeminiBackendsConfig, writeInitialGeminiBackendsConfig } from "../scripts/gemini-install-config.mjs";
+import { readHostBackendsConfig, writeInitialHostBackendsConfig } from "../scripts/host-install-config.mjs";
 import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
@@ -118,7 +118,7 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
     const malformed = "{\"backends\": {\n";
     fs.writeFileSync(configPath, malformed, { mode: 0o600 });
 
-    assert.throws(() => readGeminiBackendsConfig(configPath, canonicalizeBackends), /left unchanged/);
+    assert.throws(() => readHostBackendsConfig(configPath, canonicalizeBackends), /left unchanged/);
     assert.equal(fs.readFileSync(configPath, "utf8"), malformed);
 
     const existing = {
@@ -128,7 +128,7 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
     };
     fs.writeFileSync(configPath, `${JSON.stringify(existing, null, 2)}\n`, { mode: 0o600 });
     const before = fs.readFileSync(configPath, "utf8");
-    const existingResult = readGeminiBackendsConfig(configPath, canonicalizeBackends);
+    const existingResult = readHostBackendsConfig(configPath, canonicalizeBackends);
     assert.equal(existingResult.needsWrite, false);
     assert.equal(fs.readFileSync(configPath, "utf8"), before);
     const result = existingResult.config as typeof existing & { backends: Record<string, Record<string, unknown>> };
@@ -142,10 +142,10 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
     assert.equal(fs.readdirSync(dir).some((name) => name.endsWith(".next")), false);
 
     const freshConfigPath = path.join(dir, "new-backends.json");
-    const fresh = readGeminiBackendsConfig(freshConfigPath, canonicalizeBackends);
+    const fresh = readHostBackendsConfig(freshConfigPath, canonicalizeBackends);
     assert.equal(fresh.needsWrite, true);
     assert.ok(fresh.config.backends);
-    writeInitialGeminiBackendsConfig(freshConfigPath, fresh.config);
+    writeInitialHostBackendsConfig(freshConfigPath, fresh.config);
     assert.deepEqual(JSON.parse(fs.readFileSync(freshConfigPath, "utf8")), fresh.config);
   });
 
@@ -202,12 +202,12 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
 
     const freshHome = path.join(home, "fresh");
     const freshConfigPath = path.join(freshHome, ".poly-swarm", "gemini-app", "backends.json");
-    const firstInstallConfig = readGeminiBackendsConfig(freshConfigPath, (current) => canonicalizeBackends(current, { HTTPS_PROXY: "http://first-install-proxy.invalid" }));
+    const firstInstallConfig = readHostBackendsConfig(freshConfigPath, (current) => canonicalizeBackends(current, { HTTPS_PROXY: "http://first-install-proxy.invalid" }));
     assert.equal(firstInstallConfig.needsWrite, true);
     const racedConfig = JSON.stringify({ backends: { agy: { defaultModel: "concurrently-created-model" } } });
     fs.mkdirSync(path.dirname(freshConfigPath), { recursive: true });
     fs.writeFileSync(freshConfigPath, racedConfig);
-    assert.throws(() => writeInitialGeminiBackendsConfig(freshConfigPath, firstInstallConfig.config), /created after install preflight; left unchanged/);
+    assert.throws(() => writeInitialHostBackendsConfig(freshConfigPath, firstInstallConfig.config), /created after install preflight; left unchanged/);
     assert.equal(fs.readFileSync(freshConfigPath, "utf8"), racedConfig);
     assert.equal(fs.readdirSync(path.dirname(freshConfigPath)).some((name) => name.endsWith(".next")), false);
     fs.unlinkSync(freshConfigPath);
