@@ -2369,6 +2369,10 @@ console.log(JSON.stringify({
     }) as typeof engine.approvals.requestApproval;
     try {
       const swarm = await engine.createSwarm({ title: "Approval allow", repo_root: repo });
+      const pendingNotice = engine.waitForBoard({
+        swarm_id: swarm.id, since: db.readBoardTail(swarm.id, 1)[0]?.seq ?? 0,
+        mentions_only_for: "coordinator", timeout_ms: 5000,
+      });
       await engine.addWorker({
         swarm_id: swarm.id,
         name: "dev",
@@ -2383,7 +2387,7 @@ console.log(JSON.stringify({
       assert.equal(dash.pending_approval_count, 1);
       assert.equal(dash.pending_approvals?.[0]?.title, "Edit app.ts");
       assert.equal(dash.ui_focus.worker_name, "dev");
-      const notices = await engine.waitForBoard({ swarm_id: swarm.id, since: 0, mentions_only_for: "coordinator", timeout_ms: 300 });
+      const notices = await pendingNotice;
       const notice = notices.find(m => m.tag === "system" && m.text.includes("等待工具审批"));
       assert.ok(notice);
       assert.doesNotMatch(notice.text, /Edit app|patch <script>|action_token/);
