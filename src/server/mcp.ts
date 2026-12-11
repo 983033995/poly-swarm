@@ -90,6 +90,25 @@ export const INLINE_APP_URI = "ui://poly-swarm/inline-nodes.html";
 const GEMINI_OPEN_DEDUPE_MS = 30_000;
 const recentGeminiWorkbenchOpens = new Map<string, number>();
 
+export type McpHostMode = "antigravity" | "gemini-app" | "codex" | "workbuddy" | "generic";
+
+export function buildWorkbenchToolMeta(host: McpHostMode, surface: "workbench" | "global"): Record<string, unknown> {
+  return {
+    ui: { resourceUri: APP_URI },
+    ...(host === "workbuddy" ? { workbuddy: { ui: { launchSurface: "panel" } } } : {}),
+    "com.google.antigravity/ui": {
+      entrypoints: [{ type: surface === "global" ? "global" : "aux_pane", title: "Poly Swarm" }],
+    },
+  };
+}
+
+export function instructionsForMcpHost(host: McpHostMode): string {
+  if (host === "gemini-app") return "In Gemini App, use poly_swarm_open or poly_swarm_hub to open the Poly Swarm workbench locally. The local browser action carries its authorization URL on this machine; never request or reproduce its action token in chat.";
+  return host === "workbuddy"
+    ? "Poly Swarm renders an inline card in the conversation. Call poly_swarm_open with the explicit swarm_id to open that task in the WorkBuddy side panel. Pass an absolute repo_root when creating a task; never infer a repository or select the latest task."
+    : "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.";
+}
+
 /** Accepts every builtin backend, `custom:<slug>`, and `mock` without pinning a static enum. */
 const BACKEND_ENUM = z.string().refine((value) => isValidBackendId(value), {
   message: "Invalid backend id.",
@@ -433,15 +452,16 @@ export function createPolySwarmMcpServer(
   engine: PolySwarmEngine,
   getLocalWorkbenchUrl?: (swarmId?: string) => string | undefined,
   codex = false,
-  options?: { host?: string; openWorkbenchUrl?: (url: string) => Promise<Record<string, unknown>> },
+  options?: { host?: McpHostMode; openWorkbenchUrl?: (url: string) => Promise<Record<string, unknown>> },
 ): McpServer {
+  const host = options?.host ?? (codex ? "codex" : "generic");
+  const workbuddy = host === "workbuddy";
+  const strictHost = codex || workbuddy;
   const server = new McpServer({
     name: "poly-swarm",
     version: engine.version,
   }, {
-    instructions: options?.host === "gemini-app"
-      ? "In Gemini App, use poly_swarm_open or poly_swarm_hub to open the Poly Swarm workbench locally. The local browser action carries its authorization URL on this machine; never request or reproduce its action token in chat."
-      : "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.",
+    instructions: instructionsForMcpHost(host),
   });
   const workflowRunner = new WorkflowRunner(engine);
   const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : options?.host !== "generic" ? options?.host : undefined);
@@ -563,19 +583,12 @@ export function createPolySwarmMcpServer(
         surface: SURFACE.optional(),
         auto_select: z.boolean().optional(),
       }),
-      _meta: {
-        ui: { resourceUri: APP_URI },
-        "com.google.antigravity/ui": {
-          entrypoints: [
-            { type: "aux_pane", title: "Poly Swarm" },
-          ],
-        },
-      },
+      _meta: buildWorkbenchToolMeta(host, "workbench"),
     },
     async (raw, extra) => {
       const args = withSessionHints(raw, extra, engine);
       const surface = args.surface ?? "workbench";
-      const autoSelectLatest = !codex && (args.auto_select ??
+      const autoSelectLatest = !strictHost && (args.auto_select ??
         (surface === "workbench" && !args.swarm_id && !args.team_id && !args.conversation_id));
       const allowRepoHint = Boolean(args.conversation_id || raw.repo_root?.trim() || autoSelectLatest);
       let repoRoot = !codex && allowRepoHint ? args.repo_root : undefined;
@@ -590,7 +603,7 @@ export function createPolySwarmMcpServer(
         autoSelectLatest,
         clientName: detectedClientName(),
         transport: "mcp",
-        ...(codex ? { bind: false } : {}),
+        ...(strictHost ? { bind: false } : {}),
       });
       const trustedMatch = Boolean(
         snapshot.swarm &&
@@ -633,12 +646,7 @@ export function createPolySwarmMcpServer(
         ...SESSION_FIELDS,
         surface: SURFACE.optional(),
       }),
-      _meta: {
-        ui: { resourceUri: APP_URI },
-        "com.google.antigravity/ui": {
-          entrypoints: [{ type: "global", title: "Poly Swarm" }],
-        },
-      },
+      _meta: buildWorkbenchToolMeta(host, "global"),
     },
     async (raw, extra) => {
       const args = withSessionHints(raw, extra, engine);
@@ -725,6 +733,9 @@ export function createPolySwarmMcpServer(
           }
         }
         const repoRoot = args.repo_root ?? (args.team_id ? engine.db.getTeam(args.team_id)?.repo_root : undefined);
+        if (workbuddy && repoRoot && !path.isAbsolute(repoRoot)) {
+          return errJson("WorkBuddy requires an absolute repo_root path.");
+        }
         if (!targetSwarmId && args.title && repoRoot) {
           const created = await engine.createSwarm({
             ...args, title: args.title, repo_root: repoRoot,
@@ -780,7 +791,7 @@ export function createPolySwarmMcpServer(
 
         const snapshot = await engine.getModelSnapshot(targetSwarmId, {
           teamId: args.team_id, conversationId: args.conversation_id, surface: "inline",
-          ...(codex ? { bind: false } : {}),
+          ...(strictHost ? { bind: false } : {}),
         });
         const focusTarget = args.focus_worker ?? dispatchedWorkers[0] ?? snapshot.workers[0]?.name ?? null;
         if (snapshot.swarm && focusTarget) {
@@ -1275,8 +1286,8 @@ export function createPolySwarmMcpServer(
           case "status": {
             const snap = await engine.getModelSnapshot(args.swarm_id ?? null, {
               teamId: args.team_id, conversationId: args.conversation_id,
-              repoRoot: codex ? undefined : args.repo_root, autoSelectLatest: !codex,
-              ...(codex ? { bind: false } : {}),
+              repoRoot: codex ? undefined : args.repo_root, autoSelectLatest: !strictHost,
+              ...(strictHost ? { bind: false } : {}),
             });
             if (!snap.swarm) {
               return okJson("No swarms created yet.", snap as unknown as Record<string, unknown>);

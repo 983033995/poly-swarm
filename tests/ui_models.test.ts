@@ -5814,6 +5814,7 @@ describe("Poly Swarm UI view models", () => {
       flushMicrotasks: () => Promise<void>;
       getMarkup: () => string;
     }) => Promise<void>,
+    injectedMcpApp?: Parameters<typeof bootInlineUiForTest>[0],
   ): Promise<void> {
     const g = globalThis as Record<string, unknown>;
     const saved = {
@@ -5872,7 +5873,7 @@ describe("Poly Swarm UI view models", () => {
     const docListeners = new Map<string, Set<() => void>>();
 
     const mockWindow: Record<string, unknown> = {
-      location: { origin: "http://127.0.0.1:4100", search },
+      location: { origin: injectedMcpApp ? "null" : "http://127.0.0.1:4100", search },
       frameElement: null,
       setInterval: () => nextIntervalId++,
       clearInterval: () => {},
@@ -5886,6 +5887,7 @@ describe("Poly Swarm UI view models", () => {
       documentElement: {
         dataset: {} as Record<string, string>,
         lang: "",
+        style: { setProperty: () => {}, removeProperty: () => {} },
         classList: { toggle: () => {} },
         toggleAttribute: () => {},
       },
@@ -5927,7 +5929,7 @@ describe("Poly Swarm UI view models", () => {
         };
       };
 
-      await bootInlineUiForTest();
+      await bootInlineUiForTest(injectedMcpApp);
       await flushMicrotasks();
 
       const clickAction = (action: string, worker?: string) => {
@@ -5972,6 +5974,61 @@ describe("Poly Swarm UI view models", () => {
       g.HTMLInputElement = saved.HTMLInputElement;
     }
   }
+
+  it("opens the WorkBuddy panel directly from the inline card and approval badge", async () => {
+    const swarmId = "sw-7f6f49cd";
+    const author = makeWorker({ name: "author" });
+    const reviewer = makeWorker({ name: "reviewer", role: "verifier", review_of: "author", pending_approval_count: 1 });
+    const snap = makeSnapshot({
+      swarm: { ...makeSnapshot().swarm!, id: swarmId },
+      workers: [author, reviewer],
+      ui_focus: {
+        swarm_id: swarmId, worker_name: null, tab: "detail", seq: 1,
+        updated_at: Date.now(), workbench_alive: false,
+      },
+    });
+    const calls: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
+    const mcpApp: {
+      ontoolinput?: (params: { arguments?: Record<string, unknown> }) => void;
+      ontoolresult?: (result: { structuredContent?: Record<string, unknown> }) => void;
+      ontoolcancelled?: () => void;
+      onhostcontextchanged?: (ctx: Record<string, unknown>) => void;
+      onteardown?: () => Promise<Record<string, unknown>>;
+      connect: () => Promise<void>;
+      getHostContext: () => Record<string, unknown>;
+      getHostCapabilities: () => Record<string, unknown>;
+      getHostVersion: () => { name: string; version: string };
+      callServerTool: (req: { name: string; arguments?: Record<string, unknown> }) => Promise<{ structuredContent: unknown }>;
+    } = {
+      connect: async () => {},
+      getHostContext: () => ({ workbuddy: true, containerDimensions: { maxHeight: 180 } }),
+      getHostCapabilities: () => ({}),
+      getHostVersion: () => ({ name: "WorkBuddy", version: "1" }),
+      callServerTool: async (request) => {
+        calls.push(request);
+        assert.equal(request.name, "poly_swarm_open");
+        return { structuredContent: { ui_focus: { ...snap.ui_focus, worker_name: request.arguments?.worker_name ?? null, seq: calls.length + 1, workbench_alive: true } } };
+      },
+    };
+
+    await withInlineTestHarness("", async () => ({ ok: true, body: {} }), async (ctx) => {
+      mcpApp.ontoolresult?.({ structuredContent: snap as unknown as Record<string, unknown> });
+      assert.match(ctx.getMarkup(), /data-action="open-workbuddy-sidebar"/);
+      ctx.clickAction("open-workbuddy-sidebar");
+      await ctx.flushMicrotasks();
+      assert.deepEqual(calls[0], {
+        name: "poly_swarm_open",
+        arguments: { swarm_id: swarmId, worker_name: "author", tab: "detail", auto_select: false },
+      });
+
+      ctx.clickAction("approval-focus", "reviewer");
+      await ctx.flushMicrotasks();
+      assert.deepEqual(calls[1], {
+        name: "poly_swarm_open",
+        arguments: { swarm_id: swarmId, worker_name: "reviewer", tab: "detail", auto_select: false },
+      });
+    }, mcpApp as unknown as Parameters<typeof bootInlineUiForTest>[0]);
+  });
 
   it("coalesces in-flight retry loadDetail across 6 collapse/re-expand cycles, applies valid response to 620, and stops polling", async () => {
     const mkEv = (id: number, turnId = "turn-coalesce"): WorkerEvent => ({

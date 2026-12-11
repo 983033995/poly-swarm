@@ -38,6 +38,12 @@ import {
 } from "./views_session.js";
 import { coalesceEvents } from "./trace_model.js";
 import {
+  isValidWorkBuddySwarmId,
+  openWorkBuddyPanelViaTool,
+  workBuddyAgentOwnedError,
+  type WorkBuddyPanelState,
+} from "./workbuddy_panel.js";
+import {
   DETAIL_EVENT_PAGE_SIZE,
   MAX_PENDING_CATCHUP_RETRIES,
   computeWorkerDetailKey,
@@ -325,6 +331,8 @@ let lastFocusSeq = 0;
 let error = "";
 let previousMarkup = "";
 let preferenceBusy = false;
+let workBuddyHost = false;
+let workBuddyReadBlocked = false;
 let elapsedTimer: number | null = null;
 let inlineResizeObserver: ResizeObserver | null = null;
 let inlineDisposed = false;
@@ -471,7 +479,7 @@ async function call<T>(
 }
 
 function isInlinePollingSuppressed(): boolean {
-  return hydrationBlocked || (app !== null && !swarmId);
+  return hydrationBlocked || workBuddyReadBlocked || (app !== null && !swarmId);
 }
 
 function isInlineHidden(): boolean {
@@ -577,8 +585,15 @@ function buildInlineScheduler() {
       await applyInlinePollResult(next, reqSwarmId, reqBindEpoch, ctx.epoch, ctx.forceDetail);
     },
     onError: (err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (workBuddyHost && workBuddyAgentOwnedError(message)) {
+        workBuddyReadBlocked = true;
+        error = legacyWorkBuddyConnectionMessage();
+        render();
+        return;
+      }
       if (!snapshot) {
-        error = err instanceof Error ? err.message : String(err);
+        error = message;
         render();
       }
     },
@@ -617,12 +632,14 @@ function bindSwarm(id: string | null): void {
   fullscreenInFlight = false;
   hostFullscreen = false;
   swarmId = id;
+  sidebarBusy = false;
   snapshot = null;
   selected = expanded = null;
   resetInlineDetailState();
   lastFocusSeq = 0;
   userToggledCollapse = false;
   showGuide = showWorkbenchLink = expandFailed = false;
+  workBuddyReadBlocked = false;
   workbenchUrl = null;
   error = "";
   if (__POLY_SWARM_EMBED_WORKBENCH__) syncWorkbenchDisplay();
@@ -1394,8 +1411,75 @@ async function openSidebar(): Promise<void> {
   }
 }
 
+function legacyWorkBuddyConnectionMessage(): string {
+  return getLanguage() === "en"
+    ? "This card uses an older WorkBuddy connection. Refresh the plugin connection, then open the task from a new card."
+    : "这张卡片使用旧的 WorkBuddy 连接。请刷新插件连接，再从新卡片打开此任务。";
+}
+
+function openWorkBuddySidebar(workerName?: string): void {
+  if (!app) return;
+  const state: WorkBuddyPanelState = {
+    get swarmId() { return swarmId; },
+    get bindEpoch() { return bindEpoch; },
+    get selected() { return selected; },
+    set selected(value) { selected = value; },
+    get sidebarBusy() { return sidebarBusy; },
+    set sidebarBusy(value) { sidebarBusy = value; },
+    get readBlocked() { return workBuddyReadBlocked; },
+    set readBlocked(value) { workBuddyReadBlocked = value; },
+    get showGuide() { return showGuide; },
+    set showGuide(value) { showGuide = value; },
+    get error() { return error; },
+    set error(value) { error = value; },
+    get lastFocusSeq() { return lastFocusSeq; },
+    set lastFocusSeq(value) { lastFocusSeq = value; },
+  };
+  void openWorkBuddyPanelViaTool(state, {
+    openPanelTool: async (args) => {
+      const result = await app!.callServerTool({ name: "poly_swarm_open", arguments: { ...args } });
+      if (result.isError) {
+        throw new Error(result.content.find((item) => item.type === "text")?.text ?? "Unable to open the WorkBuddy panel.");
+      }
+      return (result.structuredContent ?? {}) as { ui_focus?: UiFocusState };
+    },
+    applyFocus: (focus) => {
+      if (snapshot) snapshot = { ...snapshot, ui_focus: focus };
+    },
+    drainPendingFocus,
+    render,
+    legacyBlockedMessage: legacyWorkBuddyConnectionMessage,
+  }, { workerName, tab: "detail" });
+}
+
+function applyWorkBuddyHostContext(context: {
+  workbuddy?: unknown;
+  containerDimensions?: { height?: number; maxHeight?: number; width?: number; maxWidth?: number };
+} | undefined): void {
+  const hostName = app?.getHostVersion?.()?.name ?? "";
+  workBuddyHost ||= Boolean(context?.workbuddy) || /^WorkBuddy\b/i.test(hostName);
+  if (!workBuddyHost) return;
+  const root = document.documentElement;
+  root.dataset.host = "workbuddy";
+  const maxHeight = context?.containerDimensions?.maxHeight;
+  if (typeof maxHeight === "number" && Number.isFinite(maxHeight) && maxHeight > 0) {
+    root.style?.setProperty("--workbuddy-inline-max-height", `${maxHeight}px`);
+  } else {
+    root.style?.removeProperty("--workbuddy-inline-max-height");
+  }
+}
+
 /** Dedicated path for approval badges: always focus the clicked member, even if a focus call is in flight. */
 function focusApprovalWorker(name: string): void {
+  if (workBuddyHost) {
+    selected = name;
+    if (sidebarBusy) {
+      if (swarmId) pendingFocusWorker = { swarmId, bindEpoch, worker: name };
+      return;
+    }
+    openWorkBuddySidebar(name);
+    return;
+  }
   const state: InlineFocusState = {
     get swarmId() { return swarmId; },
     set swarmId(value) { swarmId = value; },
@@ -1634,8 +1718,11 @@ function render(): void {
   const alive = snap?.ui_focus?.workbench_alive === true;
   const link = workbenchUrl ?? (!app && swarmId ? `/codex?swarm_id=${encodeURIComponent(swarmId)}` : null);
   const openLabel = words("打开工作台", "Open workbench");
+  const canOpenWorkBuddyPanel = workBuddyHost && isValidWorkBuddySwarmId(swarmId) && Boolean(app);
   const linkHtml = link ? `<a class="inline-btn" href="${esc(link)}" target="_blank" rel="noopener">${openLabel} ↗</a>` : "";
-  const sidebar = link
+  const sidebar = canOpenWorkBuddyPanel
+    ? `<button type="button" data-action="open-workbuddy-sidebar" class="inline-btn" ${sidebarBusy ? "disabled" : ""}>${words(alive ? "定位侧栏" : "打开侧栏", alive ? "Focus sidebar" : "Open sidebar")}</button>`
+    : link
     ? app
       ? `<button type="button" data-action="open-workbench" class="inline-btn" aria-expanded="${showWorkbenchLink}" ${sidebarBusy ? "disabled" : ""}>${canOpenWorkbench() ? `${openLabel} ↗` : words("查看工作台链接", "Show workbench link")}</button>`
       : linkHtml
@@ -1646,7 +1733,7 @@ function render(): void {
       <label for="inline-workbench-url">${words("可复制此工作组链接；如需在 Codex 右侧查看，请在聊天中发送「在右侧打开这个工作台」并附上链接。", "Copy this team's link. To view it on the right in Codex, ask the chat to open the workbench on the right and include the link.")}</label>
       <input id="inline-workbench-url" class="inline-workbench-url" type="url" value="${esc(link)}" readonly>
     </div>`
-    : !link && app && showGuide && !alive
+    : !workBuddyHost && !link && app && showGuide && !alive
       ? `<p class="inline-notice">${words("请使用宿主卡片的 Open in side pane，或从侧栏 + → Poly Swarm 打开。", "Choose Open in side pane on the host card, or use + → Poly Swarm in the sidebar.")}</p>` : "";
   const markup = staticReceipt?.schedule && (staticReceipt.isError || ["preview", "preparing"].includes(staticReceipt.status))
     ? `<header class="inline-header"><div class="badge-brand">${renderBrandLogoSvg(26)}<strong>${label("task.title")}</strong></div>${languageButton}</header>${renderScheduleReceipt(staticReceipt)}`
@@ -1721,6 +1808,8 @@ function renderTeamTask(task: NonNullable<ReturnType<typeof projectTeamTaskCard>
 function disposeInline(): void {
   inlineDisposed = true;
   cachedInlineActionToken = null;
+  workBuddyHost = false;
+  workBuddyReadBlocked = false;
   inlineScheduler.dispose();
   if (elapsedTimer !== null) {
     window.clearInterval(elapsedTimer);
@@ -1793,6 +1882,7 @@ async function main(injectedMcpApp?: App | null): Promise<void> {
     const btn = target as HTMLButtonElement;
     if (btn.dataset.action === "worker" && btn.dataset.worker) toggleWorker(btn.dataset.worker);
     if (btn.dataset.action === "sidebar") void openSidebar();
+    if (btn.dataset.action === "open-workbuddy-sidebar") openWorkBuddySidebar();
     if (btn.dataset.action === "open-workbench") void openWorkbench();
     if (btn.dataset.action === "collapse") {
       userToggledCollapse = true;
@@ -1941,6 +2031,7 @@ async function main(injectedMcpApp?: App | null): Promise<void> {
       }
     };
     client.onhostcontextchanged = (ctx) => {
+      applyWorkBuddyHostContext({ ...client?.getHostContext(), ...ctx });
       applyHostDisplayMode(hostDisplayState(), ctx.displayMode);
       hostTheme = ctx.theme ?? hostTheme;
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
@@ -1954,6 +2045,7 @@ async function main(injectedMcpApp?: App | null): Promise<void> {
     await client.connect();
     inlineConnected = true;
     const ctx = client.getHostContext();
+    applyWorkBuddyHostContext(ctx);
     // Initialization must pass the same ownership gate; a stale host state cannot expand B.
     applyHostDisplayMode(hostDisplayState(), ctx?.displayMode);
     hostTheme = ctx?.theme ?? hostTheme;
