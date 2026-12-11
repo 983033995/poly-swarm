@@ -1537,7 +1537,20 @@ describe("review scheduling & delivery protocol gating", () => {
 
     // Round 1: permission_denied on first attempt -> same-session recovery turn MUST contain FIRST-ROUND REVIEW protocol & pinned SHA.
     const c1 = await commitInAuthor(author, "p1.ts", "export const p = 1;\n", "p1");
-    await engine.postMessage({ swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c1}` });
+    const c1Reference = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      channel: "author-only",
+      tag: "update",
+      text: "P1_REFERENCED_PRIVATE_SENTINEL",
+    });
+    const { message: c1Delivery } = await engine.postMessage({
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] ${c1}\nSee evidence #${c1Reference.message.seq}. P1_PRIVATE_TEST_SENTINEL`,
+    });
+    assert.ok((JSON.parse(c1Delivery.refs_json) as number[]).includes(c1Reference.message.seq));
     await waitForCondition(() => revCalls.length === 2 && db.getOpenDeliverable(author.id)?.state === "changes_requested");
 
     assert.equal(revCalls[1]!.sessionId, "perm-sess-1");
@@ -1550,7 +1563,10 @@ describe("review scheduling & delivery protocol gating", () => {
     // Round 2: permission_denied on re-review -> same-session recovery turn MUST contain RE-REVIEW protocol & c2 SHA.
     const c2 = await commitInAuthor(author, "p2.ts", "export const p = 2;\n", "p2");
     const { message: c2Delivery } = await engine.postMessage({
-      swarm_id: swarm.id, sender: author.name, tag: "done", text: `[done] ${c2}\nAuthor ran the p2 fixture checks.`,
+      swarm_id: swarm.id,
+      sender: author.name,
+      tag: "done",
+      text: `[done] ${c2}\nAuthor ran the p2 fixture checks. P2_PRIVATE_TEST_SENTINEL`,
     });
     await waitForCondition(() => revCalls.length === 4 && db.getOpenDeliverable(author.id)?.state === "approved");
 
@@ -1568,11 +1584,21 @@ describe("review scheduling & delivery protocol gating", () => {
         assert.match(call.prompt, /\+export const p = 1;/);
         if (index >= 2) assert.match(call.prompt, /\+export const p = 2;/);
       }
+      for (const call of revCalls.slice(0, 2)) {
+        assert.ok(call.prompt.includes(`Host-verified delivery metadata (author message body omitted): board #${c1Delivery.seq}; author @${author.name}; status [done]; submitted SHA ${c1};`));
+        assert.doesNotMatch(call.prompt, /P1_PRIVATE_TEST_SENTINEL|P1_REFERENCED_PRIVATE_SENTINEL/);
+      }
+      for (const call of revCalls.slice(2, 4)) {
+        assert.ok(call.prompt.includes(`Host-verified delivery metadata (author message body omitted): board #${c2Delivery.seq}; author @${author.name}; status [done]; submitted SHA ${c2};`));
+        assert.doesNotMatch(call.prompt, /Author ran the p2 fixture checks|P2_PRIVATE_TEST_SENTINEL/);
+      }
+      const verifier = db.getWorker(swarm.id, "rev")!;
+      db.db.prepare("UPDATE workers SET last_read_seq = ? WHERE id = ?").run(c2Delivery.seq - 1, verifier.id);
       await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "[brief] @rev verify the revision again" });
       await waitForCondition(() => revCalls.length === 6 && db.getWorker(swarm.id, "rev")?.state === "waiting");
       for (const call of revCalls.slice(4)) {
-        assert.ok(call.prompt.includes(`Author-reported checks and delivery notes (board #${c2Delivery.seq}, @${author.name}; not independently verified)`));
-        assert.match(call.prompt, /Author ran the p2 fixture checks/);
+        assert.ok(call.prompt.includes(`Host-verified delivery metadata (author message body omitted): board #${c2Delivery.seq}; author @${author.name}; status [done]; submitted SHA ${c2};`));
+        assert.doesNotMatch(call.prompt, /Author ran the p2 fixture checks|P2_PRIVATE_TEST_SENTINEL/);
       }
     }
   });
