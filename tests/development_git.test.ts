@@ -11,12 +11,20 @@ import {
   prepareDevelopmentAuthor,
   readDevelopmentSubmission,
   resolveDevelopmentBase,
+  transferDevelopmentCommit,
 } from "../src/core/development_git.js";
 
 const roots: string[] = [];
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+function hasCommit(cwd: string, sha: string): boolean {
+  try {
+    execFileSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd, stdio: "ignore" });
+    return true;
+  } catch { return false; }
 }
 
 function tempRoot(): string {
@@ -96,6 +104,59 @@ it("fast-forwards a clean dependent author workspace to the exact candidate", as
   const unexpected = commitFile(author, "src/unexpected.ts", "export const unexpected = true;\n", "unexpected");
   await assert.rejects(prepareDevelopmentAuthor(author, "task/author", base, candidate), /expected initial SHA/);
   assert.equal(git(author, "rev-parse", "HEAD"), unexpected, "an unexpected clean HEAD is left untouched");
+});
+
+it("exchanges only full-SHA objects between independent managed clones without moving business branches", async () => {
+  const root = tempRoot();
+  fs.mkdirSync(path.join(root, "repo"), { recursive: true });
+  const repo = fs.realpathSync(path.join(root, "repo"));
+  const base = initRepo(repo);
+  const swarmId = "sw-transfer";
+  const cloneParent = path.join(repo, ".poly-swarm", "clones", swarmId);
+  fs.mkdirSync(cloneParent, { recursive: true });
+  const branchFor = (name: string) => `poly-swarm/${swarmId}/${name}`;
+  const cloneFor = (name: string) => {
+    const workspace = path.join(cloneParent, name);
+    git(repo, "clone", "--no-local", "--no-hardlinks", "--single-branch", "--no-tags", repo, workspace);
+    git(workspace, "config", "user.name", "Poly Swarm Test");
+    git(workspace, "config", "user.email", "poly-swarm@example.test");
+    git(workspace, "checkout", "-b", branchFor(name), base);
+    return workspace;
+  };
+
+  const author = cloneFor("dev-1");
+  const authorSha = commitFile(author, "src/api/author.ts", "export const author = true;\n", "author");
+  await transferDevelopmentCommit({ repoRoot: repo, workspace: author, workspaceMode: "branch", swarmId,
+    workerName: "dev-1", expectedBranch: branchFor("dev-1"), sha: authorSha, direction: "into_repo" });
+  assert.equal(git(repo, "cat-file", "-t", authorSha), "commit");
+  assert.equal(git(repo, "rev-parse", "main"), base, "object transfer does not move main");
+  assert.equal(fs.existsSync(path.join(repo, ".git", "FETCH_HEAD")), false, "no FETCH_HEAD or remote-tracking ref is written");
+  const redirected = path.join(cloneParent, "redirected");
+  fs.symlinkSync(author, redirected, "dir");
+  await assert.rejects(transferDevelopmentCommit({ repoRoot: repo, workspace: redirected, workspaceMode: "branch", swarmId,
+    workerName: "redirected", expectedBranch: branchFor("redirected"), sha: authorSha, direction: "into_repo" }), /redirected/);
+  await assert.rejects(transferDevelopmentCommit({ repoRoot: repo, workspace: author, workspaceMode: "branch", swarmId,
+    workerName: "dev-1", expectedBranch: branchFor("dev-1"), sha: authorSha.slice(0, 12), direction: "into_repo" }), /full commit SHA/);
+
+  const sibling = cloneFor("dev-sibling");
+  const siblingSha = commitFile(sibling, "src/sibling/private.ts", "export const privateSibling = true;\n", "sibling");
+  await transferDevelopmentCommit({ repoRoot: repo, workspace: sibling, workspaceMode: "branch", swarmId,
+    workerName: "dev-sibling", expectedBranch: branchFor("dev-sibling"), sha: siblingSha, direction: "into_repo" });
+  assert.equal(git(repo, "rev-parse", "main"), base);
+
+  const integrated = await integrateDevelopmentCommit(repo, base, authorSha, base, ["src/api/"], "transfer-run");
+  const dependent = cloneFor("dev-dependent");
+  assert.equal(hasCommit(dependent, integrated.sha), false);
+  assert.equal(hasCommit(dependent, siblingSha), false);
+  await transferDevelopmentCommit({ repoRoot: repo, workspace: dependent, workspaceMode: "branch", swarmId,
+    workerName: "dev-dependent", expectedBranch: branchFor("dev-dependent"), sha: integrated.sha, direction: "into_workspace" });
+  await prepareDevelopmentAuthor(dependent, branchFor("dev-dependent"), base, integrated.sha);
+  assert.equal(git(dependent, "rev-parse", "HEAD"), integrated.sha);
+  assert.equal(git(dependent, "show", `${integrated.sha}:src/api/author.ts`), "export const author = true;");
+  assert.equal(fs.existsSync(path.join(dependent, "src/sibling/private.ts")), false,
+    "an unrelated task's object and files remain outside this dependency checkout");
+  assert.equal(hasCommit(dependent, siblingSha), false);
+  assert.equal(git(repo, "rev-parse", "main"), base, "dependency preparation leaves the business branch untouched");
 });
 
 it("creates only run-owned integration refs, validates exact scopes, and CAS-confirms an unwatched target", async () => {

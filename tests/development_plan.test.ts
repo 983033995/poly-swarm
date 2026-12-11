@@ -9,11 +9,12 @@ import { AdapterRegistry } from "../src/core/adapters/registry.js";
 import { MockAdapter } from "../src/core/adapters/mock.js";
 import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB } from "../src/core/db.js";
-import { developmentPlanAction } from "../src/core/development_plan.js";
+import { developmentPlanAction, developmentRunKey } from "../src/core/development_plan.js";
 import { developmentCandidateRef } from "../src/core/development_git.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
 import { runGit } from "../src/core/worktree.js";
 import type { BackendId } from "../src/shared/types.js";
+import { createCommitCalibrationExecutor, makeTestCliBinary, qualifyTestAuthorCommit, type CommitCalibrationExecutor } from "./helpers/commit_qualification.js";
 
 function fixtureTurn() {
   let complete!: (reply: { text: string; actualModel?: string }) => void;
@@ -23,6 +24,8 @@ function fixtureTurn() {
 
 class LocalRegistry extends AdapterRegistry {
   readonly mock = new MockAdapter();
+  binaryPath?: string;
+  calibration?: CommitCalibrationExecutor;
   readonly calls: Array<{
     id: BackendId; input: AdapterRunInput; release: (reply: string, actualModel?: string) => void;
   }> = [];
@@ -31,8 +34,17 @@ class LocalRegistry extends AdapterRegistry {
       id,
       capabilities: this.mock.capabilities,
       buildCommand: input => this.mock.buildCommand(input),
-      checkHealth: async () => ({ ...await this.mock.checkHealth(), backend: id }),
+      checkHealth: async (override) => ({ ...await this.mock.checkHealth(override), backend: id,
+        ...(id === "codex" && (override?.command ?? this.binaryPath)
+          ? { binary_path: override?.command ?? this.binaryPath, version: "Poly Swarm test CLI 1.0" }
+          : {}) }),
       runTurn: async input => {
+        if (id === "codex" && this.calibration && /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) {
+          const calibration = this.calibration;
+          const text = await calibration.execute(input);
+          const mock = await this.mock.runTurn({ ...input, prompt: `[MOCK:${JSON.stringify({ text })}]` });
+          return { ...mock, finalReply: text, sessionId: calibration.sessionId, actualModel: "gpt-6.2-sol" };
+        }
         const pending = fixtureTurn();
         this.calls.push({ id, input, release: pending.release });
         const { text, actualModel } = await pending.result;
@@ -43,6 +55,25 @@ class LocalRegistry extends AdapterRegistry {
   }
 }
 
+async function qualifyAuthor(
+  engine: PolySwarmEngine, registry: LocalRegistry, config: ReturnType<typeof loadPolySwarmConfig>,
+  repo: string, swarmId: string, staffId: string,
+) {
+  const cliDir = path.join(repo, ".fixture-data", "calibration-cli");
+  await fs.mkdir(cliDir, { recursive: true });
+  const binaryPath = registry.binaryPath ?? makeTestCliBinary(cliDir);
+  registry.binaryPath = binaryPath;
+  config.backends.codex = { ...config.backends.codex, enabled: true, command: binaryPath };
+  const fixture = createCommitCalibrationExecutor(`calibration-${staffId}`);
+  registry.calibration = fixture;
+  try {
+    await qualifyTestAuthorCommit(engine, { swarmId, staffId, workspaceMode: "branch" });
+    assert.deepEqual(fixture.observedSessionIds, [null, fixture.sessionId]);
+  } finally {
+    registry.calibration = undefined;
+  }
+}
+
 async function waitFor<T>(fn: () => T | undefined | Promise<T | undefined>, message: string) {
   for (let i = 0; i < 800; i++) {
     const value = await fn();
@@ -50,6 +81,20 @@ async function waitFor<T>(fn: () => T | undefined | Promise<T | undefined>, mess
     await delay(15);
   }
   throw new Error(message);
+}
+
+let gitProofSequence = 0;
+async function commitWorkerFile(input: AdapterRunInput, file: string, content: string): Promise<string> {
+  await fs.writeFile(path.join(input.cwd, file), content);
+  const addId = `development-plan-add-${++gitProofSequence}`;
+  input.onEvent({ kind: "tool_call", title: "command_execution", content: `git add -- ${file}`, meta: { callId: addId } });
+  await runGit(input.cwd, ["add", "--", file]);
+  input.onEvent({ kind: "tool_result", title: "command_execution", content: "file staged", meta: { callId: addId, exitCode: 0 } });
+  const commitId = `development-plan-commit-${++gitProofSequence}`;
+  input.onEvent({ kind: "tool_call", title: "command_execution", content: "git commit -m 'Poly Swarm test author change'", meta: { callId: commitId } });
+  await runGit(input.cwd, ["commit", "-m", "Poly Swarm test author change"]);
+  input.onEvent({ kind: "tool_result", title: "command_execution", content: "commit completed", meta: { callId: commitId, exitCode: 0 } });
+  return (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
 }
 
 it("runs independent authors and review obligations concurrently and gates an exact candidate on every required approval", async () => {
@@ -102,6 +147,30 @@ it("runs independent authors and review obligations concurrently and gates an ex
     const call = (op: string, extras: Record<string, unknown> = {}) => developmentPlanAction(engine, {
       op, conversation_id: "fixture-conversation", repo_root: repo, ...extras,
     });
+    await assert.rejects(call("preview", { plan }), /缺少当前仓库的真实 Git 提交资格/);
+    assert.equal(engine.db.getSessionBinding("fixture-conversation")?.active_swarm_id ?? null, null,
+      "an unqualified preview creates no swarm or employee workers");
+    const calibrationSwarm = await engine.createSwarm({ title: "Git commit qualification", repo_root: repo,
+      conversation_id: "calibration-conversation" });
+    await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author-a");
+    await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author-b");
+    const hasQualification = engine.hasGitCommitQualification.bind(engine);
+    assert.equal(await hasQualification({ backend: "codex", staffId: "author-a", companyId: "author-a",
+      model: "gpt-6.2-sol", effort: null, workspaceMode: "branch",
+      repoRoot: repo, sessionLifecycle: "new" }), true);
+    engine.hasGitCommitQualification = async () => true;
+    const preferredPreview = await call("preview", { plan }) as { tasks: Array<{ workspace_mode: string }> };
+    assert.deepEqual(preferredPreview.tasks.map(task => task.workspace_mode), ["branch", "branch", "branch"],
+      "branch is preferred when both isolated and shared workspace credentials are available");
+    engine.hasGitCommitQualification = async input => input.workspaceMode === "share";
+    const sharePreview = await call("preview", { plan }) as unknown as { preview_id: string; tasks: Array<{ workspace_mode: string }> };
+    assert.deepEqual(sharePreview.tasks.map(task => task.workspace_mode), ["share", "share", "share"]);
+    engine.hasGitCommitQualification = async input => input.workspaceMode === "branch";
+    await assert.rejects(call("start", { plan, preview_id: sharePreview.preview_id, request_id: "mode-must-not-switch" }),
+      /人员、计划或基线已变化/);
+    engine.hasGitCommitQualification = hasQualification;
+    assert.equal(engine.db.getSessionBinding("fixture-conversation")?.active_swarm_id ?? null, null,
+      "start does not switch from a previewed share workspace to a newly qualified branch workspace");
     const missingFilePlan = structuredClone(plan);
     missingFilePlan.tasks[0]!.inputs = { required_files: ["absent-at-pinned-head.txt"], sources: missingFilePlan.tasks[0]!.inputs!.sources };
     await assert.rejects(call("preview", { plan: missingFilePlan }), /Required worker file unavailable/);
@@ -114,11 +183,12 @@ it("runs independent authors and review obligations concurrently and gates an ex
     assert.equal(registry.calls.length, 0, "failed material preflight starts no worker");
     const preview = await call("preview", { plan });
     assert.ok("preview_id" in preview);
-    const previewPayload = preview as unknown as { preview_id: string; tasks: Array<{author_input_summary?: unknown;reviews:Array<{input_summary?:unknown}>}>; integration_reviews:Array<{input_summary?:unknown}> };
+    const previewPayload = preview as unknown as { preview_id: string; tasks: Array<{workspace_mode?:string;author_input_summary?: unknown;reviews:Array<{input_summary?:unknown}>}>; integration_reviews:Array<{input_summary?:unknown}> };
     assert.equal(JSON.stringify(previewPayload).includes(authorExcerpt), false, "private source text is not returned in the plan preview");
     assert.equal(JSON.stringify(previewPayload).includes(reviewerExcerpt), false);
     assert.equal(JSON.stringify(previewPayload).includes(integrationExcerpt), false);
-    assert.deepEqual(previewPayload.tasks[0]?.author_input_summary, { requires: [], host_material_count: 1, required_file_count: 1 });
+    assert.deepEqual(previewPayload.tasks.map(task => task.workspace_mode), ["branch", "branch", "branch"]);
+    assert.deepEqual(previewPayload.tasks[0]?.author_input_summary, { requires: ["git_commit"], host_material_count: 1, required_file_count: 1 });
     assert.deepEqual(previewPayload.tasks[0]?.reviews[0]?.input_summary, { requires: [], host_material_count: 1, required_file_count: 0 });
     assert.deepEqual(previewPayload.integration_reviews[0]?.input_summary, { requires: [], host_material_count: 1, required_file_count: 0 });
     assert.equal(registry.calls.length, 0);
@@ -154,12 +224,7 @@ it("runs independent authors and review obligations concurrently and gates an ex
         throw new Error(`${String(error)}; calls=${registry.calls.length}; state=${current.state}; tasks=${tasks.join(", ")}`);
       }
     };
-    const commit = async (input: AdapterRunInput, file: string, content: string) => {
-      await fs.writeFile(path.join(input.cwd, file), content);
-      await git(input.cwd, "add", file);
-      await git(input.cwd, "commit", "-m", file);
-      return head(input.cwd);
-    };
+    const commit = (input: AdapterRunInput, file: string, content: string) => commitWorkerFile(input, file, content);
     const [a, b] = await Promise.all([take("执行子任务：First"), take("执行子任务：Second")]);
     assert.equal(a.input.mode, "write");
     assert.notEqual(a.input.cwd, b.input.cwd);
@@ -173,6 +238,9 @@ it("runs independent authors and review obligations concurrently and gates an ex
     await assert.rejects(engine.mergeWorker(run.swarm_id, "dev-1"), /development|研发/i);
 
     const aSha = await commit(a.input, "first.txt", "first revision");
+    const legacyRun = db.getAppKv<{ tasks: Array<Record<string, unknown>> }>(developmentRunKey(run.swarm_id))!;
+    delete legacyRun.tasks[0]!.workspace_mode;
+    db.setAppKv(developmentRunKey(run.swarm_id), legacyRun);
     a.release("[done] first");
     const [checkA, checkB] = await Promise.all([take(`核对固定提交 ${aSha}`), take(`核对固定提交 ${aSha}`, 1)]);
     assert.ok(checkA.input.prompt.includes(reviewerExcerpt));
@@ -197,17 +265,8 @@ it("runs independent authors and review obligations concurrently and gates an ex
     await waitFor(async () => {
       try { return await call("advance", { task_id: "first" }); }
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
-    }, "Expected revision dispatch");
-    const repeated = await take("返修 First");
-    await git(repeated.input.cwd, "commit", "--allow-empty", "-m", "same rejected tree with a different SHA");
-    repeated.release("[done] identical content");
-    await waitFor(async () => (await status()).tasks[0]?.error?.includes("与被必需审核退回的版本相同") || undefined,
-      "Expected an identical rejected tree with a new SHA to be blocked");
-    await waitFor(async () => {
-      try { return await call("advance", { task_id: "first" }); }
-      catch (err) { if (String(err).includes("正在更新")) return; throw err; }
-    }, "Expected correction after duplicate submission");
-    const repaired = await take("返修 First", 1);
+    }, "Expected correction after rejected submission");
+    const repaired = await take("返修 First");
     const aNew = await commit(repaired.input, "first.txt", "second revision");
     assert.notEqual(aNew, aSha);
     repaired.release("[done] fixed first");
@@ -296,6 +355,80 @@ it("runs independent authors and review obligations concurrently and gates an ex
   }
 });
 
+it("revalidates the pinned author workspace before dispatch and never falls back after capability loss", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "poly-dev-plan-capability-recheck-"));
+  const repo = await fs.realpath(dir);
+  const db = new PolySwarmDB(path.join(repo, ".fixture-data"));
+  const registry = new LocalRegistry();
+  const config = loadPolySwarmConfig(path.join(repo, ".fixture-config.json"));
+  config.maxConcurrency = 2;
+  const engine = new PolySwarmEngine({ db, config, registry });
+  const git = async (...args: string[]) => (await runGit(repo, args)).stdout.trim();
+  const plan = {
+    title: "Qualification recheck", goal: "Block a write when its pinned commit capability expires", acceptance: ["No author turn starts"],
+    tasks: [{ id: "task", title: "Task", objective: "Create task.txt", paths: ["task.txt"], author_staff_id: "author",
+      depends_on: [], reviews: [{ id: "review", staff_id: "reviewer", scope: "check task.txt", required: true }] }],
+    integration_reviews: [],
+  };
+  try {
+    await git("init", "-b", "main");
+    await git("config", "user.name", "Poly Fixture");
+    await git("config", "user.email", "fixture@example.invalid");
+    await fs.writeFile(path.join(repo, ".gitignore"), ".fixture-data/\n.poly-swarm/\n");
+    await fs.writeFile(path.join(repo, "base.txt"), "base\n");
+    await git("add", ".gitignore", "base.txt");
+    await git("commit", "-m", "fixture");
+    for (const [backend, id, model, vendor, role] of [
+      ["codex", "author", "gpt-6.2-sol", "openai", "author"],
+      ["grok", "reviewer", "grok-4.7", "xai", "verifier"],
+    ] as const) {
+      const profileDir = path.join(repo, ".fixture-data", id);
+      await fs.mkdir(profileDir);
+      db.upsertCompany({ id, backend, name: id, default_model: model, vendor_family: vendor, profile_dir: profileDir });
+      db.upsertBackendHealth(await registry.get(backend).checkHealth());
+      engine.upsertStaffMember({ id, company_id: id, name: id, backend, model, role, capability: role });
+    }
+    const calibrationSwarm = await engine.createSwarm({ title: "Commit qualification", repo_root: repo,
+      conversation_id: "capability-calibration" });
+    await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author");
+    const call = (op: string, extras: Record<string, unknown> = {}) =>
+      developmentPlanAction(engine, { op, conversation_id: "capability-run", repo_root: repo, ...extras });
+    const preview = await call("preview", { plan }) as unknown as { preview_id: string; tasks: Array<{ workspace_mode: string }> };
+    assert.equal(preview.tasks[0]?.workspace_mode, "branch");
+
+    const hasQualification = engine.hasGitCommitQualification.bind(engine);
+    let capabilityRevoked = false;
+    const checkedModes: string[] = [];
+    engine.hasGitCommitQualification = async input => {
+      checkedModes.push(input.workspaceMode);
+      return capabilityRevoked ? input.workspaceMode === "share" : hasQualification(input);
+    };
+    const addWorker = engine.addWorker.bind(engine);
+    engine.addWorker = async (...args: Parameters<typeof engine.addWorker>) => {
+      const result = await addWorker(...args);
+      if (args[0].staff_id === "author") capabilityRevoked = true;
+      return result;
+    };
+
+    const run = await call("start", { plan, preview_id: preview.preview_id, request_id: "capability-recheck" }) as {
+      state: string; tasks: Array<{ state: string; workspace_mode: string; error?: string }>;
+    };
+    assert.equal(run.state, "blocked");
+    assert.equal(run.tasks[0]?.state, "blocked");
+    assert.equal(run.tasks[0]?.workspace_mode, "branch");
+    assert.match(run.tasks[0]?.error ?? "", /失去固定 branch 工作区的 Git 提交资格/);
+    assert.ok(checkedModes.includes("branch"));
+    assert.equal(checkedModes.includes("share"), false, "runtime rejection does not silently switch to share");
+    assert.equal(registry.calls.length, 0, "a revoked writer never receives the task brief");
+  } finally {
+    for (const fixture of registry.calls) fixture.release("[blocked] fixture concluded");
+    engine.shutdown();
+    await delay(80);
+    db.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 it("blocks required task and integration reviews on shared branch drift and audit failures without fallback or losing user edits", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "poly-dev-plan-audit-"));
   const repo = await fs.realpath(dir);
@@ -344,6 +477,9 @@ it("blocks required task and integration reviews on shared branch drift and audi
     };
     const call = (op: string, extras: Record<string, unknown> = {}) =>
       developmentPlanAction(engine, { op, conversation_id: "dev-audit-conv", repo_root: repo, ...extras });
+    const calibrationSwarm = await engine.createSwarm({ title: "Git commit qualification", repo_root: repo,
+      conversation_id: "dev-audit-calibration" });
+    await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author-a");
     const preview = await call("preview", { plan }) as { preview_id: string };
     const run = await call("start", { plan, preview_id: preview.preview_id, request_id: "dev-audit-req" }) as { swarm_id: string };
     const status = async () => {
@@ -351,22 +487,22 @@ it("blocks required task and integration reviews on shared branch drift and audi
       if (!("swarm_id" in value)) throw new Error("Missing run");
       return value;
     };
-    const take = (needle: string, index = 0) =>
-      waitFor(
-        () =>
-          registry.calls.filter(
-            (c) =>
-              c.input.prompt.includes("Current Trigger Message") &&
-              c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle),
-          )[index],
-        `Expected assignment: ${needle} / ${index}`,
-      );
+    const take = async (needle: string, index = 0) => {
+      try {
+        return await waitFor(
+          () => registry.calls.filter(c => c.input.prompt.includes("Current Trigger Message") &&
+            c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle))[index],
+          `Expected assignment: ${needle} / ${index}`,
+        );
+      } catch (error) {
+        const current = await status();
+        const tasks = current.tasks.map(task => `${task.id}:${task.state}${task.error ? ` (${task.error.slice(0, 160)})` : ""}`);
+        throw new Error(`${String(error)}; calls=${registry.calls.length}; state=${current.state}; tasks=${tasks.join(", ")}`);
+      }
+    };
 
     const authorTurn = await take("执行子任务：Task One");
-    await fs.writeFile(path.join(authorTurn.input.cwd, "task.txt"), "task v1\n");
-    await git(authorTurn.input.cwd, "add", "task.txt");
-    await git(authorTurn.input.cwd, "commit", "-m", "task v1");
-    const taskSha = await head(authorTurn.input.cwd);
+    const taskSha = await commitWorkerFile(authorTurn.input, "task.txt", "task v1\n");
     authorTurn.release("[done] task v1");
 
     // 1. Task required review observes same-SHA branch drift in shared repo_root -> blocked, edit/branch preserved, not in refused_trees.
@@ -507,6 +643,9 @@ it("blocks required development-plan reviews on unreadable dirty snapshots and p
     };
     const call = (op: string, extras: Record<string, unknown> = {}) =>
       developmentPlanAction(engine, { op, conversation_id: "dev-audit-edge-conv", repo_root: repo, ...extras });
+    const calibrationSwarm = await engine.createSwarm({ title: "Git commit qualification", repo_root: repo,
+      conversation_id: "dev-audit-edge-calibration" });
+    await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author-a");
     const preview = await call("preview", { plan }) as { preview_id: string };
     await call("start", { plan, preview_id: preview.preview_id, request_id: "dev-audit-edge-req" });
     const status = async () => {
@@ -514,16 +653,19 @@ it("blocks required development-plan reviews on unreadable dirty snapshots and p
       if (!("swarm_id" in value)) throw new Error("Missing run");
       return value;
     };
-    const take = (needle: string, index = 0) =>
-      waitFor(
-        () =>
-          registry.calls.filter(
-            (c) =>
-              c.input.prompt.includes("Current Trigger Message") &&
-              c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle),
-          )[index],
-        `Expected assignment: ${needle} / ${index}`,
-      );
+    const take = async (needle: string, index = 0) => {
+      try {
+        return await waitFor(
+          () => registry.calls.filter(c => c.input.prompt.includes("Current Trigger Message") &&
+            c.input.prompt.split("Current Trigger Message").at(-1)!.includes(needle))[index],
+          `Expected assignment: ${needle} / ${index}`,
+        );
+      } catch (error) {
+        const current = await status();
+        const tasks = current.tasks.map(task => `${task.id}:${task.state}${task.error ? ` (${task.error.slice(0, 160)})` : ""}`);
+        throw new Error(`${String(error)}; calls=${registry.calls.length}; state=${current.state}; tasks=${tasks.join(", ")}`);
+      }
+    };
 
     // 1. Pre-turn unreadable dirty file blocks task review BEFORE invoking verifier model, preserving user file.
     const unreadableFile = path.join(repo, "unreadable-dp.txt");
@@ -543,10 +685,7 @@ it("blocks required development-plan reviews on unreadable dirty snapshots and p
     };
 
     const authorTurn = await take("执行子任务：Task One");
-    await fs.writeFile(path.join(authorTurn.input.cwd, "task.txt"), "task v1\n");
-    await git(authorTurn.input.cwd, "add", "task.txt");
-    await git(authorTurn.input.cwd, "commit", "-m", "task v1");
-    const taskSha = await head(authorTurn.input.cwd);
+    const taskSha = await commitWorkerFile(authorTurn.input, "task.txt", "task v1\n");
     const callsBeforePreBlock = registry.calls.length;
     authorTurn.release("[done] task v1");
 

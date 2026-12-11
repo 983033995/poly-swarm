@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { WorkspaceMode } from "../shared/types.js";
 
 const execFileAsync = promisify(execFile);
 const FULL_SHA = /^[a-f0-9]{40,64}$/i;
@@ -166,6 +167,78 @@ export async function prepareDevelopmentAuthor(
   await git(workspace, ["merge", "--ff-only", candidate]);
   const after = await commitSha(workspace, "HEAD");
   if (after !== candidate) throw new Error("Execution worktree did not advance to the exact dependency candidate.");
+}
+
+type DevelopmentWorkspaceMode = Extract<WorkspaceMode, "branch" | "share">;
+
+function swarmPathComponent(swarmId: string): string {
+  const short = swarmId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16);
+  if (!short) throw new Error("Invalid development workspace identity.");
+  return short;
+}
+
+async function assertManagedAuthorWorkspace(input: {
+  repoRoot: string; workspace: string; workspaceMode: DevelopmentWorkspaceMode;
+  swarmId: string; workerName: string; expectedBranch: string;
+}): Promise<{ repo: string; workspace: string; branch: string }> {
+  const repo = fs.realpathSync(input.repoRoot);
+  if ((await git(repo, ["rev-parse", "--show-toplevel"])).stdout.trim() !== repo) {
+    throw new Error("Development object transfer requires the trusted repository root.");
+  }
+  const swarm = swarmPathComponent(input.swarmId);
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(input.workerName) || input.workerName === "." || input.workerName === "..") {
+    throw new Error("Invalid development workspace identity.");
+  }
+  const branch = `poly-swarm/${swarm}/${input.workerName}`;
+  if (input.expectedBranch !== branch) throw new Error("Development author branch is not the expected managed branch.");
+  // Branch callers must pass WorkspaceManager.verifiedManagedClone's result.
+  // Here we recheck canonicality and the Git layout before exchanging objects.
+  const workspace = fs.realpathSync(input.workspace);
+  if (path.resolve(input.workspace) !== workspace) throw new Error("Development author workspace path was redirected.");
+  const workspaceStat = fs.lstatSync(workspace);
+  if (!workspaceStat.isDirectory() || workspaceStat.isSymbolicLink()) throw new Error("Development author workspace is not a real directory.");
+  const gitPath = path.join(workspace, ".git");
+  const gitStat = fs.lstatSync(gitPath);
+  const commonDir = path.resolve(workspace, (await git(workspace, ["rev-parse", "--git-common-dir"])).stdout.trim());
+  const rootCommonDir = path.resolve(repo, (await git(repo, ["rev-parse", "--git-common-dir"])).stdout.trim());
+  if (input.workspaceMode === "branch") {
+    if (!gitStat.isDirectory() || gitStat.isSymbolicLink() || fs.realpathSync(gitPath) !== gitPath ||
+        fs.realpathSync(commonDir) !== gitPath || fs.realpathSync(rootCommonDir) === fs.realpathSync(commonDir)) {
+      throw new Error("Branch author workspace does not have an isolated managed Git directory.");
+    }
+  } else if (!gitStat.isFile() || gitStat.isSymbolicLink() ||
+      fs.realpathSync(commonDir) !== fs.realpathSync(rootCommonDir)) {
+    throw new Error("Share author workspace is not linked to the reviewed repository Git directory.");
+  }
+  const actualBranch = await currentBranch(workspace);
+  if (actualBranch !== branch) throw new Error("Development author workspace branch is not the expected managed branch.");
+  return { repo, workspace, branch };
+}
+
+async function assertCommitObject(repo: string, sha: string): Promise<void> {
+  const exact = fullSha(sha, "Transferred development commit");
+  const kind = (await git(repo, ["--no-replace-objects", "cat-file", "-t", exact])).stdout.trim();
+  if (kind !== "commit") throw new Error("Transferred development SHA is not a commit object.");
+}
+
+/** Transfer one exact commit between the reviewed repository and its managed author workspace. */
+export async function transferDevelopmentCommit(input: {
+  repoRoot: string; workspace: string; workspaceMode: DevelopmentWorkspaceMode;
+  swarmId: string; workerName: string; expectedBranch: string; sha: string;
+  direction: "into_workspace" | "into_repo";
+}): Promise<void> {
+  const managed = await assertManagedAuthorWorkspace(input);
+  const sha = fullSha(input.sha, "Transferred development commit");
+  const source = input.direction === "into_workspace" ? managed.repo : managed.workspace;
+  const target = input.direction === "into_workspace" ? managed.workspace : managed.repo;
+  await assertCommitObject(source, sha);
+  if (input.workspaceMode === "share") {
+    await assertCommitObject(target, sha);
+    return;
+  }
+  await git(target, ["--no-replace-objects", "fetch", "--no-tags", "--no-write-fetch-head",
+    "--no-recurse-submodules", source, sha]);
+  await assertCommitObject(target, sha);
 }
 
 export function developmentCandidateRef(runId: string): string {
