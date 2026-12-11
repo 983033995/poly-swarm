@@ -195,6 +195,32 @@ describe("Team Flow persistence, scheduling, and host-aware Council deduplicatio
     assert.equal(agyCouncil.secondary_external, null);
     assert.deepEqual(agyCouncil.skipped, [{ staff_id: "st-agy", name: "ArchAGY", vendor_family: "google", reason: "same_vendor_as_host" }]);
 
+    // Gemini App host detection (via clientName, POLY_SWARM_HOST, and dataDir) maps to google vendor_family
+    // without shadowing ~/.gemini/antigravity paths.
+    const geminiClientHost = detectHostContext({ clientName: "Gemini Desktop App", env: {} });
+    assert.equal(geminiClientHost.host, "gemini-app");
+    assert.equal(geminiClientHost.vendor_family, "google");
+    const geminiEnvHost = detectHostContext({ env: { POLY_SWARM_HOST: "gemini-app" } });
+    assert.equal(geminiEnvHost.host, "gemini-app");
+    assert.equal(geminiEnvHost.vendor_family, "google");
+    const geminiDirHost = detectHostContext({ dataDir: "/Users/dev/.poly-swarm/gemini-app/data", env: {}, transport: "http" });
+    assert.equal(geminiDirHost.host, "gemini-app");
+    assert.equal(geminiDirHost.vendor_family, "google");
+    const agyUnderDotGemini = detectHostContext({ dataDir: "/Users/dev/.gemini/antigravity/plugin_data/poly-swarm", env: {} });
+    assert.equal(agyUnderDotGemini.host, "antigravity");
+    assert.equal(detectHostContext({ dataDir: "/Users/dev/.poly-swarm/gemini-app", env: {} }).host, "gemini-app");
+    assert.equal(detectHostContext({ dataDir: "/Users/dev/.poly-swarm/gemini/data", env: {} }).host, "gemini-app");
+    assert.equal(detectHostContext({ explicitHost: "generic", env: { POLY_SWARM_HOST: "codex", CODEX_THREAD_ID: "t-1" } }).host, "unknown");
+    assert.equal(detectHostContext({ dataDir: "/Users/dev/gemini-app-backup/repo", env: {} }).host, "unknown");
+    for (const d of ["/Users/dev/gemini-apple/data", "/Users/dev/gemini-app-backup/data", "/Users/dev/my-gemini-app/data", "/Users/dev/.poly-swarm/gemini-legacy/data"]) {
+      assert.deepEqual(detectHostContext({ dataDir: d, env: {} }), { host: "unknown", vendor_family: null, client_name: null });
+    }
+    assert.equal(detectHostContext({ explicitHost: "gemini-app", env: { POLY_SWARM_HOST: "codex", CODEX_THREAD_ID: "t-1" } }).vendor_family, "google");
+    const geminiCouncil = resolveCouncilParticipants(modeBase, pool, geminiClientHost);
+    assert.equal(geminiCouncil.host_participates, true);
+    assert.equal(geminiCouncil.primary_external?.staff_id, "st-codex");
+    assert.deepEqual(geminiCouncil.skipped, [{ staff_id: "st-agy", name: "ArchAGY", vendor_family: "google", reason: "same_vendor_as_host" }]);
+
     const codexHost = detectHostContext({ clientName: "codex-mcp", env: { CODEX_THREAD_ID: "t-1" } });
     assert.equal(codexHost.host, "codex");
     assert.equal(codexHost.vendor_family, "openai");

@@ -608,6 +608,7 @@ export class PolySwarmEngine extends EventEmitter {
   private healthInitialized = false;
   private healthInitialization?: Promise<BackendHealth[]>;
   private readonly agyAccounts: AgyAccounts;
+  private readonly explicitHost: string | null;
   private isShutdown = false;
   private instanceHeartbeatTimer: NodeJS.Timeout | null = null;
   private readonly focusBySwarm = new Map<string, Omit<UiFocusState, "workbench_alive">>();
@@ -627,9 +628,11 @@ export class PolySwarmEngine extends EventEmitter {
     registry?: AdapterRegistry;
     workspace?: WorkspaceManager;
     agyAccounts?: AgyAccounts;
+    explicitHost?: string | null;
   }) {
     super();
     this.db = params.db;
+    this.explicitHost = params.explicitHost ?? null;
     this.approvals = new ApprovalManager(this.db, {
       onWritePending: (swarmId, workerName) => {
         // Board waiters need a signal, not the private command, paths, or an approval capability.
@@ -8698,6 +8701,7 @@ export class PolySwarmEngine extends EventEmitter {
 
   resolveHostContext(opts?: { clientName?: string | null; transport?: "mcp" | "http" }): HostContext {
     return detectHostContext({
+      explicitHost: this.explicitHost,
       clientName: opts?.clientName,
       dataDir: this.dataDir,
       env: process.env,

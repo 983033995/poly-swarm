@@ -96,8 +96,11 @@ import {
   actorDisplayName,
   buildLifecycleActionRequest,
   buildMentionLabelMap,
+  buildWorkbenchSyncUrl,
+  canReturnToSessionFromGlobal,
   dashboardTarget,
   duplicateWorkerDisplayNames,
+  effectiveSurface,
   formatWorkerActivity,
   groupBlackboard,
   readSessionHints,
@@ -114,6 +117,10 @@ import {
   policyLayerLabel,
   policyLayerShortLabel,
   reconcileDraftAfterSave,
+  resolveLiveWorkbenchSwarm,
+  resolveSwarmTeamId,
+  switchStateToGlobal,
+  switchStateToWorkbench,
   teamTaskRenderDigest,
   workbenchRiskDigest,
   workerAvatarId,
@@ -835,9 +842,7 @@ async function syncFocusToServer(params: {
 }
 
 function currentSurface(): "workbench" | "global" {
-  if (state.historyBrowsingMode) return "workbench";
-  if (state.surfaceMode === "global") return "global";
-  return state.globalOverride ? "global" : "workbench";
+  return effectiveSurface(state);
 }
 
 let draggingStaffId: string | null = null;
@@ -952,16 +957,39 @@ function setTeamWorkflowPresetEnabled(enabled: boolean): void {
   render();
 }
 
+function syncWorkbenchBrowserUrl(swarmId: string): void {
+  if (isMcpMode || typeof window === "undefined") return;
+  if (window.parent && window.parent !== window) return;
+  if (typeof window.history?.replaceState !== "function") return;
+  window.history.replaceState(window.history.state ?? null, "", buildWorkbenchSyncUrl(swarmId, window.location));
+}
+
+async function enterWorkbench(targetSwarmId: string, targetTeamId: string | null = null): Promise<void> {
+  const swarmId = targetSwarmId.trim();
+  if (!swarmId) return;
+  stopTimelineReplay();
+  stopGraphReplay(true);
+  hoveredGraphTarget = null;
+  const resolvedTeamId = targetTeamId?.trim() || resolveSwarmTeamId(state.snapshot, swarmId);
+  if (state.selectedSwarmId !== swarmId || state.historyBrowsingMode) {
+    resetWorkerSelection();
+  }
+  Object.assign(state, switchStateToWorkbench(state, { swarmId, teamId: resolvedTeamId }));
+  syncWorkbenchBrowserUrl(swarmId);
+  pollScheduler.bumpEpoch();
+  ++dashboardRequest;
+  void syncFocusToServer({ swarm_id: swarmId, tab: "detail" });
+  await refreshDashboard(false, true).catch((err) => showToast(String(err)));
+}
+
 function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
   stopTimelineReplay();
-  if (state.historyBrowsingMode) {
-    state.historySwarmId = state.historyTeamId = null;
-    state.historyBrowsingMode = false;
+  const wasHistory = state.historyBrowsingMode;
+  Object.assign(state, switchStateToGlobal(state));
+  if (wasHistory) {
     selectActiveWorker(null, { openDetail: false });
     pollScheduler.bumpEpoch();
   }
-  state.teamDockOpen = false;
-  state.globalOverride = true;
   state.globalTab = "hr";
   if (section === "rules") {
     state.globalHrSection = "staff";
@@ -1017,6 +1045,7 @@ function computeRenderDigest(): string {
       : "no-policy";
     return JSON.stringify([
       surf, state.canSendMessage, state.surfaceMode, state.globalOverride, teamBusy,
+      !canReturnToSessionFromGlobal(state) ? resolveLiveWorkbenchSwarm(snap, state)?.swarmId ?? "" : "",
       state.globalTab, state.globalHrSection, state.selectedVendor,
       state.staffQuery, state.staffFilter, state.staffEditorDraft, state.staffSaving, snap.staff_roster, snap.staff_performance,
       state.advancedRulesOpen, state.teamFlowDraft, state.teamFlowSaving, snap.team_flow, snap.host_context,
@@ -1030,7 +1059,7 @@ function computeRenderDigest(): string {
       state.agyImportAccounts, [...state.agyImportPicked],
       state.archiveQuery, state.archiveRepoFilter, state.archiveSort, state.archiveViewMode,
       state.selectedArchiveConvId, state.archiveUnassignedOpen, state.archiveRenamingConvId,
-      state.globalTab === "history" ? snap.conversation_archives : null,
+      state.globalTab === "history" ? [snap.conversation_archives, snap.teams] : null,
       state.policyEditScope, state.expandedIdentityId ?? "", state.newIdentityOpen, state.savingPolicy,
       policySig, snap.dispatch_policy, state.selectedSwarmId ?? "", snap.swarm?.id ?? "", snap.swarm?.repo_root ?? "",
       state.modelsLoading, state.modelsLoaded, state.backendModels,
@@ -4044,7 +4073,12 @@ function render(boardJumpSeq?: number): void {
     ? vendorSummaryRows.some((r) => (r?.totals.priced_turns ?? 0) > 0)
     : globalUsageRows.some((r) => (r.priced_turns ?? 0) > 0);
   const globalLivePill = `<span class="campus-live-pill"><i class="dot dot-ok" aria-hidden="true"></i><span>${esc(globalOnlineCount)}/${REAL_BACKENDS.length} ${esc(t("online"))} CLI</span><span>·</span><span>${esc(fmtCompactTokens(globalTotalTokens))} tokens</span>${globalPriced ? `<span>·</span><span>$${esc(globalTotalUsd.toFixed(2))}</span>` : ""}</span>`;
-  const canBackToSession = state.surfaceMode !== "global" && state.globalOverride;
+  const canBackToSession = canReturnToSessionFromGlobal(state);
+  const liveWorkbench = global && !canBackToSession
+    ? resolveLiveWorkbenchSwarm(snap, { selectedSwarmId: state.selectedSwarmId })
+    : null;
+  const enterBtn = (id: string, teamId?: string | null, title?: string | null) =>
+    `<button ${buttonAttrs("enter-workbench", "btn btn-sm-pad btn-primary")} data-swarm-id="${esc(id)}"${teamId ? ` data-team-id="${esc(teamId)}"` : ""}${title ? ` title="${esc(title)}"` : ""}><span class="label-wide">${tr("进入实时工作台", "Enter live workbench")}</span><span class="label-narrow">${tr("工作台", "Workbench")}</span></button>`;
 
   const mainNav = global ? "" : nav([["detail","workbench"],["graph","flow"],["board","chat"],["usage","people"]], state.activeTab, "data-tab");
   const view = global
@@ -4110,9 +4144,13 @@ function render(boardJumpSeq?: number): void {
         ${global ? globalPillNav : state.historyBrowsingMode ? `<span class="swarm-current-pill">${esc(snap.team?.name ?? snap.swarm?.title ?? t("projectHistory"))}</span>` : renderTeamSwitcher(snap, state.selectedTeamId, teamBusy)}
         <div class="brand-controls">
           ${global ? globalLivePill : ""}
-          ${state.historyBrowsingMode ? `<button ${buttonAttrs("exit-history-mode")}>${state.historyFromGlobal ? tr("← 返回历史", "← Back to history") : esc(t("backSession"))}</button>`
-            : global ? canBackToSession ? `<button ${buttonAttrs("back-session")}><span class="label-wide">${esc(t("backSession"))}</span><span class="label-narrow">${esc(t("backShort"))}</span></button>` : ""
-            : `<button ${buttonAttrs("go-global-hr")}>${esc(t("globalHr"))}</button>`}
+          ${state.historyBrowsingMode
+            ? `${snap.swarm?.status === "active" ? enterBtn(snap.swarm.id, snap.swarm.team_id) : ""}<button ${buttonAttrs("exit-history-mode")}>${state.historyFromGlobal ? tr("← 返回历史", "← Back to history") : esc(t("backSession"))}</button>`
+            : global
+              ? canBackToSession
+                ? `<button ${buttonAttrs("back-session")}><span class="label-wide">${esc(t("backSession"))}</span><span class="label-narrow">${esc(t("backShort"))}</span></button>`
+                : liveWorkbench ? enterBtn(liveWorkbench.swarmId, liveWorkbench.teamId, liveWorkbench.title) : ""
+              : `<button ${buttonAttrs("go-global-hr")}>${esc(t("globalHr"))}</button>`}
           <button ${buttonAttrs("toggle-language")} aria-label="${esc(t("language"))}">${getLanguage() === "en" ? "EN / 中" : "中 / EN"}</button>
           <button ${buttonAttrs("refresh-now", "btn btn-icon")} title="${esc(t("refresh"))}">↻</button>
         </div>
@@ -5432,7 +5470,7 @@ function bindDomEvents(): void {
   });
 
   document.querySelectorAll<HTMLButtonElement | SVGGElement>("[data-action]").forEach((btn) => {
-    if (btn instanceof SVGElement && btn.getAttribute("role") === "button") {
+    if (typeof SVGElement !== "undefined" && btn instanceof SVGElement && btn.getAttribute("role") === "button") {
       btn.addEventListener("keydown", (event: KeyboardEvent) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
@@ -6024,6 +6062,11 @@ function bindDomEvents(): void {
           ],
         });
         showToast(tr("已在当前对话插入原会话链接，点击气泡链接即可跳转", "Inserted original session link in chat"));
+        return;
+      }
+      if (action === "enter-workbench") {
+        const sid = btn.dataset.swarmId?.trim() || resolveLiveWorkbenchSwarm(state.snapshot, state)?.swarmId;
+        if (sid) await enterWorkbench(sid, btn.dataset.teamId ?? null);
         return;
       }
       if (action === "back-session" || action === "exit-history-mode" || (action === "open-history-swarm" && btn.dataset.swarmId)) {
@@ -7483,9 +7526,13 @@ export function disposeEmbeddedWorkbench(): void {
   state.conversationId = null;
   state.repoRoot = null;
   state.canSendMessage = false;
+  state.surfaceMode = "workbench";
   state.globalOverride = false;
   state.historyBrowsingMode = false;
   state.historyDrawerOpen = false;
+  state.historyFromGlobal = false;
+  state.globalTab = "hr";
+  state.selectedArchiveConvId = null;
   resetWorkerSelection();
   resetDetailSyncState();
 }
@@ -7611,10 +7658,8 @@ export async function startDashboard(embedded?: EmbeddedWorkbench, injectedMcpAp
     applySessionHints(Object.fromEntries(query));
     state.selectedSwarmId = browser.swarmId;
     state.selectedTeamId = query.get("team_id")?.trim() || null;
-    if (query.get("surface") === "global") {
-      state.surfaceMode = "global";
-      state.globalOverride = false;
-    }
+    state.surfaceMode = query.get("surface") === "global" ? "global" : "workbench";
+    state.globalOverride = false;
   }
 
   if (embedded) {

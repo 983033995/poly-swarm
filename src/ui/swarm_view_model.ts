@@ -70,9 +70,11 @@ import type {
   GraphEdgeKind,
   PolicyLayer,
   RealBackendId,
+  SessionMatchReason,
   StaffAvatarId,
   StaffRosterMember,
   SwarmPlan,
+  SwarmRecord,
   TeamTaskProjection,
   WorkerDeliverableSummary,
   WorkerSummary,
@@ -129,6 +131,115 @@ export function teamTaskRenderDigest(task: TeamTaskProjection | null | undefined
 export type PrimaryTab = "detail" | "graph" | "board" | "usage";
 export type GlobalPrimaryTab = "hr" | "history" | "settings";
 export type UiSurface = "workbench" | "global";
+
+export interface LiveWorkbenchTarget {
+  swarmId: string;
+  teamId: string | null;
+  title: string | null;
+  source: "active_swarm" | "focused_swarm";
+}
+
+export interface SurfaceSwitchState {
+  surfaceMode: UiSurface; globalOverride: boolean; historyBrowsingMode: boolean; historyDrawerOpen: boolean;
+  historyFromGlobal: boolean; historySwarmId: string | null; historyTeamId: string | null;
+  selectedSwarmId: string | null; selectedTeamId: string | null; activeTab: PrimaryTab;
+  matchReason: SessionMatchReason; teamDockOpen: boolean; advancedRulesOpen: boolean;
+}
+
+type SwarmSnap = Pick<DashboardSnapshot, "swarm" | "swarms" | "teams" | "conversation_archives" | "ui_focus">;
+
+function indexSnapshotSwarms(snap: SwarmSnap | null | undefined) {
+  const byId = new Map<string, { swarm: SwarmRecord; teamId: string | null; wf: boolean }>();
+  const ordered: Array<{ swarm: SwarmRecord; teamId: string | null; wf: boolean }> = [];
+  if (!snap) return { byId, ordered };
+  const add = (swarm: SwarmRecord | null | undefined, teamId?: string | null, wf?: boolean) => {
+    if (!swarm?.id) return;
+    const tid = teamId ?? swarm.team_id ?? null;
+    const prev = byId.get(swarm.id);
+    if (!prev) {
+      const e = { swarm, teamId: tid, wf: Boolean(wf ?? swarm.auto_created_by_workflow === 1) };
+      byId.set(swarm.id, e);
+      ordered.push(e);
+    } else if (!prev.teamId && tid) prev.teamId = tid;
+  };
+  add(snap.swarm);
+  for (const s of snap.swarms ?? []) add(s);
+  for (const t of snap.teams ?? []) {
+    if (t.team.active_swarm_id) add(t.waves.find((w) => w.id === t.team.active_swarm_id), t.team.id);
+    for (const w of t.waves ?? []) add(w, t.team.id);
+  }
+  const sessions = [...(snap.conversation_archives?.sessions ?? [])].sort(
+    (a, b) => Number(b.is_current) - Number(a.is_current) || b.last_activity_at - a.last_activity_at,
+  );
+  for (const s of sessions) {
+    if (s.bound_swarm_id) {
+      const b = s.waves.find((w) => w.swarm.id === s.bound_swarm_id);
+      if (b) add(b.swarm, b.team_id, b.is_workflow);
+    }
+    for (const w of s.waves ?? []) add(w.swarm, w.team_id, w.is_workflow);
+  }
+  for (const w of snap.conversation_archives?.unassigned_waves ?? []) add(w.swarm, w.team_id, w.is_workflow);
+  return { byId, ordered };
+}
+
+export const resolveSwarmTeamId = (snap: SwarmSnap | null | undefined, swarmId: string | null | undefined): string | null =>
+  swarmId?.trim() && snap ? indexSnapshotSwarms(snap).byId.get(swarmId.trim())?.teamId ?? null : null;
+
+export function resolveLiveWorkbenchSwarm(
+  snap: SwarmSnap | null | undefined,
+  opts: { selectedSwarmId?: string | null; historySwarmId?: string | null } = {},
+): LiveWorkbenchTarget | null {
+  if (!snap) return null;
+  const { byId, ordered } = indexSnapshotSwarms(snap);
+  const pick = (swarmId: string, source: LiveWorkbenchTarget["source"]): LiveWorkbenchTarget => {
+    const e = byId.get(swarmId);
+    return { swarmId, teamId: e?.teamId ?? null, title: e?.swarm.title ?? null, source };
+  };
+  const focusId = snap.ui_focus?.swarm_id?.trim() || null;
+  if (focusId && byId.get(focusId)?.swarm.status === "active") return pick(focusId, "focused_swarm");
+  const active = ordered.find((e) => e.swarm.status === "active" && !e.wf) ?? ordered.find((e) => e.swarm.status === "active");
+  if (active) return pick(active.swarm.id, "active_swarm");
+  for (const fid of [focusId, opts.selectedSwarmId?.trim(), opts.historySwarmId?.trim()]) {
+    if (fid && byId.has(fid)) return pick(fid, "focused_swarm");
+  }
+  return null;
+}
+
+export function buildWorkbenchSyncUrl(
+  swarmId: string,
+  loc?: { pathname?: string | null; hash?: string | null; href?: string | null } | null,
+): string {
+  const cleanId = swarmId.trim();
+  let pathname = loc?.pathname === "/codex" ? "/codex" : "/";
+  let hash = "";
+  if (loc?.href) {
+    try {
+      const parsed = new URL(loc.href);
+      if (parsed.pathname === "/codex") pathname = "/codex";
+      hash = parsed.hash || "";
+    } catch { /* ignore invalid synthetic href */ }
+  }
+  if (typeof loc?.hash === "string") hash = loc.hash;
+  if (hash && !hash.startsWith("#")) hash = `#${hash}`;
+  return cleanId ? `${pathname}?${new URLSearchParams({ swarm_id: cleanId })}${hash}` : `${pathname}?surface=global${hash}`;
+}
+
+export const effectiveSurface = (s: Pick<SurfaceSwitchState, "historyBrowsingMode" | "surfaceMode" | "globalOverride">): UiSurface =>
+  s.historyBrowsingMode ? "workbench" : s.surfaceMode === "global" || s.globalOverride ? "global" : "workbench";
+
+export const canReturnToSessionFromGlobal = (s: Pick<SurfaceSwitchState, "surfaceMode" | "globalOverride">): boolean =>
+  s.surfaceMode !== "global" && s.globalOverride;
+
+export const switchStateToWorkbench = (s: SurfaceSwitchState, t: { swarmId: string; teamId?: string | null }): SurfaceSwitchState => ({
+  ...s, surfaceMode: "workbench", globalOverride: false, historyBrowsingMode: false, historyDrawerOpen: false,
+  historyFromGlobal: false, historySwarmId: null, historyTeamId: null, selectedSwarmId: t.swarmId,
+  selectedTeamId: t.teamId ?? null, activeTab: "detail", matchReason: "explicit_swarm", teamDockOpen: false, advancedRulesOpen: false,
+});
+
+export const switchStateToGlobal = (s: SurfaceSwitchState): SurfaceSwitchState => ({
+  ...s, globalOverride: true, historyBrowsingMode: false, historyDrawerOpen: false,
+  historyFromGlobal: false, historySwarmId: null, historyTeamId: null, teamDockOpen: false,
+});
 export type WorkbenchStatusFilter = "all" | "running" | "todo" | "risk" | "idle";
 /** Review tabs shown when a finished swarm is opened read-only. */
 export type ReviewTab = "all" | "deliverables" | "reviews" | "retired";

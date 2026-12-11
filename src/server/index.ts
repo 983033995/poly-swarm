@@ -1,8 +1,11 @@
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { loadPolySwarmConfig } from "../core/config.js";
 import { PolySwarmDB } from "../core/db.js";
 import { PolySwarmEngine } from "../core/engine.js";
@@ -11,8 +14,10 @@ import { startDashboardHttpServer } from "./http.js";
 import { createPolySwarmMcpServer } from "./mcp.js";
 import { bridgeCodexMcp, listenForCodexMcp } from "./codex_socket.js";
 
-export type McpHost = "antigravity" | "codex" | "workbuddy" | "generic";
-const VALID_MCP_HOSTS = new Set<McpHost>(["antigravity", "codex", "workbuddy", "generic"]);
+const execFileAsync = promisify(execFile);
+
+export type McpHost = "antigravity" | "gemini-app" | "codex" | "workbuddy" | "generic";
+const VALID_MCP_HOSTS = new Set<McpHost>(["antigravity", "gemini-app", "codex", "workbuddy", "generic"]);
 
 export function resolveMcpHost(explicitHost: McpHost | undefined, mcpSocket?: string): McpHost {
   if (explicitHost) return explicitHost;
@@ -25,6 +30,40 @@ export function buildWorkbenchUrl(port: number, host: McpHost, swarmId?: string)
   return `http://127.0.0.1:${port}${pathname}?${new URLSearchParams({ swarm_id: swarmId })}`;
 }
 
+export function parseSafeLocalWorkbenchUrl(rawUrl: string): URL | null {
+  if (!rawUrl || /[\r\n\0]/.test(rawUrl)) return null;
+  try {
+    const u = new URL(rawUrl), p = Number(u.port);
+    return u.protocol === "http:" && u.username === "" && u.password === "" && u.hostname === "127.0.0.1" &&
+      (u.pathname === "/" || u.pathname === "/codex") && u.port && Number.isInteger(p) && p >= 1 && p <= 65535 ? u : null;
+  } catch { return null; }
+}
+
+const focusScript = (app: string, safari: boolean) =>
+  `on run argv\nset {o,p,n,u} to {item 1 of argv,item 2 of argv,item 3 of argv,item 4 of argv}\nif application "${app}" is running then\ntell application "${app}"\nrepeat with w in windows\n${safari ? "" : "set i to 0\n"}repeat with t in tabs of w\n${safari ? "" : "set i to i+1\n"}set c to (URL of t as text)\nif c is o or c starts with p then\nif c is not n and c is not u then set URL of t to u\n${safari ? "set current tab of w to t" : "set active tab index of w to i"}\nset index of w to 1\nactivate\nreturn "focused"\nend if\nend repeat\nend repeat\nend tell\nend if\nreturn "not_found"\nend run`;
+
+export async function openLocalWorkbenchUrl(
+  rawUrl: string,
+  deps?: { platform?: NodeJS.Platform; execFile?: (f: string, a: readonly string[], o: { timeout: number }) => Promise<{ stdout: string; stderr: string }>; existsSync?: (p: string) => boolean; env?: NodeJS.ProcessEnv; homeDir?: string },
+): Promise<{ status: "focused" | "opened" | "skipped" | "failed"; browser?: string; reason?: string }> {
+  if ((deps?.env ?? process.env).POLY_SWARM_DISABLE_BROWSER_OPEN === "1") return { status: "skipped", reason: "disabled_by_env" };
+  const parsed = parseSafeLocalWorkbenchUrl(rawUrl);
+  if (!parsed) return { status: "failed", reason: "invalid_local_url" };
+  if ((deps?.platform ?? process.platform) !== "darwin") return { status: "skipped", reason: "unsupported_platform" };
+  const run = deps?.execFile ?? ((f, a, o) => execFileAsync(f, [...a], o));
+  const exists = deps?.existsSync ?? fs.existsSync;
+  const home = deps?.homeDir ?? os.homedir();
+  for (const [app, safari] of [["Google Chrome", false], ["Microsoft Edge", false], ["Brave Browser", false], ["Safari", true]] as const) {
+    if (!["/Applications", "/System/Applications", path.join(home, "Applications")].some((d) => exists(path.join(d, `${app}.app`)))) continue;
+    try {
+      const { stdout } = await run("osascript", ["-e", focusScript(app, safari), "--", parsed.origin, `${parsed.origin}/`, `${parsed.origin}${parsed.pathname}${parsed.search}`, parsed.href], { timeout: 2500 });
+      if (stdout.trim() === "focused") return { status: "focused", browser: app };
+    } catch { /* fallback */ }
+  }
+    try { await run("open", [parsed.href], { timeout: 2500 }); return { status: "opened" }; }
+    catch { return { status: "failed", reason: "browser_open_failed" }; }
+}
+
 export function parseCliFlags(argv: string[]): {
   dataDir: string;
   configPath?: string;
@@ -33,6 +72,7 @@ export function parseCliFlags(argv: string[]): {
   mcpConnect?: string;
   shareTalent: boolean;
   host: McpHost;
+  explicitHost?: McpHost;
 } {
   let dataDir = path.join(os.homedir(), ".poly-swarm", "data");
   let configPath: string | undefined;
@@ -57,13 +97,13 @@ export function parseCliFlags(argv: string[]): {
     } else if (arg === "--host") {
       const value = argv[++i];
       if (!value || !VALID_MCP_HOSTS.has(value as McpHost)) {
-        throw new Error("--host must be one of: antigravity, codex, workbuddy, generic");
+        throw new Error("--host must be one of: antigravity, gemini-app, codex, workbuddy, generic");
       }
       explicitHost = value as McpHost;
     } else if (arg.startsWith("--host=")) {
       const value = arg.slice("--host=".length);
       if (!VALID_MCP_HOSTS.has(value as McpHost)) {
-        throw new Error("--host must be one of: antigravity, codex, workbuddy, generic");
+        throw new Error("--host must be one of: antigravity, gemini-app, codex, workbuddy, generic");
       }
       explicitHost = value as McpHost;
     } else if (arg === "--http-port" && argv[i + 1]) {
@@ -92,6 +132,7 @@ export function parseCliFlags(argv: string[]): {
     mcpConnect,
     shareTalent,
     host: resolveMcpHost(explicitHost, mcpSocket),
+    ...(explicitHost ? { explicitHost } : {}),
   };
 }
 
@@ -110,12 +151,13 @@ async function main(): Promise<void> {
     legacyFiles: [
       path.join(codexHome, "poly-swarm", "data", "poly-swarm.db"),
       path.join(home, ".gemini", "antigravity", "plugin_data", "poly-swarm", "poly-swarm.db"),
-      // WorkBuddy 宿主独立 data-dir 里的花名册也纳入导入，避免三端名单不一致。
+      // WorkBuddy 与 Gemini App 宿主独立 data-dir 里的花名册也纳入导入，保证多端名册一致。
       // openSharedTalent 内部对路径去重，且 staff_roster 只在初次导入时合并（见 db.ts）。
       path.join(home, ".poly-swarm", "workbuddy", "data", "poly-swarm.db"),
+      path.join(home, ".poly-swarm", "gemini-app", "data", "poly-swarm.db"),
     ],
   } : undefined);
-  const engine = new PolySwarmEngine({ db, config });
+  const engine = new PolySwarmEngine({ db, config, explicitHost: flags.explicitHost });
   const watchdog = new StallWatchdog(engine);
   watchdog.start();
 
@@ -131,7 +173,10 @@ async function main(): Promise<void> {
       ? `${buildWorkbenchUrl(address.port, flags.host, swarmId ?? undefined)}#${new URLSearchParams({ action_token: engine.getUiActionToken() })}`
       : undefined;
   };
-  const createMcpServer = () => createPolySwarmMcpServer(engine, workbenchUrl, isCodexHost);
+  const createMcpServer = () => createPolySwarmMcpServer(engine, workbenchUrl, isCodexHost, {
+    host: flags.explicitHost,
+    ...(flags.host === "gemini-app" ? { openWorkbenchUrl: openLocalWorkbenchUrl } : {}),
+  });
   let socketServer: net.Server | undefined;
 
   const cleanup = () => {
