@@ -513,7 +513,7 @@ export async function probeBinaryVersion(
   try {
     const { stdout, stderr } = await execFileAsync(binaryPath, versionArgs, {
       timeout: 3000,
-      env: { ...process.env, PATH: buildAugmentedPath() },
+      env: workerProcessEnv(),
     });
     const text = (stdout || stderr || "").trim();
     return text.split(/\r?\n/)[0]?.slice(0, 120) || null;
