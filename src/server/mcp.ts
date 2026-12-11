@@ -1307,7 +1307,7 @@ export function createPolySwarmMcpServer(
               workspace_mode: args.workspace_mode,
             });
             return okJson(
-              `Git commit capability calibration: ${result.status}. Only this project, seat, CLI identity, session lifecycle, and workspace layout can use the result.`,
+              `Git commit capability calibration: ${result.status}. ${result.reason} Only this project, seat, CLI identity, session lifecycle, and workspace layout can use the result.`,
               result as unknown as Record<string, unknown>,
             );
           }

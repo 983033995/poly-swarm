@@ -1227,7 +1227,7 @@ describe("reviewed_change team task contract and projection", () => {
       installFakeAdapter(engine, "codex", {
         binaryPath: fakeCli,
         toolCallsCount: 0,
-        execute: async () => "[blocked] The synthetic operation was not attempted.",
+        execute: async () => "[blocked] git add could not write /private/example/.git/index.lock",
       });
       await engine.refreshBackends();
       const swarm = await engine.createSwarm({ title: "Blocked calibration diagnostics", repo_root: repoRoot });
@@ -1238,6 +1238,9 @@ describe("reviewed_change team task contract and projection", () => {
       });
 
       assert.equal(result.status, "inconclusive");
+      assert.match(result.reason, /author reported a Git index\.lock problem/);
+      assert.match(result.reason, /No Git command receipt was visible/);
+      assert.doesNotMatch(result.reason, /private\/example/);
       assert.deepEqual(result.session, { new: "failed", resumed: "not_run" });
       assert.deepEqual(result.diagnostics?.new, {
         exit_code: 0,

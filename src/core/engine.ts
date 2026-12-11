@@ -2709,7 +2709,16 @@ export class PolySwarmEngine extends EventEmitter {
             ? "blocked"
             : (run.finalReply?.trim() ? "present" : "absent"),
         };
-        return { run, tracker, eventCount, beforeHead, afterHead: transition?.sourceOid ?? null,
+        // A terminal reply can explain a gap in the CLI event stream. It cannot prove
+        // an OS error, revoke another credential, or establish a successful operation.
+        const unverifiedBlock = diagnostics[lifecycle]?.terminal_reply === "blocked" &&
+          !gitAddSeen && !gitCommitSeen
+          ? (/\bindex\.lock\b/i.test(run.finalReply ?? "")
+            ? "The author reported a Git index.lock problem."
+            : "The author reported being blocked.") +
+            " No Git command receipt was visible to this adapter. Check this run's native CLI record before attributing the cause."
+          : null;
+        return { run, tracker, eventCount, unverifiedBlock, beforeHead, afterHead: transition?.sourceOid ?? null,
           parentHead: transition?.parentOid ?? null, verified, lifecycle, sessionMatches };
       };
 
@@ -2722,7 +2731,9 @@ export class PolySwarmEngine extends EventEmitter {
           recordExecutionCapabilityQualification(this.db, newContext, denied);
           return result("rejected", "The CLI reported a permission denial while adding or committing the synthetic marker; the matching capability credential was revoked.", latest);
         }
-        return result("inconclusive", "The calibration did not prove a successful add, commit, direct child HEAD and clean checkout. No OS-denial conclusion or credential was recorded.", latest);
+        return result("inconclusive", first.unverifiedBlock
+          ? first.unverifiedBlock + " No new-session credential was issued."
+          : "The calibration did not prove a successful add, commit, direct child HEAD and clean checkout. No OS-denial conclusion or credential was recorded.", latest);
       }
       latest = { new: "passed", resumed: "not_run" };
       recordExecutionCapabilityQualification(this.db, newContext, {
@@ -2744,7 +2755,8 @@ export class PolySwarmEngine extends EventEmitter {
           });
           return result("qualified", "New-session capability passed; the resumed session reported a permission denial and its prior credential was revoked.", latest, true);
         }
-        return result("qualified", "New-session capability passed. Resumed-session calibration was inconclusive; no resumed credential was issued.", latest, true);
+        return result("qualified", "New-session capability passed. " +
+          (second.unverifiedBlock ?? "Resumed-session calibration was inconclusive.") + " No resumed credential was issued.", latest, true);
       }
       recordExecutionCapabilityQualification(this.db, resumedContext, {
         outcome: "qualified", source_oid: second.afterHead!, parent_oid: second.parentHead!, exit_code: 0,
