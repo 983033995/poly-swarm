@@ -131,6 +131,27 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     });
   }
 
+  it("keeps the source commit object independent of the write seat's local clone", async () => {
+    const repo = await initTempRepo();
+    const sourceOid = await headOid(repo);
+    const manager = new WorkspaceManager();
+    const { workspacePath } = await manager.prepareWorkspace(repo, "sw-independent-clone", "author", "branch");
+    assert.equal(manager.verifiedManagedClone(repo, "sw-independent-clone", "author", workspacePath), fs.realpathSync(workspacePath));
+    assert.throws(() => manager.verifiedManagedClone(repo, "sw-independent-clone", "second-author", workspacePath));
+    // A transfer may repack loose source objects. Neither form should share storage.
+    const objectIds = (root: string) => {
+      const objects = path.join(root, ".git", "objects");
+      return fs.readdirSync(objects, { recursive: true, encoding: "utf8" }).flatMap(file => {
+        const stat = fs.statSync(path.join(objects, file), { bigint: true });
+        return stat.isFile() ? [String(stat.dev) + ":" + String(stat.ino)] : [];
+      });
+    };
+    const source = new Set(objectIds(repo));
+    const copies = objectIds(workspacePath);
+    assert.ok(copies.length && copies.every(id => !source.has(id)));
+    assert.equal(await headOid(workspacePath), sourceOid);
+  });
+
   it("refreshes a clone branch that already exists in the destination repository", async () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();

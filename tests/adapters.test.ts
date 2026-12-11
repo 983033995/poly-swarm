@@ -399,7 +399,7 @@ if (prompt === "recover" || prompt === "resume-recover") {
     const codexNew = codexNewCmd.args;
     assert.ok(codexNew.includes("exec") && codexNew.includes("--sandbox") && codexNew.includes("read-only"));
     assert.ok(codexNew.includes("--skip-git-repo-check"));
-    assert.ok(codexNew.includes("--trust"));
+    assert.equal(codexNew.includes("--trust"), false);
     assert.ok(codexNew.includes('approval_policy="never"'));
     assert.ok(codexNew.includes("-c") && codexNew.includes('model_reasoning_effort="high"'));
     assert.equal(codexNew[codexNew.length - 1], "-");
@@ -409,7 +409,7 @@ if (prompt === "recover" || prompt === "resume-recover") {
     const codexResume = codexResumeCmd.args;
     assert.deepEqual(codexResume.slice(0, 3), ["exec", "resume", "ses-123"]);
     assert.equal(codexResume.includes("-C"), false);
-    assert.ok(codexResume.includes("--trust"));
+    assert.equal(codexResume.includes("--trust"), false);
     assert.ok(codexResume.includes('sandbox_mode="read-only"'));
     assert.ok(codexResume.includes('approval_policy="never"'));
     assert.ok(codexResume.includes("-c") && codexResume.includes('model_reasoning_effort="high"'));
@@ -1334,7 +1334,7 @@ child.stdout.once("data", () => process.stdout.write(String(child.pid) + "\\n"))
     });
   }
 
-  it("mounts git common dir on Codex write worktrees and tracks file_change events", () => {
+  it("keeps Codex workspace-write scoped to the assigned worktree and tracks file_change events", () => {
     const repo = makeTempDir("poly-codex-wt-");
     execFileSync("git", ["init", "-b", "main"], { cwd: repo });
     execFileSync("git", ["config", "user.name", "Poly Test"], { cwd: repo });
@@ -1357,12 +1357,19 @@ child.stdout.once("data", () => process.stdout.write(String(child.pid) + "\\n"))
       hookMetricsDir: "/tmp/hooks",
       onEvent: () => {},
     }).args;
-    const addDirIdx = writeCmd.indexOf("--add-dir");
-    assert.ok(addDirIdx !== -1);
-    assert.equal(
-      fs.realpathSync(writeCmd[addDirIdx + 1]!),
-      fs.realpathSync(path.join(repo, ".git")),
-    );
+    assert.equal(writeCmd.includes("--add-dir"), false);
+    assert.equal(writeCmd.includes("--trust"), false);
+    assert.ok(writeCmd.includes("--sandbox") && writeCmd.includes("workspace-write"));
+
+    const traeWriteCmd = new TraeAdapter().buildCommand({
+      cwd: wtDir,
+      prompt: "edit",
+      mode: "write",
+      timeoutMs: 10000,
+      hookMetricsDir: "/tmp/hooks",
+      onEvent: () => {},
+    }).args;
+    assert.equal(traeWriteCmd.includes("--add-dir"), false);
 
     const roCmd = adapter.buildCommand({
       cwd: wtDir,
@@ -1373,6 +1380,7 @@ child.stdout.once("data", () => process.stdout.write(String(child.pid) + "\\n"))
       onEvent: () => {},
     }).args;
     assert.equal(roCmd.includes("--add-dir"), false);
+    assert.equal(roCmd.includes("--trust"), false);
 
     const tracker = createTurnTracker();
     adapter.handleStdoutLine(

@@ -754,8 +754,9 @@ export class WorkspaceManager {
       return { workspacePath: targetPath, worktreeBranch: branchName };
     }
 
-    // mode === "branch": isolated local clone
-    await runGit(repoRoot, ["clone", "--local", repoRoot, targetPath]);
+    // Local object-store copies also include dangling objects from other seats.
+    // Fetch just the checked-out history and give this clone its own object files.
+    await runGit(repoRoot, ["clone", "--no-local", "--single-branch", "--no-tags", repoRoot, targetPath]);
     await runGit(targetPath, ["checkout", "-b", branchName]);
     return { workspacePath: targetPath, worktreeBranch: branchName };
   }
@@ -1580,6 +1581,26 @@ export class WorkspaceManager {
       };
     }
     return { ok: true, realParent, realWorkspace };
+  }
+
+  /** Resolve the object source for one registered clone, never an author-reported path. */
+  verifiedManagedClone(repoRoot: string, swarmId: string, workerName: string, workspacePath: string): string {
+    const swarmShort = swarmId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16);
+    const expected = path.resolve(repoRoot, ".poly-swarm", "clones", swarmShort, workerName);
+    if (!swarmShort || !workerName || workerName === "." || workerName === ".." ||
+        path.basename(workerName) !== workerName || expected !== path.resolve(workspacePath)) {
+      throw new Error("Clone does not match the registered author seat.");
+    }
+    const boundary = this.validatePolySwarmBoundary(repoRoot, expected, { mustExist: true, action: "Refusing to use author clone" });
+    if (!boundary.ok || !boundary.realWorkspace) throw new Error("Author clone is missing or redirected.");
+    const clone = boundary.realWorkspace;
+    const gitDir = path.join(clone, ".git");
+    if (![gitDir, path.join(gitDir, "objects")].every(dir =>
+      fs.lstatSync(dir).isDirectory() && fs.realpathSync(dir) === dir) ||
+      fs.existsSync(path.join(gitDir, "commondir")) || fs.existsSync(path.join(gitDir, "objects", "info", "alternates"))) {
+      throw new Error("Author clone does not have its own Git object store.");
+    }
+    return clone;
   }
 
   async safeGcWorktree(params: SafeGcParams): Promise<SafeGcResult> {

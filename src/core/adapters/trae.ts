@@ -10,7 +10,6 @@ import {
   type StreamTurnTracker,
 } from "./base.js";
 import { handleCodexStyleJsonLine } from "./codex_stream.js";
-import { resolveWorktreeGitCommonDir } from "./git_worktree.js";
 import { getStaticFallbackModels, mergeModelOptions, parseTraeModelsOutput, runCliListCmd } from "./models.js";
 
 export class TraeAdapter extends BaseCliAdapter {
@@ -48,10 +47,6 @@ export class TraeAdapter extends BaseCliAdapter {
       ? ["exec", "resume", input.sessionId, "--json", "--skip-git-repo-check", "-c", `sandbox_mode="${sandboxMode}"`]
       : ["exec", "--json", "-C", input.cwd, "--skip-git-repo-check", "-s", sandboxMode];
     args.push("-c", 'approval_policy="never"');
-    if (!input.sessionId && input.mode === "write") {
-      const gitCommonDir = resolveWorktreeGitCommonDir(input.cwd);
-      if (gitCommonDir) args.push("--add-dir", gitCommonDir);
-    }
     if (model && model.toLowerCase() !== "auto") args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
     args.push("-");

@@ -15,7 +15,6 @@ import {
   type StreamTurnTracker,
 } from "./base.js";
 import { handleCodexStyleJsonLine } from "./codex_stream.js";
-import { resolveWorktreeGitCommonDir } from "./git_worktree.js";
 import { mergeModelOptions } from "./models.js";
 
 function queryCodexModels(binaryPath: string, override?: BackendOverrideConfig): Promise<BackendModelOption[]> {
@@ -107,7 +106,6 @@ export class CodexAdapter extends BaseCliAdapter {
         input.sessionId,
         "--json",
         "--skip-git-repo-check",
-        "--trust",
         "-c",
         `sandbox_mode="${sandboxMode}"`,
         "-c",
@@ -125,18 +123,11 @@ export class CodexAdapter extends BaseCliAdapter {
       "-C",
       input.cwd,
       "--skip-git-repo-check",
-      "--trust",
       "--sandbox",
       sandboxMode,
       "-c",
       'approval_policy="never"',
     ];
-    if (input.mode === "write") {
-      const gitCommonDir = resolveWorktreeGitCommonDir(input.cwd);
-      if (gitCommonDir) {
-        args.push("--add-dir", gitCommonDir);
-      }
-    }
     if (model) args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
     args.push("-");
