@@ -5,6 +5,11 @@ import type { BackendModelOption } from "../../shared/types.js";
 import type { BackendOverrideConfig } from "../config.js";
 import { agyProfileCommand, agyProxyEnv, type AgyLaunchProfile } from "../agy_accounts.js";
 import {
+  AGY_ACCOUNT_VERIFICATION_GUIDANCE,
+  isAgyAccountVerificationRequired,
+  sanitizeAgyErrorMessage,
+} from "../agy_account_verification.js";
+import {
   BaseCliAdapter,
   findBinaryInPath,
   safeJsonParse,
@@ -28,6 +33,8 @@ import {
   parseAgyModelsOutput,
   runCliListCmd,
 } from "./models.js";
+
+const AGY_MODEL_CATALOG_TIMEOUT_MS = 5_000;
 
 const HEADLESS_READONLY_INSTRUCTIONS = [
   "AGY headless read-only: use the following only if advertised by this session: list_dir, grep_search and read_file within the assigned workspace, plus evidence supplied in this prompt. External paths and binary media are out of scope.",
@@ -116,7 +123,7 @@ export class AgyAdapter extends BaseCliAdapter {
       if (!bin) throw new Error("找不到本机 Antigravity CLI。");
       const result = await spawnStreamingCli({
         ...agyProfileCommand(profile, bin, ["models"], override?.env),
-        cwd: profile.home, timeoutMs: 20_000, onLine: () => {},
+        cwd: profile.home, timeoutMs: AGY_MODEL_CATALOG_TIMEOUT_MS, onLine: () => {},
       });
       if (result.timedOut) throw new Error("查询该账号的模型超时，请重试。");
       if (result.exitCode !== 0) {
@@ -132,7 +139,10 @@ export class AgyAdapter extends BaseCliAdapter {
     }
     const fallback = getStaticFallbackModels("agy", override);
     if (!bin) return fallback;
-    const raw = await runCliListCmd(bin, ["models"], 12_000, { env: agyProxyEnv(override?.env), stdoutOnly: true });
+    // Model discovery runs while opening settings; keep it bounded and let the child process timeout kill a stalled CLI.
+    const raw = await runCliListCmd(bin, ["models"], AGY_MODEL_CATALOG_TIMEOUT_MS, {
+      env: agyProxyEnv(override?.env), stdoutOnly: true,
+    });
     if (!raw) return fallback;
     const detected = parseAgyModelsOutput(raw);
     if (detected.length === 0) return fallback;
@@ -163,7 +173,26 @@ export class AgyAdapter extends BaseCliAdapter {
   }
 
   override async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
-    if (input.mode !== "readonly") return super.runTurn(input);
+    const publishEvent = (ev: NormalizedEvent) => input.onEvent(
+      ev.kind === "error" || (ev.kind === "raw" && ev.title?.toLowerCase() === "stderr")
+        ? { ...ev, content: sanitizeAgyErrorMessage(ev.content) } : ev,
+    );
+    const sanitizeResult = (result: AdapterRunResult): AdapterRunResult => {
+      if (isAgyAccountVerificationRequired(result.errorMessage ?? "")) {
+        return { ...result, ok: false, outputText: "", finalReply: null, errorKind: "auth_error",
+          errorMessage: AGY_ACCOUNT_VERIFICATION_GUIDANCE };
+      }
+      return result.errorMessage ? {
+        ...result,
+        outputText: sanitizeAgyErrorMessage(result.outputText),
+        finalReply: result.finalReply ? sanitizeAgyErrorMessage(result.finalReply) : result.finalReply,
+        structuredJson: result.structuredJson ? sanitizeAgyErrorMessage(result.structuredJson) : result.structuredJson,
+        errorMessage: sanitizeAgyErrorMessage(result.errorMessage),
+      } : result;
+    };
+    if (input.mode !== "readonly") {
+      return sanitizeResult(await super.runTurn({ ...input, onEvent: publishEvent }));
+    }
     let permissionDeniedWithoutReply = false;
     let deniedTool: string | null = null;
     const result = await super.runTurn({
@@ -177,7 +206,7 @@ export class AgyAdapter extends BaseCliAdapter {
           permissionDeniedWithoutReply = true;
           deniedTool ??= /required the "([a-z][a-z0-9_]{0,63})" permission/i.exec(ev.content)?.[1] ?? null;
         }
-        input.onEvent(ev);
+        publishEvent(ev);
       },
     });
     if (permissionDeniedWithoutReply && (result.ok || result.errorKind === "unknown" || result.errorKind === "permission_denied")) {
@@ -186,7 +215,7 @@ export class AgyAdapter extends BaseCliAdapter {
         errorMessage: `AGY headless tool approval required for ${deniedTool ?? "a tool"}. Readonly workers have no approval channel; AGY returned no follow-up answer. Narrow the task to permitted workspace inputs.`,
       };
     }
-    return result;
+    return sanitizeResult(result);
   }
 
   protected handleStdoutLine(

@@ -17,6 +17,7 @@ import type {
 } from "../../shared/types.js";
 import { buildAugmentedPath, type BackendOverrideConfig } from "../config.js";
 import { agyProfileCommand, type AgyLaunchProfile } from "../agy_accounts.js";
+import { isAgyAccountVerificationRequired } from "../agy_account_verification.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -449,6 +450,7 @@ export function classifyError(params: {
   if (/agent turn stopped after repeated resume attempts made no progress|^\s*(?:error:\s*)?\[unavailable\]\s*$/m.test(combined)) {
     return "connection_error";
   }
+  if (params.backend === "agy" && isAgyAccountVerificationRequired(combined)) return "auth_error";
   if (
     /\b401\b|\b403\b|unauthorized|not logged in|login required|authentication required|please use \/login|please run \/login|invalid api key|auth_unavailable|not authenticated|workspace trust required|do you trust the contents of this directory|no trae auth token|headless codebase git authentication failed/.test(
       combined,

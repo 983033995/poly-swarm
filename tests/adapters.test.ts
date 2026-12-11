@@ -670,6 +670,30 @@ if (args.includes("--slow")) {
     assert.equal(classifyError({ ...status, stderr: "Error: [unavailable] feature flag" }), "unknown");
   });
 
+  it("sanitizes AGY account-verification challenges before returning or publishing diagnostics", async () => {
+    const dir = makeTempDir("poly-agy-account-verification-");
+    const fake = path.join(dir, "agy-fixture");
+    const secretUrl = "https://accounts.example.invalid/verify?access_token=fixture-secret&state=fixture-state";
+    fs.writeFileSync(fake, `#!/usr/bin/env node
+const error = ${JSON.stringify(`Eligibility check failed: Your current account is not eligible for Antigravity. Verify at ${secretUrl}.`)};
+process.stdout.write(JSON.stringify({event:"result",result:{status:"error",error}})+"\\n");
+`, { mode: 0o700 });
+    for (const mode of ["write", "readonly"] as const) {
+      const events: Array<{ kind: string; content: string }> = [];
+      const result = await new AgyAdapter().runTurn({
+        cwd: dir, prompt: "Run a task", mode, timeoutMs: 3000, hookMetricsDir: dir,
+        override: { command: fake }, onEvent: (event) => events.push({ kind: event.kind, content: event.content }),
+      });
+
+      assert.equal(result.ok, false, mode);
+      assert.equal(result.errorKind, "auth_error", mode);
+      assert.match(result.errorMessage ?? "", /browser check/i);
+      assert.doesNotMatch(result.errorMessage ?? "", /https?:|fixture-secret|fixture-state/);
+      assert.ok(events.some((event) => event.kind === "error"));
+      assert.ok(events.every((event) => !/https?:|fixture-secret|fixture-state/.test(event.content)));
+    }
+  });
+
   it("passes an owner-only environment file to the worker and rejects an exposed file before starting it", async () => {
     const dir = makeTempDir("poly-codex-env-");
     const file = path.join(dir, "credential");
