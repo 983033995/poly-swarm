@@ -26,6 +26,7 @@ import { runGit } from "../src/core/worktree.js";
 import { startDashboardHttpServer } from "../src/server/http.js";
 import type { BackendId, BoardMessage, WorkerRecord } from "../src/shared/types.js";
 import { renderGlobalStaff } from "../src/ui/views_global.js";
+import { createCommitCalibrationExecutor, makeTestCliBinary, qualifyTestAuthorCommit, runTestGitAddCommit } from "./helpers/commit_qualification.js";
 
 const tmpDirs: string[] = [];
 
@@ -79,6 +80,8 @@ function installFakeAdapter(
     supportsAcp?: boolean;
     supportsHeadless?: boolean;
     requireApproval?: boolean;
+    binaryPath?: string;
+    toolCallsCount?: number;
     execute?: (input: AdapterRunInput) => Promise<string>;
   },
 ): Capture[] {
@@ -102,7 +105,7 @@ function installFakeAdapter(
     checkHealth: async () => ({
       backend: id,
       installed: 1,
-      binary_path: "/bin/fake-cli",
+      binary_path: options?.binaryPath ?? process.execPath,
       version: "fake 1.0",
       supports_acp: options?.supportsAcp ? 1 : 0,
       cli_supports_acp: options?.supportsAcp ? 1 : 0,
@@ -162,9 +165,11 @@ function installFakeAdapter(
           exitCode: 1,
         };
       }
+      const outputText = options?.execute ? await options.execute(input) : "fake output";
       return {
         ok: true,
-        outputText: options?.execute ? await options.execute(input) : "fake output",
+        outputText,
+        ...(id === "codex" && input.mode === "write" ? { finalReply: outputText } : {}),
         sessionId: options?.sessionId ?? "sess-fake",
         actualModel: options?.actualModel ?? "claude-sonnet-4-5",
         errorKind: "none",
@@ -176,7 +181,7 @@ function installFakeAdapter(
           cost_usd: 0.001,
         },
         durationMs: 5,
-        toolCallsCount: 1,
+        toolCallsCount: options?.toolCallsCount ?? 1,
         exitCode: 0,
       };
     },
@@ -234,7 +239,16 @@ describe("automatic Talent Park scheduling", () => {
     const { db, engine } = fixture();
     try {
       const repoRoot = await initRepo();
-      const captures = ["codex", "codebuddy", "grok"].map((backend) => installFakeAdapter(engine, backend as BackendId));
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrators = new Map(["codex", "codebuddy"].map((backend) => [backend, createCommitCalibrationExecutor()]));
+      const captures = ["codex", "codebuddy", "grok"].map((backend) => {
+        const calibrator = calibrators.get(backend);
+        return installFakeAdapter(engine, backend as BackendId, {
+          ...(calibrator ? { binaryPath: fakeCli, sessionId: calibrator.sessionId, toolCallsCount: 4,
+            execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)
+              ? calibrator.execute(input) : "[done] fixture task" } : {}),
+        });
+      });
       const plan = (strategy: string, risk = "normal", task = "write") => engine.planStaffSchedule(
         STAFF_SCHEDULE_SCHEMA.parse({ brief: "Fix fixture", task, strategy, risk, preview: true }), { repoRoot },
       );
@@ -242,6 +256,11 @@ describe("automatic Talent Park scheduling", () => {
       assert.equal(fresh.primary, null);
       assert.ok(fresh.reasons.some((reason) => reason.includes("In Global HR")));
       roster(db);
+      await engine.refreshBackends();
+      const calibrationSwarm = await engine.createSwarm({ title: "Schedule strategy calibration", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "economy-writer", workspaceMode: "branch" });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "senior-writer", workspaceMode: "branch" });
+      const calibrationTurnCounts = captures.map((capture) => capture.length);
       const economy = await plan("economy");
       assert.equal(economy.primary?.staff_id, "economy-writer");
       assert.ok(economy.excluded.some((seat) => seat.staff_id === "unbound"));
@@ -256,7 +275,7 @@ describe("automatic Talent Park scheduling", () => {
       db.setCompanyCooldown("fixture-grok", Date.now() + 60000);
       db.setBackendCooldown("codebuddy", Date.now() + 60000, "test cooldown");
       assert.equal((await plan("rigorous")).primary, null);
-      assert.deepEqual(captures.map((capture) => capture.length), [0, 0, 0]);
+      assert.deepEqual(captures.map((capture) => capture.length), calibrationTurnCounts, "staff planning previews do not run the backend adapters");
     } finally { await engine.shutdown(); db.close(); }
   });
 
@@ -340,10 +359,18 @@ describe("automatic Talent Park scheduling", () => {
       roster(db);
       engine.config.backends.codex = { enabled: false };
       db.upsertCompany({ id: "fixture-codex", backend: "codex", name: "Independent Codex company", profile_dir: repoRoot });
-      installFakeAdapter(engine, "codex");
-      installFakeAdapter(engine, "codebuddy");
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const codexCalibrator = createCommitCalibrationExecutor();
+      const codebuddyCalibrator = createCommitCalibrationExecutor();
+      installFakeAdapter(engine, "codex", { binaryPath: fakeCli, sessionId: codexCalibrator.sessionId, toolCallsCount: 4,
+        execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt) ? codexCalibrator.execute(input) : "[done] fixture" });
+      installFakeAdapter(engine, "codebuddy", { binaryPath: fakeCli, sessionId: codebuddyCalibrator.sessionId, toolCallsCount: 4,
+        execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt) ? codebuddyCalibrator.execute(input) : "[done] fixture" });
       installFakeAdapter(engine, "grok");
       await engine.refreshBackends();
+      const calibrationSwarm = await engine.createSwarm({ title: "Bound company calibration", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "senior-writer", workspaceMode: "branch" });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "economy-writer", workspaceMode: "branch" });
       db.setBackendCooldown("codex", Date.now() + 60_000, "default account only");
       const request = STAFF_SCHEDULE_SCHEMA.parse({ brief: "Fix fixture", task: "write", strategy: "rigorous", preview: true });
       assert.equal((await engine.planStaffSchedule(request, { repoRoot })).primary?.staff_id, "senior-writer");
@@ -362,15 +389,17 @@ describe("automatic Talent Park scheduling", () => {
     try {
       const repoRoot = await initRepo();
       roster(db);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
       installFakeAdapter(engine, "codebuddy");
-      const author = installFakeAdapter(engine, "codex", { actualModel: "gpt-6.2-sol", execute: async (input) => {
+      const author = installFakeAdapter(engine, "codex", { binaryPath: fakeCli, sessionId: calibrator.sessionId, toolCallsCount: 4,
+        actualModel: "gpt-6.2-sol", execute: async (input) => {
+        if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
         await writing;
         fs.writeFileSync(path.join(input.cwd, "notes.txt"), "first commit evidence\n");
-        await runGit(input.cwd, ["add", "notes.txt"]);
-        await runGit(input.cwd, ["commit", "-m", "first fixture change"]);
+        await runTestGitAddCommit(input, "notes.txt", "first fixture change", "first-author-commit");
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 2;\n");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "fix test fixture"]);
+        await runTestGitAddCommit(input, "app.ts", "fix test fixture", "second-author-commit");
         return "Implemented the change and ran fixture checks."; // Runtime uses the submitted revision even without [done].
       } });
       let reviewPrompt = "";
@@ -381,6 +410,9 @@ describe("automatic Talent Park scheduling", () => {
         return `[review_pass] commit: ${reviewedSha}`;
       } });
       const swarm = await engine.createSwarm({ title: "Automatic test", repo_root: repoRoot });
+      await engine.refreshBackends();
+      await qualifyTestAuthorCommit(engine, { swarmId: swarm.id, staffId: "senior-writer", workspaceMode: "branch" });
+      const calibrationTurns = author.length;
       const target = { swarmId: swarm.id, repoRoot };
       const request = STAFF_SCHEDULE_SCHEMA.parse({ brief: "Fix fixture @all", task: "write", strategy: "rigorous", request_id: "one" });
       const results = await Promise.all([engine.dispatchStaffSchedule(request, target), engine.dispatchStaffSchedule(request, target)]);
@@ -388,7 +420,7 @@ describe("automatic Talent Park scheduling", () => {
       assert.ok(receipt);
       const [writer, verifier] = receipt.workers as [string, string];
       assert.equal(db.listWorkers(swarm.id).length, 2);
-      await waitForCondition(() => author.length === 1);
+      await waitForCondition(() => author.length === calibrationTurns + 1);
       const premature = await engine.postMessage({ swarm_id: swarm.id, sender: writer, tag: "done", text: `@${verifier} premature` });
       assert.deepEqual(premature.woken, []);
       assert.equal(reviewer.length, 0);
@@ -401,7 +433,7 @@ describe("automatic Talent Park scheduling", () => {
       finishReview();
       await waitForCondition(() => db.listLatestDeliverableReviews(swarm.id)[0]?.tag === "review_pass")
         .catch(() => assert.fail(JSON.stringify({ turn: db.getLatestWorkerTurn(swarm.id, verifier), board: db.readBoardTail(swarm.id, 12) })));
-      assert.equal(author.length, 1);
+      assert.equal(author.length, calibrationTurns + 1);
       assert.equal(reviewer.length, 1);
       assert.equal(reviewer[0]?.mode, "readonly");
       assert.match(reviewedSha, /^[a-f0-9]{40}$/);
@@ -436,15 +468,17 @@ describe("automatic Talent Park scheduling", () => {
         { id: "writer", name: "Writer", role: "author", backend: "codex", model: "gpt-6.2-sol", company_id: "fixture-codex" },
         { id: "reviewer", name: "Reviewer", role: "verifier", backend, model, company_id: `fixture-${backend}` },
       ]);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
       let sha = "";
       let base = "";
-      installFakeAdapter(engine, "codex", { actualModel: "gpt-6.2-sol", execute: async (input) => {
+      installFakeAdapter(engine, "codex", { binaryPath: fakeCli, sessionId: calibrator.sessionId, toolCallsCount: 4,
+        actualModel: "gpt-6.2-sol", execute: async (input) => {
+        if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
         base = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         const source = input.prompt.includes("Large fixture") ? `// ${"a".repeat(25 * 1024)}\n` : "export const v = 2;\n";
         fs.writeFileSync(path.join(input.cwd, "app.ts"), source);
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "fixture"]);
-        sha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        sha = await runTestGitAddCommit(input, "app.ts", "fixture", "scheduled-writer");
         return "[done]";
       } });
       let reviewPrompt = "";
@@ -452,7 +486,9 @@ describe("automatic Talent Park scheduling", () => {
         reviewPrompt = input.prompt;
         return `[review_pass] commit: ${sha}`;
       } });
+      await engine.refreshBackends();
       const small = await engine.createSwarm({ title: "Small patch", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: small.id, staffId: "writer", workspaceMode: "branch" });
       await engine.dispatchStaffSchedule(STAFF_SCHEDULE_SCHEMA.parse({ task: "write", brief: "Small fixture", request_id: "small" }), { swarmId: small.id, repoRoot });
       await waitForCondition(() => db.listLatestDeliverableReviews(small.id)[0]?.tag === "review_pass");
       assert.ok(reviewPrompt.includes(`Review the submitted Git object: ${sha}. The diff below is from ${base} to that exact object.`));
@@ -472,10 +508,16 @@ describe("automatic Talent Park scheduling", () => {
     try {
       const repoRoot = await initRepo();
       roster(db);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
       installFakeAdapter(engine, "codebuddy");
-      installFakeAdapter(engine, "codex", { actualModel: "gpt-6.2-sol", execute: async () => "[done] no commit" });
+      installFakeAdapter(engine, "codex", { binaryPath: fakeCli, sessionId: calibrator.sessionId, toolCallsCount: 4,
+        actualModel: "gpt-6.2-sol", execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)
+          ? calibrator.execute(input) : "[done] no commit" });
       const verifier = installFakeAdapter(engine, "grok");
       const swarm = await engine.createSwarm({ title: "No revision", repo_root: repoRoot });
+      await engine.refreshBackends();
+      await qualifyTestAuthorCommit(engine, { swarmId: swarm.id, staffId: "senior-writer", workspaceMode: "branch" });
       const request = STAFF_SCHEDULE_SCHEMA.parse({ brief: "Fix fixture", task: "write", strategy: "rigorous", request_id: "no-commit" });
       const receipt = await engine.dispatchStaffSchedule(request, { swarmId: swarm.id, repoRoot });
       const writer = receipt.workers[0]!;
@@ -491,7 +533,11 @@ describe("automatic Talent Park scheduling", () => {
       const repoRoot = await initRepo();
       roster(db);
       const author = installFakeAdapter(engine, "codebuddy", { actualModel: "deepseek-v4" });
-      const codex = installFakeAdapter(engine, "codex", { actualModel: "gpt-6.2-sol" });
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
+      const codex = installFakeAdapter(engine, "codex", { binaryPath: fakeCli, sessionId: calibrator.sessionId, toolCallsCount: 4,
+        actualModel: "gpt-6.2-sol", execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)
+          ? calibrator.execute(input) : "[done] fixture" });
       const grok = installFakeAdapter(engine, "grok", { actualModel: "grok-4.7" });
       const read = STAFF_SCHEDULE_SCHEMA.parse({ brief: "Inspect fixture", task: "read", request_id: "inspect" });
       const readTarget = { title: "Inspect fixture", repoRoot };
@@ -506,10 +552,12 @@ describe("automatic Talent Park scheduling", () => {
       assert.equal((codex[0] ?? grok[0])?.mode, "readonly");
 
       const swarm = await engine.createSwarm({ title: "Fail preparation", repo_root: repoRoot });
+      await engine.refreshBackends();
+      await qualifyTestAuthorCommit(engine, { swarmId: swarm.id, staffId: "senior-writer", workspaceMode: "branch" });
       const prepare = engine.workspace.prepareWorkspace.bind(engine.workspace);
       engine.workspace.prepareWorkspace = async (...args) => {
         const result = await prepare(...args);
-        if (args[3] === "share") db.setCompanyCooldown("fixture-grok", Date.now() + 60_000);
+        if (args[3] !== "inherit") db.setCompanyCooldown("fixture-grok", Date.now() + 60_000);
         return result;
       };
       const write = STAFF_SCHEDULE_SCHEMA.parse({ brief: "Fix fixture", task: "write", strategy: "rigorous", request_id: "partial" });
@@ -1167,6 +1215,115 @@ describe("reviewed_change team task contract and projection", () => {
     };
   }
 
+  it("blocks formal authors before a turn without git_commit proof and dispatches one real-commit author turn after exact calibration", async () => {
+    const { db, engine } = makeEngine({
+      backends: Object.fromEntries(
+        ["agy", "claude-code", "cursor", "opencode", "qoder", "trae", "codebuddy"].map((id) => [id, { enabled: false }]),
+      ),
+    });
+    try {
+      const repoRoot = await initRepo();
+      setupReviewedRoster(db);
+      const qualifiedStaff = engine.getStaffRoster().find((member) => member.id === "senior-writer")!;
+      db.setAppKv("staff_roster", [
+        ...engine.getStaffRoster(),
+        { ...qualifiedStaff, id: "same-company-unqualified", name: "Same Company Unqualified" },
+      ]);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
+      const authorPrompts: string[] = [];
+      installFakeAdapter(engine, "codex", {
+        binaryPath: fakeCli,
+        sessionId: calibrator.sessionId,
+        toolCallsCount: 4,
+        actualModel: "gpt-6.2-sol",
+        execute: async (input) => {
+          if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
+          authorPrompts.push(input.prompt);
+          fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 2;\n", "utf8");
+          await runTestGitAddCommit(input, "app.ts", "test author change", "test-author");
+          return "[done] committed";
+        },
+      });
+      installFakeAdapter(engine, "grok", {
+        actualModel: "grok-4.7",
+        execute: async (input) => {
+          const sha = input.prompt.match(/Review the submitted Git object: ([a-f0-9]{40})\./)?.[1] ?? "";
+          return `[review_pass] ok commit: ${sha}`;
+        },
+      });
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({ title: "Commit capability gate", repo_root: repoRoot });
+      const request = STAFF_SCHEDULE_SCHEMA.parse({
+        task: "write",
+        brief: "Write and review one synthetic change",
+        request_id: "commit-capability-unqualified",
+        template: "reviewed_change",
+        acceptance: ["A real commit exists"],
+        staff: { author: "senior-writer", reviewer: "verifier" },
+        workspace_mode: "branch",
+      });
+
+      const unqualifiedPlan = await engine.planStaffSchedule(request, { swarmId: swarm.id, repoRoot, cachedOnly: true });
+      assert.equal(unqualifiedPlan.primary, null);
+      assert.ok(unqualifiedPlan.excluded.some((item) => item.staff_id === "senior-writer" && /commit qualification|git_commit/i.test(item.reason)), JSON.stringify(unqualifiedPlan.excluded));
+      const rejected = await engine.dispatchStaffSchedule(request, { swarmId: swarm.id, repoRoot });
+      assert.equal(rejected.status, "failed");
+      assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM turns WHERE swarm_id = ?").get(swarm.id)?.n, 0);
+      assert.equal(authorPrompts.length, 0);
+
+      const calibration = await qualifyTestAuthorCommit(engine, {
+        swarmId: swarm.id,
+        staffId: "senior-writer",
+        workspaceMode: "branch",
+      });
+      assert.equal(calibration.backend, "codex");
+      assert.deepEqual(calibrator.observedSessionIds, [null, calibrator.sessionId]);
+      assert.equal(await engine.hasGitCommitQualification({
+        backend: "codex",
+        staffId: "same-company-unqualified",
+        model: "gpt-6.2-sol",
+        effort: "high",
+        companyId: "fixture-codex",
+        workspaceMode: "branch",
+        repoRoot,
+        sessionLifecycle: "new",
+      }), false, "another employee in the same company/backend/model cannot borrow this credential");
+      assert.equal(await engine.hasGitCommitQualification({
+        backend: "codex",
+        staffId: "senior-writer",
+        model: "gpt-6.2-astra",
+        effort: "high",
+        companyId: "fixture-codex",
+        workspaceMode: "branch",
+        repoRoot,
+        sessionLifecycle: "new",
+      }), false, "a different model identity cannot reuse the credential");
+
+      const accepted = await engine.dispatchStaffSchedule({ ...request, request_id: "commit-capability-qualified" }, { swarmId: swarm.id, repoRoot });
+      assert.equal(accepted.status, "dispatched");
+      const [authorName] = accepted.workers as [string, string];
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, authorName)?.status === "completed", 20000).catch(() => {
+        const worker = db.getWorker(swarm.id, authorName);
+        const turn = db.getLatestWorkerTurn(swarm.id, authorName);
+        const pending = db.getPendingDispatch(swarm.id, authorName);
+        const tail = db.readBoardTail(swarm.id, 8).map((message) => message.tag);
+        throw new Error(JSON.stringify({ worker_state: worker?.state, worker_last_error_mentions_commit_gate: /git_commit|commit qualification/i.test(worker?.last_error ?? ""), latest_turn: turn ? { status: turn.status, error_kind: turn.error_kind } : null, pending_status: pending?.status ?? null, board_tags: tail }));
+      });
+      const authorTurns = db.listWorkerTurns(swarm.id, authorName);
+      assert.equal(authorTurns.length, 1);
+      assert.equal(authorTurns[0]?.error_kind, "none");
+      assert.equal(authorPrompts.length, 1);
+      const author = db.getWorker(swarm.id, authorName)!;
+      const delivery = db.getOpenDeliverable(author.id);
+      assert.ok(delivery?.source_oid);
+      assert.equal(delivery?.state, "submitted");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   it("validates reviewed_change schema constraints, UTF-8 budget, and fingerprint ordering", () => {
     assert.throws(() => STAFF_SCHEDULE_SCHEMA.parse({
       task: "write",
@@ -1458,18 +1615,23 @@ describe("reviewed_change team task contract and projection", () => {
     try {
       const repoRoot = await initRepo();
       setupReviewedRoster(db);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
 
       const authorPrompts: string[] = [];
       const reviewerPrompts: string[] = [];
       let round = 0;
       installFakeAdapter(engine, "codex", {
+        binaryPath: fakeCli,
+        sessionId: calibrator.sessionId,
+        toolCallsCount: 4,
         actualModel: "gpt-6.2-sol",
         execute: async (input) => {
+          if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
           authorPrompts.push(input.prompt);
           round += 1;
           fs.writeFileSync(path.join(input.cwd, "app.ts"), `export const v = ${round + 1};\n`, "utf8");
-          await runGit(input.cwd, ["add", "app.ts"]);
-          await runGit(input.cwd, ["commit", "-m", `round-${round}`]);
+          await runTestGitAddCommit(input, "app.ts", `round-${round}`, `author-round-${round}`);
           return "[done] committed";
         },
       });
@@ -1484,6 +1646,9 @@ describe("reviewed_change team task contract and projection", () => {
           return `[review_pass] Verified all acceptance criteria commit: ${sha}`;
         },
       });
+      await engine.refreshBackends();
+      const calibrationSwarm = await engine.createSwarm({ title: "Reviewed change calibration", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "senior-writer", workspaceMode: "branch" });
 
       const req = STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -1491,6 +1656,7 @@ describe("reviewed_change team task contract and projection", () => {
         request_id: "tpl-e2e-1",
         template: "reviewed_change",
         acceptance: ["Export v = 3", "Worktree stays clean"],
+        workspace_mode: "branch",
       });
 
       const receipt = await engine.dispatchStaffSchedule(req, {
@@ -1637,10 +1803,16 @@ describe("reviewed_change team task contract and projection", () => {
     });
     try {
       setupReviewedRoster(db);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
       let authorGateResolve: (() => void) | null = null;
       installFakeAdapter(engine, "codex", {
+        binaryPath: fakeCli,
+        sessionId: calibrator.sessionId,
+        toolCallsCount: 4,
         actualModel: "gpt-6.2-sol",
-        execute: async () => {
+        execute: async (input) => {
+          if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
           if (authorGateResolve) {
             await new Promise<void>((resolve) => {
               const prev = authorGateResolve;
@@ -1657,6 +1829,9 @@ describe("reviewed_change team task contract and projection", () => {
         actualModel: "grok-4.7",
         execute: async () => "[blocked] skipped",
       });
+      await engine.refreshBackends();
+      const calibrationSwarm = await engine.createSwarm({ title: "Recovery edge calibration", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "senior-writer", workspaceMode: "branch" });
 
       const receipt = await engine.dispatchStaffSchedule(
         STAFF_SCHEDULE_SCHEMA.parse({
@@ -1665,9 +1840,11 @@ describe("reviewed_change team task contract and projection", () => {
           request_id: "tpl-edge-1",
           template: "reviewed_change",
           acceptance: ["Edge cases hold"],
+          workspace_mode: "branch",
         }),
         { repoRoot, title: "Stage 1 edge checks" },
       );
+      assert.equal(receipt.status, "dispatched", JSON.stringify(receipt));
       const swarmId = receipt.swarm_id!;
       const [authorName] = receipt.workers as [string, string];
       await waitForCondition(
@@ -1676,7 +1853,7 @@ describe("reviewed_change team task contract and projection", () => {
           db.getLatestWorkerTurn(swarmId, authorName)?.status === "completed" &&
           db.getWorker(swarmId, authorName)?.state === "waiting" &&
           !db.getPendingDispatch(swarmId, authorName),
-      );
+      ).catch(async () => assert.fail(JSON.stringify({ receipt, author: db.getWorker(swarmId, authorName), turns: db.listWorkerTurns(swarmId, authorName), board: db.readBoardTail(swarmId, 10), task: (await engine.getModelSnapshot(swarmId)).team_task })));
 
       // 1. Concurrency-wait queue occupancy (runningWorkers without working state/running turn) stays assigned/author_queued.
       const internalEngine = engine as unknown as {
@@ -1936,14 +2113,19 @@ describe("reviewed_change team task contract and projection", () => {
     let engine2: PolySwarmEngine | null = null;
     try {
       setupReviewedRoster(db);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
       let commitCount = 0;
       installFakeAdapter(engine, "codex", {
+        binaryPath: fakeCli,
+        sessionId: calibrator.sessionId,
+        toolCallsCount: 4,
         actualModel: "gpt-6.2-sol",
         execute: async (input) => {
+          if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
           commitCount += 1;
           fs.writeFileSync(path.join(input.cwd, "app.ts"), `export const v = ${99 + commitCount};\n`, "utf8");
-          await runGit(input.cwd, ["add", "app.ts"]);
-          await runGit(input.cwd, ["commit", "-m", `v${99 + commitCount}`]);
+          await runTestGitAddCommit(input, "app.ts", `v${99 + commitCount}`, `author-v${99 + commitCount}`);
           return "[done] ready";
         },
       });
@@ -1954,6 +2136,9 @@ describe("reviewed_change team task contract and projection", () => {
           return `[review_pass] ok commit: ${sha}`;
         },
       });
+      await engine.refreshBackends();
+      const calibrationSwarm = await engine.createSwarm({ title: "Round 2 calibration", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "senior-writer", workspaceMode: "branch" });
 
       const req = STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -1961,6 +2146,7 @@ describe("reviewed_change team task contract and projection", () => {
         request_id: "r2-edge-1",
         template: "reviewed_change",
         acceptance: ["v99 passes"],
+        workspace_mode: "branch",
       });
       const receipt = await engine.dispatchStaffSchedule(req, { repoRoot, title: "Round 2 regressions" });
       assert.equal(receipt.status, "dispatched");
@@ -2242,6 +2428,7 @@ describe("reviewed_change team task contract and projection", () => {
           request_id: "r2-real-prep-fail",
           template: "reviewed_change",
           acceptance: ["Prep fail persists"],
+          workspace_mode: "branch",
         }),
         { repoRoot, title: "Real prep fail" },
       );
@@ -2289,14 +2476,24 @@ describe("reviewed_change team task contract and projection", () => {
     });
     try {
       setupReviewedRoster(db);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
       installFakeAdapter(engine, "codex", {
+        binaryPath: fakeCli,
+        sessionId: calibrator.sessionId,
+        toolCallsCount: 4,
         actualModel: "gpt-6.2-sol",
-        execute: async () => "[blocked] hold commit",
+        execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)
+          ? calibrator.execute(input)
+          : "[blocked] hold commit",
       });
       installFakeAdapter(engine, "grok", {
         actualModel: "grok-4.7",
         execute: async () => "[blocked] skip",
       });
+      await engine.refreshBackends();
+      const calibrationSwarm = await engine.createSwarm({ title: "Uncertain update calibration", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "senior-writer", workspaceMode: "branch" });
 
       const receipt = await engine.dispatchStaffSchedule(
         STAFF_SCHEDULE_SCHEMA.parse({
@@ -2305,9 +2502,11 @@ describe("reviewed_change team task contract and projection", () => {
           request_id: "r3-uncertain-update",
           template: "reviewed_change",
           acceptance: ["Safe recovery"],
+          workspace_mode: "branch",
         }),
         { repoRoot, title: "Uncertain overwrite via update" },
       );
+      assert.equal(receipt.status, "dispatched", JSON.stringify(receipt));
       const swarmId = receipt.swarm_id!;
       const [authorName] = receipt.workers as [string, string];
       await waitForCondition(
@@ -2315,7 +2514,7 @@ describe("reviewed_change team task contract and projection", () => {
           db.getLatestWorkerTurn(swarmId, authorName)?.status === "completed" &&
           db.getWorker(swarmId, authorName)?.state === "waiting" &&
           !db.getPendingDispatch(swarmId, authorName),
-      );
+      ).catch(async () => assert.fail(JSON.stringify({ receipt, author: db.getWorker(swarmId, authorName), turns: db.listWorkerTurns(swarmId, authorName), board: db.readBoardTail(swarmId, 10), task: (await engine.getModelSnapshot(swarmId)).team_task })));
 
       // Seed uncertain #77 BEFORE resumePendingDispatches writes team_task_recovery KV,
       // then overwrite it with an ordinary [update] @author message (not coordinator [brief]).
@@ -2369,10 +2568,16 @@ describe("reviewed_change team task contract and projection", () => {
     });
     try {
       setupReviewedRoster(db);
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
+      const calibrator = createCommitCalibrationExecutor();
       let authorCalls = 0;
       installFakeAdapter(engine, "codex", {
+        binaryPath: fakeCli,
+        sessionId: calibrator.sessionId,
+        toolCallsCount: 4,
         actualModel: "gpt-6.2-sol",
-        execute: async () => {
+        execute: async (input) => {
+          if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
           authorCalls += 1;
           return "[update] still working";
         },
@@ -2381,6 +2586,9 @@ describe("reviewed_change team task contract and projection", () => {
         actualModel: "grok-4.7",
         execute: async () => "[blocked] skip",
       });
+      await engine.refreshBackends();
+      const calibrationSwarm = await engine.createSwarm({ title: "Write outcome calibration", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "senior-writer", workspaceMode: "branch" });
 
       const receipt = await engine.dispatchStaffSchedule(
         STAFF_SCHEDULE_SCHEMA.parse({
@@ -2389,9 +2597,11 @@ describe("reviewed_change team task contract and projection", () => {
           request_id: "r4-recovery-keep",
           template: "reviewed_change",
           acceptance: ["Safe recovery"],
+          workspace_mode: "branch",
         }),
         { repoRoot, title: "Keep uncertain recovery across update and cancel" },
       );
+      assert.equal(receipt.status, "dispatched", JSON.stringify(receipt));
       const swarmId = receipt.swarm_id!;
       const [authorName] = receipt.workers as [string, string];
       await waitForCondition(
@@ -2399,7 +2609,7 @@ describe("reviewed_change team task contract and projection", () => {
           authorCalls === 1 &&
           db.getWorker(swarmId, authorName)?.state === "waiting" &&
           !db.getPendingDispatch(swarmId, authorName),
-      );
+      ).catch(async () => assert.fail(JSON.stringify({ receipt, calls: authorCalls, author: db.getWorker(swarmId, authorName), turns: db.listWorkerTurns(swarmId, authorName), board: db.readBoardTail(swarmId, 10), task: (await engine.getModelSnapshot(swarmId)).team_task })));
 
       // Part 1: Seed uncertain #1 and wake via ordinary [update] WITHOUT cooldown so the write turn runs.
       const priorMsg1 = db.postBoardMessage({
@@ -2478,10 +2688,24 @@ describe("reviewed_change team task contract and projection", () => {
     });
     try {
       const repoRoot = await initRepo();
+      let calibrator = createCommitCalibrationExecutor();
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
       for (const backend of ["codex", "grok", "agy"] as const) {
-        installFakeAdapter(engine, backend);
+        if (backend === "codex") {
+          installFakeAdapter(engine, backend, {
+            binaryPath: fakeCli,
+            sessionId: calibrator.sessionId,
+            toolCallsCount: 4,
+            execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)
+              ? calibrator.execute(input)
+              : "fixture output",
+          });
+        } else {
+          installFakeAdapter(engine, backend);
+        }
         db.upsertCompany({ id: `fixture-${backend}`, backend, name: backend });
       }
+      await engine.refreshBackends();
       const baseRoster = [
         {
           id: "writer-codex",
@@ -2505,6 +2729,8 @@ describe("reviewed_change team task contract and projection", () => {
         },
       ];
       db.setAppKv("staff_roster", baseRoster);
+      const calibrationSwarm = await engine.createSwarm({ title: "Team Flow author calibration", repo_root: repoRoot });
+      await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "writer-codex", workspaceMode: "branch" });
 
       // Save Team Flow putting researcher-grok in review_slots[0]: preview and write schedule both reject it.
       engine.saveTeamFlowProfile({
@@ -2587,8 +2813,21 @@ describe("reviewed_change team task contract and projection", () => {
       const repoProject = await initRepo();
       const repoRevProject = await initRepo();
       const repoUnscoped = await initRepo();
+      let calibrator = createCommitCalibrationExecutor();
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
       for (const backend of ["codex", "grok"] as const) {
-        installFakeAdapter(engine, backend);
+        if (backend === "codex") {
+          installFakeAdapter(engine, backend, {
+            binaryPath: fakeCli,
+            sessionId: calibrator.sessionId,
+            toolCallsCount: 4,
+            execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)
+              ? calibrator.execute(input)
+              : "fixture output",
+          });
+        } else {
+          installFakeAdapter(engine, backend);
+        }
         db.upsertCompany({ id: `fixture-${backend}`, backend, name: backend });
       }
       await engine.refreshBackends();
@@ -2619,6 +2858,11 @@ describe("reviewed_change team task contract and projection", () => {
         },
       ];
       db.setAppKv("staff_roster", roster);
+      for (const [index, repoRoot] of [repoGlobal, repoProject, repoRevProject, repoUnscoped].entries()) {
+        calibrator = createCommitCalibrationExecutor();
+        const calibrationSwarm = await engine.createSwarm({ title: `Team Flow calibration ${index + 1}`, repo_root: repoRoot });
+        await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "writer-codex", workspaceMode: "branch" });
+      }
 
       const sessionSwarm = await engine.createSwarm({
         title: "Session override swarm",
@@ -2842,8 +3086,21 @@ describe("reviewed_change team task contract and projection", () => {
     try {
       const repoA = await initRepo();
       const repoB = await initRepo();
+      let calibrator = createCommitCalibrationExecutor();
+      const fakeCli = makeTestCliBinary(makeTempDir("poly-commit-cap-cli-"));
       for (const backend of ["codex", "grok"] as const) {
-        installFakeAdapter(engine, backend);
+        if (backend === "codex") {
+          installFakeAdapter(engine, backend, {
+            binaryPath: fakeCli,
+            sessionId: calibrator.sessionId,
+            toolCallsCount: 4,
+            execute: async (input) => /\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)
+              ? calibrator.execute(input)
+              : "fixture output",
+          });
+        } else {
+          installFakeAdapter(engine, backend);
+        }
         db.upsertCompany({ id: `fixture-${backend}`, backend, name: backend });
       }
       await engine.refreshBackends();
@@ -2873,6 +3130,11 @@ describe("reviewed_change team task contract and projection", () => {
         },
       ];
       db.setAppKv("staff_roster", roster);
+      for (const [index, repoRoot] of [repoA, repoB].entries()) {
+        calibrator = createCommitCalibrationExecutor();
+        const calibrationSwarm = await engine.createSwarm({ title: `Dynamic target calibration ${index + 1}`, repo_root: repoRoot });
+        await qualifyTestAuthorCommit(engine, { swarmId: calibrationSwarm.id, staffId: "writer-codex", workspaceMode: "branch" });
+      }
 
       // Project A overrides verifier -> researcher; Project B has no override (inherits verifier).
       await engine.updateDispatchPolicy({

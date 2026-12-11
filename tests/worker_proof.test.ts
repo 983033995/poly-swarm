@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  createWorkerOperationProofTracker,
   missingRequiredWorkerEvidence,
+  missingTrackedWorkerEvidence,
+  trackWorkerOperationProof,
   type RequiredWorkerOperation,
 } from "../src/core/worker_proof.js";
 import type { NormalizedEvent } from "../src/core/adapters/base.js";
@@ -69,6 +72,49 @@ describe("required operation proof", () => {
     assert.deepEqual(run("git -C /other show " + sha), ["git_read"]);
     assert.deepEqual(run("echo git show " + sha), ["git_read"]);
     assert.deepEqual(run("git status -- " + sha), ["git_read"]);
+  });
+
+  it("proves Git commit capability only from a successful direct commit command in the assigned checkout", () => {
+    const required: RequiredWorkerOperation[] = ["git_commit"];
+    const run = (cmd: string, exitCode: number, content = "") => {
+      const tracker = createWorkerOperationProofTracker(required);
+      trackWorkerOperationProof(tracker, { kind: "tool_call", title: "command_execution", content: cmd, meta: { callId: "c" } });
+      trackWorkerOperationProof(tracker, { kind: "tool_result", title: "command_execution", content, meta: { callId: "c", exitCode } });
+      return tracker;
+    };
+    for (const cmd of ["git commit -m test", "rtk proxy git commit -m test", "/bin/zsh -lc 'rtk proxy git commit -m test'"]) {
+      const tracker = run(cmd, 0);
+      assert.equal(tracker.gitCommitCommandsSucceeded, 1);
+      // A successful CLI exit is necessary, but only engine verification of a
+      // new clean child commit can satisfy this operation.
+      assert.deepEqual(missingTrackedWorkerEvidence(tracker), ["git_commit"]);
+      tracker.satisfied.add("git_commit");
+      assert.deepEqual(missingTrackedWorkerEvidence(tracker), []);
+    }
+    assert.equal(run("git commit -m test", 1, "hook failed").gitCommitCommandsSucceeded, 0);
+    assert.equal(run("git commit --dry-run -m test", 0).gitCommitCommandsSucceeded, 1);
+    assert.equal(run("git -C /other commit -m test", 0).gitCommitCommandsSucceeded, 0);
+    assert.equal(run("GIT_DIR=/other/.git git commit -m test", 0).gitCommitCommandsSucceeded, 0);
+    assert.equal(run("echo git commit -m test", 0).gitCommitCommandsSucceeded, 0);
+    assert.equal(run("git add . && git commit -m test", 0).gitCommitCommandsSucceeded, 0);
+    const denied = run("git commit -m test", 1, "fatal: cannot create '.git/index.lock': Operation not permitted");
+    assert.equal(denied.gitWritePermissionDenied, true);
+    const lockBusy = run("git add -- marker.txt", 1, "fatal: Unable to create '.git/index.lock': File exists.");
+    assert.equal(lockBusy.gitWritePermissionDenied, false);
+    assert.equal(lockBusy.gitWriteCommandFailed, true);
+    const scoped = createWorkerOperationProofTracker(required, { git_commit: { path: "poly-swarm-capability-1234567890abcdef12345678.txt" } });
+    trackWorkerOperationProof(scoped, { kind: "tool_call", title: "command_execution",
+      content: "git add -- poly-swarm-capability-1234567890abcdef12345678.txt", meta: { callId: "a" } });
+    trackWorkerOperationProof(scoped, { kind: "tool_result", title: "command_execution", content: "", meta: { callId: "a", exitCode: 0 } });
+    trackWorkerOperationProof(scoped, { kind: "tool_call", title: "command_execution",
+      content: "git add -- other.txt", meta: { callId: "b" } });
+    trackWorkerOperationProof(scoped, { kind: "tool_result", title: "command_execution", content: "", meta: { callId: "b", exitCode: 0 } });
+    trackWorkerOperationProof(scoped, { kind: "tool_call", title: "command_execution",
+      content: "git commit -m 'Poly Swarm capability calibration'", meta: { callId: "c" } });
+    trackWorkerOperationProof(scoped, { kind: "tool_result", title: "command_execution", content: "", meta: { callId: "c", exitCode: 0 } });
+    assert.equal(scoped.gitAddTargetsSucceeded.has("poly-swarm-capability-1234567890abcdef12345678.txt"), true);
+    assert.equal(scoped.gitCommitCommandsSucceeded, 1);
+    assert.deepEqual(missingTrackedWorkerEvidence(scoped), ["git_commit"]);
   });
 
   it("accepts persisted worker-event meta_json used by workflow consumers", () => {

@@ -3,6 +3,8 @@ name: poly-swarm
 description: Orchestrate multiple external CLI coding agents (agy, cursor, grok, opencode, codex, qoder, codebuddy, trae) via shared board, isolated git worktrees, cross-vendor verification, and live MCP App dashboard.
 ---
 
+直接派单若要求作者本人提交，请在写席传 `inputs.requires: ["git_commit"]`。仅需草稿时可以省略。没有匹配凭证时，说明哪个席位/工作区缺少资格；不能删掉此要求继续派同一正式任务。主动校准会运行真实 CLI，仅在用户要求后使用 `poly_swarm(action="calibrate_commit_capability")`；校准不授予系统权限。
+
 **写给一个工位的任务**：先确定它能独立交付的结果；给出必要的现象、输入或依赖、可验证的完成条件，最后写文件和工具边界。不要把整个团队的待办复制给每个人。未知的信息写未知；不要预先规定审校结论或凑反例数量。
 - 新派单优先用 `brief: {objective, evidence?, deliverable, constraints?}`；短任务兼容字符串。例：`{"objective":"查清为什么有效退回被记成进度。","evidence":"#1317 的最后一条消息是退回，黑板却是 update。","deliverable":"定位丢失消息边界的位置，并说明如何区分真实裁决和引用。","constraints":"工作区只读：list_dir、grep_search、read_file。"}`
 - 返修可用 `poly_board_post` 的结构化 `text`，同样四项并加 `recipient`。引用阻断编号，写清规则、反例和关闭条件。同一规则第二次未通过，先检查遗漏的入口与事件顺序，再派修；审校没看完由原审校员继续同一 SHA，不唤醒作者。

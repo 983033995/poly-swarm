@@ -3,6 +3,8 @@ name: poly-swarm
 description: Dispatch local Poly Swarm CLI workers from the current Codex chat, choose staff automatically, reopen its workbench, or open global settings. Use for requests such as 自动分配, 省用量, 最强严谨, 派发 agy/Cursor/Grok, or 打开本聊天工作台.
 ---
 
+直接派单若要求作者本人提交，请在写席传 `inputs.requires: ["git_commit"]`。仅需草稿时可以省略。没有匹配凭证时，说明哪个席位/工作区缺少资格；不能删掉此要求继续派同一正式任务。主动校准会运行真实 CLI，仅在用户要求后使用 `poly_swarm(action="calibrate_commit_capability")`；校准不授予系统权限。
+
 # Poly Swarm in Codex
 
 **把取证安排好再开工**：从用户原话提取负责人、已授权的仓/提交和目标。如果需要的是判断，保留点名员工，用宿主按固定提交代查或提供最少原文；如果要求员工亲自操作，就声明相应 `requires`，不要把只读原文、工具目录或一句自报“已查”当成功证据。如用户要求亲自搜某个词或核对某个提交，在 `operation_scope.text_search` 中绑定 literal（可选相对 path），或在 `operation_scope.git_read.commit` 绑定完整 SHA，并同时声明对应 requires。已授权且可执行的方案直接开工，不让用户填写 JSON。点名工位不能满足个人操作时说明差别，未经允许不换人或放宽角色。

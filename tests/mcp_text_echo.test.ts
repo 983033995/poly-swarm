@@ -1,3 +1,5 @@
+import type { AdapterRunInput } from "../src/core/adapters/base.js";
+import { createCommitCalibrationExecutor, makeTestCliBinary, qualifyTestAuthorCommit } from "./helpers/commit_qualification.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -650,11 +652,13 @@ describe("poly_swarm_schedule dispatch surfaces real seat state", () => {
     await runGit(repo, ["commit", "-m", "init"]);
 
     const configPath = path.join(dataDir, "backends.json");
+    const testBinary = makeTestCliBinary(dataDir);
+    const calibration = createCommitCalibrationExecutor();
     fs.writeFileSync(configPath, JSON.stringify({
       backends: {
         ...Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
-        codex: { enabled: true },
-        grok: { enabled: true },
+        codex: { enabled: true, command: testBinary },
+        grok: { enabled: true, command: testBinary },
       },
     }));
     const db = new PolySwarmDB(dataDir);
@@ -665,21 +669,25 @@ describe("poly_swarm_schedule dispatch surfaces real seat state", () => {
       capabilities: {
         supportsAcp: false, cliSupportsAcp: false, activeProtocol: "headless_cli",
         supportsHeadless: true, supportsResume: true, supportsExactUsage: true,
-        supportsStrictReadonly: true, defaultBinaryCandidates: ["fake-cli"], versionArgs: ["--version"],
+        supportsStrictReadonly: true, defaultBinaryCandidates: [testBinary], versionArgs: ["--version"],
       },
       buildCommand: () => ({ args: [] }),
       checkHealth: async () => ({
-        backend: id, installed: 1, binary_path: "/bin/fake", version: "1.0",
+        backend: id, installed: 1, binary_path: testBinary, version: "1.0",
         supports_acp: 0, cli_supports_acp: 0, active_protocol: "headless_cli",
         supports_headless: 1, supports_resume: 1, supports_exact_usage: 1,
         supports_strict_readonly: 1, last_checked_at: Date.now(),
       }),
-      runTurn: async () => ({
-        ok: true, outputText: "[done] ok", sessionId: `s-${id}`, actualModel: `${id}-m`,
-        errorKind: "none",
-        usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: null },
-        durationMs: 5, toolCallsCount: 0, exitCode: 0,
-      }),
+      runTurn: async (input: AdapterRunInput) => {
+        const isCalibration = id === "codex" && /poly-swarm-capability-[0-9a-f]{24}\.txt/.test(input.prompt);
+        const text = isCalibration ? await calibration.execute(input) : "[update] working";
+        return {
+          ok: true, outputText: text, finalReply: text, sessionId: isCalibration ? calibration.sessionId : `s-${id}`, actualModel: `${id}-m`,
+          errorKind: "none",
+          usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: null },
+          durationMs: 5, toolCallsCount: isCalibration ? 2 : 0, exitCode: 0,
+        };
+      },
     });
     registry.adapters.set("codex", makeFakeAdapter("codex"));
     registry.adapters.set("grok", makeFakeAdapter("grok"));
@@ -701,6 +709,8 @@ describe("poly_swarm_schedule dispatch surfaces real seat state", () => {
       }),
     };
     try {
+      const setup = await engine.createSwarm({ title: "Qualify fixture writer", repo_root: repo });
+      await qualifyTestAuthorCommit(engine, { swarmId: setup.id, staffId: "w1", workspaceMode: "branch" });
       const first = await handler(dispatchArgs, {});
       assert.notEqual(first.isError, true, first.content[0]?.text);
       const sc = first.structuredContent as {
@@ -736,6 +746,9 @@ describe("poly_swarm_schedule dispatch surfaces real seat state", () => {
       assert.ok(replayText.includes("primary: staff_id=w1"), replayText);
       assert.ok(!replayText.includes("state="), "no snapshot means no fabricated state");
     } finally {
+      engine.shutdown();
+      const active = (engine as unknown as { activeTurnPromises: Map<string, Promise<unknown>> }).activeTurnPromises;
+      await Promise.allSettled([...active.values()]);
       db.close();
     }
   });

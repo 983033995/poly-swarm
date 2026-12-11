@@ -1,3 +1,4 @@
+import { createCommitCalibrationExecutor, makeTestCliBinary, qualifyTestAuthorCommit, runTestGitAddCommit } from "./helpers/commit_qualification.js";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -79,6 +80,9 @@ function installFakeAdapter(
   },
 ): AdapterRunInput[] {
   const captures: AdapterRunInput[] = [];
+  const calibration = createCommitCalibrationExecutor();
+  const testBinary = makeTestCliBinary(makeTempDir("poly-review-fake-cli-"));
+  engine.config.backends[id] = { ...engine.config.backends[id], command: testBinary };
   const registry = (engine as unknown as { registry: AdapterRegistry }).registry;
   const adapters = (registry as unknown as { adapters: Map<BackendId, WorkerAdapter> }).adapters;
   const fake: WorkerAdapter = {
@@ -91,14 +95,14 @@ function installFakeAdapter(
       supportsResume: true,
       supportsExactUsage: true,
       supportsStrictReadonly: options?.supportsStrictReadonly ?? true,
-      defaultBinaryCandidates: ["fake-cli"],
+      defaultBinaryCandidates: [testBinary],
       versionArgs: ["--version"],
     },
     buildCommand: () => ({ args: [] }),
     checkHealth: async () => ({
       backend: id,
       installed: 1,
-      binary_path: "/bin/fake-cli",
+      binary_path: testBinary,
       version: "fake 1.0",
       supports_acp: 0,
       cli_supports_acp: 0,
@@ -112,13 +116,15 @@ function installFakeAdapter(
       detail: "ok",
     }),
     runTurn: async (input: AdapterRunInput): Promise<AdapterRunResult> => {
-      captures.push(input);
-      const out = options?.execute ? await options.execute(input) : "[update] ok";
+      const probe = /poly-swarm-capability-[0-9a-f]{24}\.txt/.test(input.prompt);
+      if (!probe) captures.push(input);
+      const out = probe ? await calibration.execute(input) : options?.execute ? await options.execute(input) : "[update] ok";
       if (typeof out === "string") {
         return {
           ok: true,
           outputText: out,
-          sessionId: options?.sessionId ?? input.sessionId ?? `sess-${id}-${captures.length}`,
+          ...(id === "codex" && input.mode === "write" ? { finalReply: out } : {}),
+          sessionId: probe ? calibration.sessionId : options?.sessionId ?? input.sessionId ?? `sess-${id}-${captures.length}`,
           actualModel: options?.actualModel ?? input.model ?? `${id}-model`,
           errorKind: "none",
           usage: {
@@ -156,6 +162,15 @@ function installFakeAdapter(
   };
   adapters.set(id, fake);
   return captures;
+}
+
+async function qualifyReviewWriter(engine: PolySwarmEngine, repo: string, staffId = "w-1"): Promise<void> {
+  const swarm = await engine.createSwarm({ title: "Calibrate fixture author", repo_root: repo });
+  await qualifyTestAuthorCommit(engine, { swarmId: swarm.id, staffId, workspaceMode: "branch" });
+}
+
+async function submitFixtureFile(input: AdapterRunInput, file: string, message: string): Promise<void> {
+  await runTestGitAddCommit(input, file, message, "review-author");
 }
 
 function createTestEngine(dbPath: string, overrides?: Partial<ReturnType<typeof loadPolySwarmConfig>>): {
@@ -1628,8 +1643,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 42;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "template change"]);
+        await submitFixtureFile(input, "app.ts", "template change");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -1658,6 +1672,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -1673,7 +1688,8 @@ describe("review scheduling & delivery protocol gating", () => {
     const [authorName, reviewerName] = receipt.workers as [string, string];
 
     await waitForCondition(() => db.listLatestDeliverableReviews(swarmId)[0]?.tag === "review_pass");
-    assert.equal((await engine.getModelSnapshot(swarmId)).team_task?.stage, "reviewed");
+    const firstReview = (await engine.getModelSnapshot(swarmId)).team_task;
+    assert.equal(firstReview?.stage, "reviewed", JSON.stringify(firstReview));
 
     // Unbound blackboard [review_fail] or untargeted [blocked] without turn_id/assignment_id must NOT trigger same-SHA block.
     await engine.postMessage({
@@ -2019,9 +2035,10 @@ describe("review scheduling & delivery protocol gating", () => {
     installFakeAdapter(engine, "codex", {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
+        fs.writeFileSync(path.join(input.cwd, "change-note.txt"), "Two commits in one reviewed change.\n");
+        await submitFixtureFile(input, "change-note.txt", "record intent");
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 55;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v55"]);
+        await submitFixtureFile(input, "app.ts", "v55");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -2034,6 +2051,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -2117,8 +2135,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 66;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v66"]);
+        await submitFixtureFile(input, "app.ts", "v66");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -2134,6 +2151,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -2215,8 +2233,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 77;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v77"]);
+        await submitFixtureFile(input, "app.ts", "v77");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -2229,6 +2246,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -2336,8 +2354,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 88;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v88"]);
+        await submitFixtureFile(input, "app.ts", "v88");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -2366,6 +2383,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -2475,8 +2493,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 91;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v91"]);
+        await submitFixtureFile(input, "app.ts", "v91");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -2498,6 +2515,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -2599,8 +2617,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 92;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v92"]);
+        await submitFixtureFile(input, "app.ts", "v92");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -2619,6 +2636,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -2687,8 +2705,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 95;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v95"]);
+        await submitFixtureFile(input, "app.ts", "v95");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -2721,6 +2738,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -2824,8 +2842,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 96;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v96"]);
+        await submitFixtureFile(input, "app.ts", "v96");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -2848,6 +2865,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -2986,8 +3004,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 97;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v97"]);
+        await submitFixtureFile(input, "app.ts", "v97");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -3009,6 +3026,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -3131,8 +3149,7 @@ describe("review scheduling & delivery protocol gating", () => {
         authorCalls += 1;
         if (authorCalls === 1) {
           fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 98;\n", "utf8");
-          await runGit(input.cwd, ["add", "app.ts"]);
-          await runGit(input.cwd, ["commit", "-m", "v98"]);
+          await submitFixtureFile(input, "app.ts", "v98");
           commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
           return "[done] ready";
         }
@@ -3160,6 +3177,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -3283,8 +3301,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 99;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v99"]);
+        await submitFixtureFile(input, "app.ts", "v99");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -3297,6 +3314,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -3429,8 +3447,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 100;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v100"]);
+        await submitFixtureFile(input, "app.ts", "v100");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -3445,6 +3462,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -3580,8 +3598,7 @@ describe("review scheduling & delivery protocol gating", () => {
       actualModel: "gpt-6.2-sol",
       execute: async (input) => {
         fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 101;\n", "utf8");
-        await runGit(input.cwd, ["add", "app.ts"]);
-        await runGit(input.cwd, ["commit", "-m", "v101"]);
+        await submitFixtureFile(input, "app.ts", "v101");
         commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim();
         return "[done] ready";
       },
@@ -3594,6 +3611,7 @@ describe("review scheduling & delivery protocol gating", () => {
       },
     });
 
+    await qualifyReviewWriter(engine, repo);
     const receipt = await engine.dispatchStaffSchedule(
       STAFF_SCHEDULE_SCHEMA.parse({
         task: "write",
@@ -5419,15 +5437,13 @@ describe("review scheduling & delivery protocol gating", () => {
             input.prompt.includes("Other work")
           ) {
             fs.writeFileSync(path.join(input.cwd, "other.ts"), `export const mode = ${JSON.stringify(mode)};\n`, "utf8");
-            await runGit(input.cwd, ["add", "other.ts"]);
-            await runGit(input.cwd, ["commit", "-m", `other-commit-${mode}`]);
+            await submitFixtureFile(input, "other.ts", `other-commit-${mode}`);
             otherCommitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim().toLowerCase();
             return `[done] committed ${otherCommitSha}`;
           }
           if (!commitSha && path.basename(input.cwd) !== "other-dev" && input.prompt.includes("Update app.ts")) {
             fs.writeFileSync(path.join(input.cwd, "app.ts"), `export const mode = ${JSON.stringify(mode)};\n`, "utf8");
-            await runGit(input.cwd, ["add", "app.ts"]);
-            await runGit(input.cwd, ["commit", "-m", `commit-${mode}`]);
+            await submitFixtureFile(input, "app.ts", `commit-${mode}`);
             commitSha = (await runGit(input.cwd, ["rev-parse", "HEAD"])).stdout.trim().toLowerCase();
             return `[done] committed ${commitSha}`;
           }
@@ -5458,6 +5474,7 @@ describe("review scheduling & delivery protocol gating", () => {
       let reviewerName = "";
 
       if (mode === "template") {
+        await qualifyReviewWriter(engine, repo, "st-dev");
         const receipt = await engine.dispatchStaffSchedule(
           STAFF_SCHEDULE_SCHEMA.parse({
             task: "write",

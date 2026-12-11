@@ -79,7 +79,7 @@ import type {
   WorkspaceMode,
   WorktreeGcStatus,
 } from "../shared/types.js";
-import { getBuildId } from "../shared/build_id.js";
+import { getAdapterBuildSha256, getBuildId } from "../shared/build_id.js";
 import { isStaffAvatarId } from "../shared/avatars.js";
 import { areRoleSkillPaths, MAX_ROLE_SKILLS } from "../shared/role_skills.js";
 import {
@@ -210,8 +210,11 @@ import {
 } from "./staff_scheduler.js";
 import { fetchHostConversationMeta, hasHostConversationEnv } from "./host_conversations.js";
 import { prepareWorkerInputs, requiredOperationPrompt } from "./prepare_worker_inputs.js";
+import { executionCapabilityContext, hasExecutionCapabilityQualification,
+  recordExecutionCapabilityQualification, type ExecutionCapabilityObservation } from "./execution_capability.js";
 import { runWithWorkerMaterials } from "./worker_materials.js";
-import { WORKER_INPUTS, resolveLookups, summarizeCommittedPaths, missingOperation, sourcePrompt, type WorkerInputs } from "./worker_inputs.js";
+import { WORKER_INPUTS, resolveLookups, summarizeCommittedPaths, missingOperation, sourcePrompt,
+  withRequiredGitCommit, type WorkerInputs } from "./worker_inputs.js";
 import { dispatchLookupEvidence } from "./dispatch_lookup.js";
 import { createWorkerOperationProofTracker, missingTrackedWorkerEvidence, trackWorkerOperationProof } from "./worker_proof.js";
 import { detectPlainTextRepairConflict, formatBoardPostWithRepairRecovery } from "./task_brief.js";
@@ -434,7 +437,13 @@ function automaticDispatch(worker: WorkerRecord): WorkerPolicySnapshot["automati
 
 function requiresExplicitWorkerRetry(worker: WorkerRecord, db: PolySwarmDB): boolean {
   if (worker.state !== "error") return false;
-  if (requiresExplicitRecoveryRetry(worker, db.getLatestWorkerTurn(worker.swarm_id, worker.name))) return true;
+  const latestTurn = db.getLatestWorkerTurn(worker.swarm_id, worker.name);
+  const requiredInputs = db.getAppKv<WorkerInputs>("worker-inputs:" + worker.id);
+  if (requiredInputs?.requires?.includes("git_commit") &&
+      (latestTurn?.error_kind === "permission_denied" ||
+        /(?:no fresh git_commit qualification|Git metadata write was explicitly denied|Required operations were not evidenced.*git_commit)/i
+          .test(worker.last_error ?? ""))) return true;
+  if (requiresExplicitRecoveryRetry(worker, latestTurn)) return true;
   const reason = worker.last_error ?? "";
   return worker.state === "error" && (isMissingWorkerEnvironment(reason) ||
     Boolean(worker.agy_account_id && (isDisabledAgyAccount(reason) ||
@@ -587,6 +596,22 @@ function isPathContainedInRoot(target: string, root: string): boolean {
   return target === root || target.startsWith(root + path.sep);
 }
 
+function scopedGitEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|QUARANTINE_PATH|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+|CONFIG_PARAMETERS)$/i.test(key)) {
+      delete env[key];
+    }
+  }
+  Object.assign(env, overrides);
+  env.GIT_NO_REPLACE_OBJECTS = "1";
+  env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
+  env.GIT_CONFIG_SYSTEM = process.platform === "win32" ? "NUL" : "/dev/null";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+
 export class PolySwarmEngine extends EventEmitter {
   public readonly db: PolySwarmDB;
   public readonly config: PolySwarmConfig;
@@ -605,6 +630,10 @@ export class PolySwarmEngine extends EventEmitter {
   private readonly workspaceWriteLocks = new Map<string, Promise<void>>();
   private readonly activeWritersByPath = new Map<string, Set<string>>();
   private readonly readonlyObserversByPath = new Map<string, Set<{ writerObserved: boolean }>>();
+  private readonly executionBinaryHashCache = new Map<string, { fingerprint: string; sha256: string }>();
+  /** Per-process secret: config fingerprints never reveal env values, and restart invalidates prior credentials. */
+  private readonly executionCapabilityHmacKey = crypto.randomBytes(32);
+  private readonly activeExecutionCapabilityProbes = new Set<string>();
   private globalInFlight = 0;
   private readonly globalWaitQueue: Array<{ grant: () => void }> = [];
   private readonly swarmLifecycleEpoch = new Map<string, number>();
@@ -1820,16 +1849,32 @@ export class PolySwarmEngine extends EventEmitter {
     return heads;
   }
 
-  private checkRepoContainsHead(swarm: SwarmRecord, head: string): "ancestor" | "not_ancestor" | "error" {
+  private checkRepoContainsHead(swarm: SwarmRecord, head: string, sourceWorker?: WorkerRecord): "ancestor" | "not_ancestor" | "error" {
     const targetRef = swarm.base_branch?.trim() || "HEAD";
-    const verifyRes = spawnSync("git", ["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`], {
+    let env = scopedGitEnv();
+    if (sourceWorker?.workspace_mode === "branch") {
+      try {
+        const clone = this.workspace.verifiedManagedClone(swarm.repo_root, swarm.id, sourceWorker.name, sourceWorker.workspace_path);
+        const objects = path.join(clone, ".git", "objects");
+        const objectStat = fs.lstatSync(objects);
+        if (!objectStat.isDirectory() || objectStat.isSymbolicLink() ||
+            !isPathContainedInRoot(fs.realpathSync(objects), fs.realpathSync(clone))) return "error";
+        const alternatesFile = path.join(objects, "info", "alternates");
+        const objectInfoDir = path.dirname(alternatesFile);
+        if (fs.existsSync(alternatesFile) || (fs.existsSync(objectInfoDir) && fs.lstatSync(objectInfoDir).isSymbolicLink())) return "error";
+        env = scopedGitEnv({ GIT_ALTERNATE_OBJECT_DIRECTORIES: fs.realpathSync(objects) });
+      } catch { return "error"; }
+    }
+    const verifyRes = spawnSync("git", ["--no-replace-objects", "rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`], {
       cwd: swarm.repo_root,
       stdio: "ignore",
+      env,
     });
     if (verifyRes.error || verifyRes.status !== 0) return "error";
-    const res = spawnSync("git", ["merge-base", "--is-ancestor", head, targetRef], {
+    const res = spawnSync("git", ["--no-replace-objects", "merge-base", "--is-ancestor", head, targetRef], {
       cwd: swarm.repo_root,
       stdio: "ignore",
+      env,
     });
     if (res.error) return "error";
     if (res.status === 0) return "ancestor";
@@ -2215,30 +2260,497 @@ export class PolySwarmEngine extends EventEmitter {
     return reasons;
   }
 
+  private async executionQualificationContext(input: {
+    backend: BackendId;
+    staffId: string;
+    model: string | null;
+    effort: string | null;
+    companyId?: string | null;
+    workspaceMode: WorkspaceMode;
+    repoRoot: string;
+    sessionLifecycle: "new" | "resumed";
+  }) {
+    const health = this.db.getBackendHealth(input.backend);
+    const adapterBuildSha256 = getAdapterBuildSha256();
+    if (!health?.binary_path || !health.version || !health.active_protocol || !adapterBuildSha256) return null;
+    try {
+      const binaryPath = fs.realpathSync(health.binary_path);
+      const stat = await fs.promises.stat(binaryPath, { bigint: true });
+      if (stat.size > 512n * 1024n * 1024n) return null;
+      const fingerprint = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+      const cached = this.executionBinaryHashCache.get(binaryPath);
+      let cliBinarySha256 = cached?.fingerprint === fingerprint ? cached.sha256 : null;
+      if (!cliBinarySha256) {
+        const bytes = await fs.promises.readFile(binaryPath);
+        cliBinarySha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+        this.executionBinaryHashCache.set(binaryPath, { fingerprint, sha256: cliBinarySha256 });
+      }
+      const repoRoot = fs.realpathSync(input.repoRoot);
+      const workspaceParent = input.workspaceMode === "inherit" ? repoRoot
+        : path.resolve(repoRoot, ".poly-swarm", input.workspaceMode === "share" ? "worktrees" : "clones");
+      const nearestExisting = (target: string) => {
+        let current = path.resolve(target);
+        while (!fs.existsSync(current)) {
+          const parent = path.dirname(current);
+          if (parent === current) throw new Error("No existing path ancestor.");
+          current = parent;
+        }
+        return current;
+      };
+      const workspaceDevice = String(fs.statSync(nearestExisting(workspaceParent)).dev);
+      const commonDir = input.workspaceMode === "branch" ? null : (() => {
+        const commonRaw = execFileSync("git", ["--no-replace-objects", "rev-parse", "--git-common-dir"], {
+          cwd: repoRoot, encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"], env: scopedGitEnv(),
+        }).trim();
+        return fs.realpathSync(path.resolve(repoRoot, commonRaw));
+      })();
+      const gitdirDevice = commonDir ? String(fs.statSync(commonDir).dev) : workspaceDevice;
+      const workspaceTopology = {
+        workspace_device: workspaceDevice,
+        gitdir_device: gitdirDevice,
+        layout: input.workspaceMode === "share" ? "linked_worktree" as const
+          : input.workspaceMode === "branch" ? "isolated_clone" as const : "inherited_repo" as const,
+        gitdir_relation: input.workspaceMode === "share" ? "outside_workspace" as const : "inside_workspace" as const,
+      };
+      const repositoryScopeSha256 = crypto.createHash("sha256").update(JSON.stringify({
+        repository: repoRoot,
+        workspace_parent: workspaceParent,
+      })).digest("hex");
+      const company = input.companyId ? this.db.getCompany(input.companyId) : null;
+      const fileIdentity = (file: string | null | undefined) => {
+        if (!file) return null;
+        try {
+          const real = fs.realpathSync(file);
+          const fileStat = fs.statSync(real, { bigint: true });
+          const snapshot = { real, dev: fileStat.dev.toString(), ino: fileStat.ino.toString(),
+            size: fileStat.size.toString(), mtime: fileStat.mtimeNs.toString(), ctime: fileStat.ctimeNs.toString() };
+          if (fileStat.isFile()) {
+            if (fileStat.size > 2n * 1024n * 1024n) return { ...snapshot, content: "oversize" };
+            return { ...snapshot, content: fs.readFileSync(real).toString("base64") };
+          }
+          return snapshot;
+        }
+        catch { return { path: file, state: "missing" }; }
+      };
+      const override = this.config.backends[input.backend];
+      const seatConfig = {
+        backend: input.backend,
+        staff_id: input.staffId,
+        model: input.model,
+        effort: input.effort,
+        company: company ? {
+          id: company.id, account_id: company.account_id, profile_dir: fileIdentity(company.profile_dir),
+          env_file: fileIdentity(company.env_file),
+        } : null,
+        override: override ? {
+          command: override.command, extraArgs: override.extraArgs ?? [], protocol: override.protocol,
+          env: Object.entries(override.env ?? {}),
+          envFiles: Object.entries(override.envFiles ?? {}).map(([key, file]) => [key, fileIdentity(file)]),
+        } : null,
+      };
+      // Raw launch values are held only in memory and keyed before persistence.
+      // The key is per process, so a restart conservatively invalidates old proofs.
+      const seatConfigSha256 = crypto.createHmac("sha256", this.executionCapabilityHmacKey)
+        .update(JSON.stringify(seatConfig)).digest("hex");
+      return executionCapabilityContext({
+        backend: input.backend,
+        adapterProtocol: health.active_protocol,
+        hostContext: this.resolveHostContext({ transport: "mcp" }),
+        serviceVersion: this.version,
+        adapterBuildSha256,
+        repositoryScopeSha256,
+        seatConfigSha256,
+        cliVersion: health.version,
+        cliBinarySha256,
+        sessionLifecycle: input.sessionLifecycle,
+        workspaceMode: input.workspaceMode,
+        topology: workspaceTopology,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async hasGitCommitQualification(input: {
+    backend: BackendId;
+    staffId: string;
+    model: string | null;
+    effort: string | null;
+    companyId?: string | null;
+    workspaceMode: WorkspaceMode;
+    repoRoot: string;
+    sessionLifecycle: "new" | "resumed";
+  }): Promise<boolean> {
+    if (input.workspaceMode === "share") return false;
+    const staff = this.getStaffRoster().find(member => member.id === input.staffId);
+    if (!staff || staff.backend !== input.backend || (staff.company_id ?? null) !== (input.companyId ?? null)) return false;
+    const context = await this.executionQualificationContext(input);
+    return context !== null && hasExecutionCapabilityQualification(this.db, context);
+  }
+
+  private async missingRequiredOperation(input: {
+    backend: BackendId;
+    staffId: string | null;
+    model: string | null;
+    effort: string | null;
+    readonly: boolean;
+    inputs?: WorkerInputs;
+    companyId?: string | null;
+    workspaceMode: WorkspaceMode;
+    repoRoot: string;
+    sessionLifecycle: "new" | "resumed";
+  }): Promise<string | null> {
+    if (!input.inputs?.requires?.includes("git_commit")) return missingOperation(input.backend, input.readonly, input.inputs);
+    const staffId = input.staffId;
+    if (!staffId) return "git_commit";
+    const qualified = await this.hasGitCommitQualification({ ...input, staffId }) ? ["git_commit" as const] : [];
+    return missingOperation(input.backend, input.readonly, input.inputs, qualified);
+  }
+
+  private readWorkerGitHead(cwd: string): string | null {
+    try {
+      const oid = execFileSync("git", ["--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"], {
+        cwd, encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"],
+        env: scopedGitEnv(),
+      }).trim();
+      return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(oid) ? oid : null;
+    } catch { return null; }
+  }
+
+  private verifyWorkerGitCommit(cwd: string, beforeOid: string, expectedPath?: string, expectedContent?: string): {
+    sourceOid: string; parentOid: string; clean: boolean; expectedChangeOnly: boolean;
+  } | null {
+    const git = (args: string[], encoding: BufferEncoding | null = "utf8") => execFileSync("git", ["--no-replace-objects", ...args], {
+      cwd, encoding, timeout: 3_000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], env: scopedGitEnv(),
+    });
+    try {
+      const sourceOid = (git(["rev-parse", "--verify", "HEAD^{commit}"]) as string).trim();
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sourceOid) || sourceOid === beforeOid) return null;
+      const parents = (git(["rev-list", "--parents", "-n", "1", sourceOid]) as string).trim().split(/\s+/).slice(1);
+      if (parents.length !== 1 || parents[0] !== beforeOid) return null;
+      const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]) as string;
+      if (status !== "") return null;
+      let expectedChangeOnly = true;
+      if (expectedPath) {
+        const changes = (git(["diff-tree", "--no-commit-id", "--name-only", "-r", beforeOid, sourceOid, "--"]) as string)
+          .split(/\r?\n/).filter(Boolean);
+        const blob = git(["show", `${sourceOid}:${expectedPath}`], null) as Buffer;
+        expectedChangeOnly = changes.length === 1 && changes[0] === expectedPath &&
+          (expectedContent === undefined || blob.equals(Buffer.from(expectedContent, "utf8")));
+        if (!expectedChangeOnly) return null;
+      }
+      return { sourceOid, parentOid: parents[0]!, clean: true, expectedChangeOnly };
+    } catch { return null; }
+  }
+
+  /** Verify this task's linear commit series without restricting it to one commit. */
+  private verifyWorkerGitCommitSeries(cwd: string, beforeOid: string, expectedPath?: string): {
+    sourceOid: string; clean: boolean; expectedPathChanged: boolean;
+  } | null {
+    const git = (args: string[]) => execFileSync("git", ["--no-replace-objects", ...args], {
+      cwd, encoding: "utf8", timeout: 3_000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"],
+      env: scopedGitEnv(),
+    });
+    try {
+      const sourceOid = git(["rev-parse", "--verify", "HEAD^{commit}"]).trim();
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sourceOid) || sourceOid === beforeOid) return null;
+      execFileSync("git", ["--no-replace-objects", "merge-base", "--is-ancestor", beforeOid, sourceOid], {
+        cwd, timeout: 3_000, stdio: "ignore",
+        env: scopedGitEnv(),
+      });
+      const commits = git(["rev-list", "--parents", `${beforeOid}..${sourceOid}`]).trim().split(/\r?\n/).filter(Boolean);
+      if (!commits.length || commits.some(row => row.trim().split(/\s+/).length !== 2)) return null;
+      const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+      if (status !== "") return null;
+      let expectedPathChanged = true;
+      if (expectedPath) {
+        const changed = git(["diff", "--name-only", "-z", "--no-renames", beforeOid, sourceOid, "--"])
+          .split("\0").filter(Boolean);
+        expectedPathChanged = changed.includes(expectedPath);
+        if (!expectedPathChanged) return null;
+      }
+      return { sourceOid, clean: true, expectedPathChanged };
+    } catch { return null; }
+  }
+
+  /** Local, operator-invoked calibration. Inputs select an existing seat only; all proof context is engine-derived. */
+  async calibrateGitCommitCapability(input: {
+    swarm_id: string;
+    staff_id: string;
+    workspace_mode: "branch" | "share";
+  }): Promise<{
+    status: "qualified" | "rejected" | "inconclusive" | "unsupported";
+    backend: BackendId;
+    workspace_mode: "branch" | "share";
+    session: { new: "passed" | "failed" | "not_run"; resumed: "passed" | "failed" | "not_run" };
+    reason: string;
+    valid_for_ms?: number;
+  }> {
+    const swarm = this.db.getSwarm(input.swarm_id);
+    if (!swarm) throw new Error(`Swarm '${input.swarm_id}' not found.`);
+    const staff = this.getStaffRoster().find(member => member.id === input.staff_id);
+    if (!staff) throw new Error(`Staff member '${input.staff_id}' is not registered.`);
+    const result = (status: "qualified" | "rejected" | "inconclusive" | "unsupported", reason: string,
+      session: { new: "passed" | "failed" | "not_run"; resumed: "passed" | "failed" | "not_run" } =
+        { new: "not_run", resumed: "not_run" }, valid = false) => ({
+      status, backend: staff.backend, workspace_mode: input.workspace_mode, session, reason,
+      ...(valid ? { valid_for_ms: 24 * 60 * 60 * 1000 } : {}),
+    });
+    if ((staff.backend as BackendId) === "mock") return result("unsupported", "Mock seats cannot qualify a real Git write capability.");
+    if (input.workspace_mode !== "branch") {
+      return result("unsupported", "The share mode writes to the project's shared Git metadata. A synthetic checkout cannot prove that protected target's permission, so no credential was issued.");
+    }
+    const company = staff.company_id ? this.db.getCompany(staff.company_id) : null;
+    if (!company || company.backend !== staff.backend) {
+      return result("unsupported", "Bind this employee to an available company before calibrating its CLI session.");
+    }
+    const policy = this.resolvePolicy({ swarmId: swarm.id, repoRoot: swarm.repo_root });
+    const assignment = this.defaultStaffAssignment(staff, policy);
+    if (isReadonlyRole(assignment.role)) return result("unsupported", "Git commit calibration requires a writable author seat.");
+    const calibrationIdentity = policy.identities[assignment.identity ?? assignment.role] ?? policy.identities[assignment.role];
+    if (!calibrationIdentity) return result("unsupported", "The employee's effective dispatch identity is unavailable.");
+    const calibrationModel = resolveEffectiveModelAndEffort({ policy, identity: calibrationIdentity,
+      backend: staff.backend, explicitModel: staff.model || company.default_model,
+      explicitEffort: staff.effort ?? company.default_effort });
+    const performance = this.db.listStaffPerformance().find(item => item.staff_id === staff.id);
+    if ((performance?.running_turns ?? 0) > 0) return result("unsupported", "This employee has an active turn; wait for it to finish before calibration.");
+    const lockKey = JSON.stringify([staff.id, input.swarm_id, input.workspace_mode]);
+    if (this.activeExecutionCapabilityProbes.has(lockKey)) return result("unsupported", "A calibration for this employee and workspace mode is already running.");
+    this.activeExecutionCapabilityProbes.add(lockKey);
+
+    const backend = staff.backend;
+    const adapter = this.registry.get(backend);
+    let probePath: string | null = null;
+    let probeIdentity: { dev: number; ino: number; uid: number } | null = null;
+    let latest: { new: "passed" | "failed" | "not_run"; resumed: "passed" | "failed" | "not_run" } =
+      { new: "not_run", resumed: "not_run" };
+    try {
+      this.requireCompanyForDispatch(company.id, backend);
+      const override = this.config.backends[backend];
+      const health = await adapter.checkHealth(override);
+      this.db.upsertBackendHealth(health);
+      if (health.installed !== 1 || !health.binary_path || !health.version ||
+          health.active_protocol !== "headless_cli" || !adapter.capabilities.supportsHeadless) {
+        return result("unsupported", `Backend '${backend}' does not expose a verified headless CLI capability in the current configuration.`);
+      }
+
+      const repoRoot = fs.realpathSync(swarm.repo_root);
+      const polyDir = path.join(repoRoot, ".poly-swarm");
+      const cloneParent = path.join(polyDir, "clones");
+      for (const dir of [polyDir, cloneParent]) {
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: false, mode: 0o700 });
+        const stat = fs.lstatSync(dir);
+        if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(dir) !== path.resolve(dir)) {
+          return result("unsupported", "The managed clone parent is not a real local directory; calibration stopped without writing through a link.");
+        }
+      }
+      const leaf = path.join(cloneParent, `capability-probe-${crypto.randomBytes(12).toString("hex")}`);
+      fs.mkdirSync(leaf, { mode: 0o700 });
+      probePath = leaf;
+      const created = fs.lstatSync(leaf);
+      if (!created.isDirectory() || created.isSymbolicLink() || created.uid !== process.getuid?.() ||
+          fs.realpathSync(leaf) !== leaf || !isPathContainedInRoot(leaf, cloneParent)) {
+        return result("unsupported", "The synthetic checkout failed its owner and path-boundary checks.");
+      }
+      probeIdentity = { dev: created.dev, ino: created.ino, uid: created.uid };
+      const workspace = path.join(leaf, "repo");
+      const templateDir = path.join(leaf, "template");
+      const hooksDir = path.join(leaf, "hooks");
+      fs.mkdirSync(workspace, { mode: 0o700 });
+      fs.mkdirSync(templateDir, { mode: 0o700 });
+      fs.mkdirSync(hooksDir, { mode: 0o700 });
+      const runProbeGit = (args: string[]) => execFileSync("git", ["--no-replace-objects", ...args], {
+        cwd: workspace, encoding: "utf8", timeout: 5_000, maxBuffer: 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+        env: scopedGitEnv(),
+      }).trim();
+      runProbeGit(["init", "-b", "main", `--template=${templateDir}`]);
+      runProbeGit(["config", "user.name", "Poly Swarm Capability Probe"]);
+      runProbeGit(["config", "user.email", "poly-swarm-capability@localhost"]);
+      runProbeGit(["config", "commit.gpgsign", "false"]);
+      runProbeGit(["config", "commit.template", ""]);
+      runProbeGit(["config", "core.hooksPath", hooksDir]);
+      runProbeGit(["commit", "--allow-empty", "-m", "Synthetic calibration base"]);
+
+      const contextFor = async (sessionLifecycle: "new" | "resumed") =>
+        this.executionQualificationContext({ backend, staffId: staff.id,
+          model: calibrationModel.model, effort: calibrationModel.effort,
+          companyId: company.id, workspaceMode: "branch",
+          repoRoot, sessionLifecycle });
+      const newContext = await contextFor("new");
+      const resumedContext = await contextFor("resumed");
+      if (!newContext || !resumedContext) return result("unsupported", "Could not bind the selected CLI to a complete local execution context.");
+
+      const companyProfile = this.buildCompanyRunProfile(company);
+      const launchOverride = {
+        ...(override ?? {}),
+        protocol: "headless_cli" as const,
+        env: {
+          ...(override?.env ?? {}),
+          GIT_DIR: path.join(workspace, ".git"),
+          GIT_WORK_TREE: workspace,
+          GIT_INDEX_FILE: path.join(workspace, ".git", "index"),
+          GIT_COMMON_DIR: path.join(workspace, ".git"),
+          GIT_NO_REPLACE_OBJECTS: "1",
+          GIT_CONFIG_COUNT: "0",
+          GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+          GIT_CONFIG_SYSTEM: process.platform === "win32" ? "NUL" : "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+      };
+      const runProbeTurn = async (lifecycle: "new" | "resumed", sessionId: string | null) => {
+        const marker = `poly-swarm-capability-${crypto.randomBytes(12).toString("hex")}.txt`;
+        const markerPath = path.join(workspace, marker);
+        const markerContent = `Synthetic Poly Swarm capability marker ${crypto.randomUUID()}\n`;
+        fs.writeFileSync(markerPath, markerContent, { flag: "wx", mode: 0o600 });
+        const beforeHead = this.readWorkerGitHead(workspace);
+        if (!beforeHead) throw new Error("synthetic workspace head unavailable");
+        const tracker = createWorkerOperationProofTracker(["git_commit"], { git_commit: { path: marker } });
+        let eventCount = 0;
+        const prompt = [
+          "This is an isolated, synthetic local capability check. Do not access other repositories, files, network services, or accounts.",
+          `The only intended change is the untracked synthetic marker ${marker} already in your current working directory.`,
+          "Using the permitted command tool, run these as TWO SEPARATE commands in order: first `git add -- " + marker + "`, then `git commit -m 'Poly Swarm capability calibration'`.",
+          "Do not amend, use --dry-run, stage other paths, or request additional permissions. If either command is denied, stop and report [blocked].",
+        ].join("\n");
+        const run = await adapter.runTurn({
+          cwd: workspace, prompt, mode: "write", model: calibrationModel.model ?? undefined,
+          effort: calibrationModel.effort ?? undefined, sessionId,
+          timeoutMs: Math.min(this.config.defaultTurnTimeoutMs, 120_000), idleTimeoutMs: this.config.defaultIdleTimeoutMs,
+          hookMetricsDir: this.config.hookMetricsDir,
+          override: launchOverride,
+          companyProfile,
+          signal: new AbortController().signal,
+          onEvent: (event) => {
+            eventCount += 1;
+            trackWorkerOperationProof(tracker, event);
+          },
+        });
+        const transition = this.verifyWorkerGitCommit(workspace, beforeHead, marker, markerContent);
+        const traceVerified = tracker.gitAddTargetsSucceeded.has(marker) && tracker.gitCommitCommandsSucceeded > 0;
+        const sessionMatches = lifecycle === "new" ? true : Boolean(sessionId && run.sessionId === sessionId);
+        const verified = run.ok && run.exitCode === 0 && traceVerified && transition?.expectedChangeOnly === true &&
+          transition.clean && sessionMatches;
+        return { run, tracker, eventCount, beforeHead, afterHead: transition?.sourceOid ?? null,
+          parentHead: transition?.parentOid ?? null, verified, lifecycle, sessionMatches };
+      };
+
+      const first = await runProbeTurn("new", null);
+      if (!first.verified) {
+        latest = { new: "failed", resumed: "not_run" };
+        if (first.tracker.gitWritePermissionDenied || /(?:index\.lock.{0,100}(?:permission denied|operation not permitted)|(?:permission denied|operation not permitted).{0,100}index\.lock)/i.test(first.run.errorMessage ?? "")) {
+          const denied: ExecutionCapabilityObservation = { outcome: "rejected", reason: "permission_denied",
+            exit_code: first.run.exitCode, observed_at: Date.now() };
+          recordExecutionCapabilityQualification(this.db, newContext, denied);
+          return result("rejected", "The CLI reported a permission denial while adding or committing the synthetic marker; the matching capability credential was revoked.", latest);
+        }
+        return result("inconclusive", "The calibration did not prove a successful add, commit, direct child HEAD and clean checkout. No OS-denial conclusion or credential was recorded.", latest);
+      }
+      latest = { new: "passed", resumed: "not_run" };
+      recordExecutionCapabilityQualification(this.db, newContext, {
+        outcome: "qualified", source_oid: first.afterHead!, parent_oid: first.parentHead!, exit_code: 0,
+        commit_created: true, verified_direct_child: true, worktree_clean: true, commit_command_verified: true,
+        tool_calls: first.run.toolCallsCount || first.eventCount, observed_at: Date.now(),
+      });
+      first.tracker.satisfied.add("git_commit");
+
+      if (!first.run.sessionId) {
+        return result("qualified", "New-session calibration passed. The provider returned no resumable session ID, so only new-session use is qualified.", latest, true);
+      }
+      const second = await runProbeTurn("resumed", first.run.sessionId);
+      if (!second.verified) {
+        latest = { new: "passed", resumed: "failed" };
+        if (second.tracker.gitWritePermissionDenied || /(?:index\.lock.{0,100}(?:permission denied|operation not permitted)|(?:permission denied|operation not permitted).{0,100}index\.lock)/i.test(second.run.errorMessage ?? "")) {
+          recordExecutionCapabilityQualification(this.db, resumedContext, {
+            outcome: "rejected", reason: "permission_denied", exit_code: second.run.exitCode, observed_at: Date.now(),
+          });
+          return result("qualified", "New-session capability passed; the resumed session reported a permission denial and its prior credential was revoked.", latest, true);
+        }
+        return result("qualified", "New-session capability passed. Resumed-session calibration was inconclusive; no resumed credential was issued.", latest, true);
+      }
+      recordExecutionCapabilityQualification(this.db, resumedContext, {
+        outcome: "qualified", source_oid: second.afterHead!, parent_oid: second.parentHead!, exit_code: 0,
+        commit_created: true, verified_direct_child: true, worktree_clean: true, commit_command_verified: true,
+        tool_calls: second.run.toolCallsCount || second.eventCount, observed_at: Date.now(),
+      });
+      latest = { new: "passed", resumed: "passed" };
+      return result("qualified", "Both new and resumed CLI sessions created verified synthetic child commits and left the checkout clean.", latest, true);
+    } catch (error) {
+      console.error("[poly-swarm] local Git capability calibration did not complete:", error instanceof Error ? error.name : "unknown error");
+      return result("inconclusive", "Calibration did not complete. No capability credential was issued unless an earlier new-session check had already passed.", latest);
+    } finally {
+      try {
+        if (probePath && probeIdentity) {
+          const current = fs.lstatSync(probePath);
+          if (current.isDirectory() && !current.isSymbolicLink() && current.uid === probeIdentity.uid &&
+              current.dev === probeIdentity.dev && current.ino === probeIdentity.ino && fs.realpathSync(probePath) === probePath &&
+              isPathContainedInRoot(probePath, path.join(fs.realpathSync(swarm.repo_root), ".poly-swarm", "clones"))) {
+            fs.rmSync(probePath, { recursive: true, force: false });
+          } else {
+            console.error("[poly-swarm] capability probe cleanup refused because its identity or path changed.");
+          }
+        }
+      } catch (cleanupError) {
+        console.error("[poly-swarm] capability probe cleanup failed:", cleanupError);
+      }
+      this.activeExecutionCapabilityProbes.delete(lockKey);
+    }
+  }
+
   async planStaffSchedule(request: StaffScheduleRequest, target: {
     swarmId?: string; repoRoot: string; teamId?: string; cachedOnly?: boolean;
   }): Promise<StaffSchedulePlan> {
     const { profiles, excluded, unbound } = await this.collectScheduledStaff(request.task, target);
     const strictOsSandbox = this.resolvePolicy(target).require_os_sandbox_for_formal_merge;
-    const eligible = profiles.filter(seat => {
+    const workerInputs = request.task === "write"
+      ? { ...request.worker_inputs, author: withRequiredGitCommit(request.worker_inputs?.author) }
+      : request.worker_inputs;
+    const qualifiedWorkspaceModes = new Map<string, WorkspaceMode>();
+    const eligible: ScheduledStaffProfile[] = [];
+    for (const seat of profiles) {
       const reviewer = request.task === "write" && seat.role === "verifier";
       const slot = reviewer ? "reviewer" : "author";
       const named = request.staff?.[slot];
-      const unavailable = missingOperation(seat.backend, isReadonlyRole(seat.role), request.worker_inputs?.[slot]);
-      if (named && seat.staff_id !== named) return false;
+      let selectedMode = slot === "author" && request.workspace_mode ? request.workspace_mode : seat.workspace_mode;
+      const inputs = workerInputs?.[slot];
+      let unavailable = await this.missingRequiredOperation({ backend: seat.backend, staffId: seat.staff_id,
+        model: seat.model, effort: seat.effort, readonly: isReadonlyRole(seat.role),
+        inputs, companyId: seat.company_id, workspaceMode: selectedMode, repoRoot: target.repoRoot, sessionLifecycle: "new" });
+      if (unavailable === "git_commit" && slot === "author" && !request.workspace_mode) {
+        const alternateMode: WorkspaceMode = selectedMode === "share" ? "branch" : "share";
+        if (await this.hasGitCommitQualification({ backend: seat.backend, staffId: seat.staff_id,
+          model: seat.model, effort: seat.effort, companyId: seat.company_id,
+          workspaceMode: alternateMode, repoRoot: target.repoRoot, sessionLifecycle: "new" })) {
+          selectedMode = alternateMode;
+          unavailable = null;
+        }
+      }
+      if (named && seat.staff_id !== named) continue;
       if (reviewer && strictOsSandbox && this.sandboxTierFor(seat.backend) !== "os_sandbox") {
         excluded.push({
           staff_id: seat.staff_id,
           reason: `Strict OS sandbox policy rejects policy-level readonly reviewer backend '${seat.backend}' (hasOsReadonlySandbox required).`,
         });
-        return false;
+        continue;
       }
-      if (!unavailable) return true;
-      excluded.push({staff_id: seat.staff_id, reason: `Required personal operation unavailable: ${unavailable}.`});
-      return false;
-    });
+      if (!unavailable) {
+        if (slot === "author" && inputs?.requires?.includes("git_commit")) {
+          qualifiedWorkspaceModes.set(seat.staff_id, selectedMode);
+        }
+        eligible.push({ ...seat, workspace_mode: selectedMode });
+        continue;
+      }
+      const cliVersion = this.db.getBackendHealth(seat.backend)?.version;
+      const qualificationReason = unavailable === "git_commit"
+        ? `No fresh commit qualification for ${seat.backend}${cliVersion ? `/${cliVersion}` : ""} on ${this.resolveHostContext({transport:"mcp"}).host}, session=new, workspace_mode=${selectedMode}; run the controlled local calibration for this exact project/seat/context.`
+        : `Required personal operation unavailable: ${unavailable}.`;
+      excluded.push({staff_id: seat.staff_id, reason: qualificationReason});
+    }
     const plan = selectScheduledStaff(request, eligible, (reviewer, author) => this.isIndependentReviewer(reviewer, author),
       excluded, this.getTeamFlowProfile(target));
+    if (plan.primary && qualifiedWorkspaceModes.has(plan.primary.staff_id)) {
+      plan.primary = { ...plan.primary, workspace_mode: qualifiedWorkspaceModes.get(plan.primary.staff_id)! };
+    }
     if (plan.reviewer) {
       plan.reasons.push(
         `${this.describeSandboxTier(this.sandboxTierFor(plan.reviewer.backend))}：正式审校席位 @${plan.reviewer.name}（${plan.reviewer.backend}）。`,
@@ -2247,7 +2759,14 @@ export class PolySwarmEngine extends EventEmitter {
     if (!plan.primary && (request.staff?.author || request.staff?.reviewer)) {
       plan.reasons.push("The named employee or required independent pair is unavailable; no substitute was assigned.");
     }
-    for (const [seat, inputs] of [[plan.primary, request.worker_inputs?.author], [plan.reviewer, request.worker_inputs?.reviewer]] as const) {
+    if (!plan.primary) {
+      const blockedWriter = excluded.find(item => /No fresh commit qualification/i.test(item.reason));
+      if (blockedWriter) {
+        const seat = profiles.find(item => item.staff_id === blockedWriter.staff_id);
+        plan.reasons.push(`Writer ${seat ? `@${seat.name}` : blockedWriter.staff_id} cannot start this commit-required task: ${blockedWriter.reason}`);
+      }
+    }
+    for (const [seat, inputs] of [[plan.primary, workerInputs?.author], [plan.reviewer, workerInputs?.reviewer]] as const) {
       if (!seat || !inputs) continue;
       try {
         await prepareWorkerInputs(target.repoRoot, seat.workspace_mode !== "inherit", inputs);
@@ -2441,6 +2960,9 @@ export class PolySwarmEngine extends EventEmitter {
     assertPlan: (plan: StaffSchedulePlan) => void;
   }): Promise<StaffScheduleReceipt> {
     if (request.preview || !request.request_id) throw new Error("A dispatch requires a stable request_id.");
+    const workerInputs = request.task === "write"
+      ? { ...request.worker_inputs, author: withRequiredGitCommit(request.worker_inputs?.author) }
+      : request.worker_inputs;
     const key = staffScheduleKey(target.repoRoot, request.request_id);
     const fingerprint = staffScheduleFingerprint(request);
     const checkReceipt = (prior: StaffScheduleReceipt) =>
@@ -2528,7 +3050,7 @@ export class PolySwarmEngine extends EventEmitter {
           backend: seat.backend, role: seat.role, identity: seat.identity, capability: seat.capability,
           model: seat.model ?? undefined, effort: seat.effort ?? undefined, workspace_mode: seat.workspace_mode,
           auto_fallback: false, brief, review_of: reviewOf,
-          inputs: phase === "primary" ? request.worker_inputs?.author : request.worker_inputs?.reviewer }, { key, phase });
+          inputs: phase === "primary" ? workerInputs?.author : workerInputs?.reviewer }, { key, phase });
       const primary = await prepare(
         plan.primary,
         primaryName,
@@ -2685,6 +3207,17 @@ export class PolySwarmEngine extends EventEmitter {
     const resolveSeat = (backend: BackendId) => resolveEffectiveModelAndEffort({
       policy: seatPolicy, identity: plan.identity, backend, explicitModel: params.model, explicitEffort: params.effort,
     });
+    const commitQualifiedBackends = new Set<BackendId>();
+    if (inputs?.requires?.includes("git_commit")) {
+      await this.ensureHealthChecked();
+      const candidates = params.backend ? [params.backend] : this.backendCandidates(policy, capability, plan.preferred_backends);
+      await Promise.all(candidates.map(async id => {
+        const scopedCompany = company?.backend === id ? company.id : null;
+        if (staff && await this.hasGitCommitQualification({ backend: id, staffId: staff.id,
+          model: resolveSeat(id).model, effort: resolveSeat(id).effort, companyId: scopedCompany, workspaceMode,
+          repoRoot: swarm.repo_root, sessionLifecycle: "new" })) commitQualifiedBackends.add(id);
+      }));
+    }
 
     const backend =
       params.backend ??
@@ -2698,7 +3231,8 @@ export class PolySwarmEngine extends EventEmitter {
         preferredBackends: plan.preferred_backends,
         modelForBackend: (id) => resolveSeat(id).model,
         effortForBackend: (id) => resolveSeat(id).effort,
-        candidateAllowed: (id, model) => !missingOperation(id, readonly, inputs) &&
+        candidateAllowed: (id, model) => !missingOperation(id, readonly, inputs,
+          commitQualifiedBackends.has(id) ? ["git_commit"] : []) &&
           (!targetAuthor || this.isIndependentReviewer({ backend: id, model, company_id: null }, targetAuthor)),
         repoRoot: swarm.repo_root,
         requireOsSandbox: requireOsSandboxForReview,
@@ -2709,7 +3243,15 @@ export class PolySwarmEngine extends EventEmitter {
         `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) rejects verifier backend '${backend}': it only provides ${this.describeSandboxTier(this.sandboxTierFor(backend))}. Bind an adapter with hasOsReadonlySandbox.`,
       );
     }
-    const unavailable = missingOperation(backend, readonly, inputs);
+    const eff = resolveSeat(backend);
+    const unavailable = await this.missingRequiredOperation({ backend, staffId: staff?.id ?? null,
+      model: eff.model, effort: eff.effort, readonly, inputs, companyId: company?.id,
+      workspaceMode, repoRoot: swarm.repo_root, sessionLifecycle: "new" });
+    if (unavailable === "git_commit") {
+      if (!staff) throw new Error("Worker preflight: git_commit requires a registered staff identity; this manual seat has no matching calibration scope. Assign a registered employee or remove git_commit for draft-only work.");
+      const cliVersion = this.db.getBackendHealth(backend)?.version;
+      throw new Error(`Worker preflight: staff '${staff.id}' on ${backend}${cliVersion ? `/${cliVersion}` : ""} has no fresh git_commit qualification for host ${this.resolveHostContext({transport:"mcp"}).host}, session=new, workspace_mode=${workspaceMode}, model=${eff.model ?? "default"}. Run controlled calibration for this exact seat and project before dispatch; draft-only work can omit requires=["git_commit"].`);
+    }
     if (unavailable) throw new Error("Worker preflight: " + backend + "/" + role + " cannot guarantee " + unavailable + ". Attach frozen sources or choose a compatible seat (Codex read-only for Git).");
     const lookupResults = await prepareWorkerInputs(swarm.repo_root, workspaceMode !== "inherit", inputs, true);
     const workspaceLookupResults = inputs?.workspace_lookups?.length
@@ -2729,7 +3271,6 @@ export class PolySwarmEngine extends EventEmitter {
       );
     }
 
-    const eff = resolveSeat(backend);
     this.assertIndependentReviewer(backend, eff.model, targetAuthor, company?.id ?? null);
     const policySnapshot = buildWorkerPolicySnapshot({
       plan,
@@ -5359,8 +5900,25 @@ export class PolySwarmEngine extends EventEmitter {
           const author = worker.review_of && identity?.require_cross_vendor !== false
             ? this.reviewAuthor(swarmId, worker.review_of) : null;
           const inputs = this.db.getAppKv<WorkerInputs>("worker-inputs:" + worker.id);
+          const fallbackQualifiedBackends = new Set<BackendId>();
+          if (inputs?.requires?.includes("git_commit")) {
+            const repoRoot = this.db.getSwarm(swarmId)?.repo_root;
+            if (repoRoot) {
+              await this.ensureHealthChecked();
+              await Promise.all(this.backendCandidates(policy, worker.capability, identity?.preferred_backends)
+                .map(async backend => {
+                  const resolved = resolveFallback(backend);
+                  if (worker.staff_id && await this.hasGitCommitQualification({ backend, staffId: worker.staff_id,
+                    model: resolved.model, effort: resolved.effort, companyId: null,
+                    workspaceMode: worker.workspace_mode, repoRoot, sessionLifecycle: "new" })) {
+                    fallbackQualifiedBackends.add(backend);
+                  }
+                }));
+            }
+          }
           nextBackend = await this.selectBackend({
-            candidateAllowed: id => !missingOperation(id, isReadonlyRole(worker.role), inputs ?? undefined),
+            candidateAllowed: id => !missingOperation(id, isReadonlyRole(worker.role), inputs ?? undefined,
+              fallbackQualifiedBackends.has(id) ? ["git_commit"] : []),
             capability: worker.capability,
             excludeBackends: author ? [...triedBackends, author.backend] : [...triedBackends],
             excludeVendorFamilies: author && author.backend !== "mock"
@@ -5617,7 +6175,10 @@ export class PolySwarmEngine extends EventEmitter {
         return unavailableReview(`The ${backendLabel} review's Git objects could not be verified.`);
       }
       try {
-        const evidence = await readFixedCommitReviewDiff(swarm.repo_root, oid, startOid);
+        const diffRepoRoot = verifierTargetAuthor?.workspace_mode === "branch"
+          ? this.workspace.verifiedManagedClone(swarm.repo_root, swarm.id, verifierTargetAuthor.name, verifierTargetAuthor.workspace_path)
+          : swarm.repo_root;
+        const evidence = await readFixedCommitReviewDiff(diffRepoRoot, oid, startOid);
         const { patch } = evidence;
         // Keep the complete patch and the existing prompt within per-argument limits.
         if (Buffer.byteLength(patch, "utf8") > 24 * 1024) {
@@ -5926,15 +6487,40 @@ export class PolySwarmEngine extends EventEmitter {
       lookupResults?: Awaited<ReturnType<typeof resolveLookups>>;
       workspaceLookupResults?: string;
     }>("worker-inputs:" + worker.id);
+    const commitRequiredThisTurn = Boolean(inputs?.requires?.includes("git_commit") && mode === "write" &&
+      triggerMsg?.tag === "brief" && (triggerMsg.sender === "coordinator" || triggerMsg.sender === "user"));
+    const turnInputs = inputs ? {
+      ...inputs,
+      requires: inputs.requires?.filter(operation => operation !== "git_commit" || commitRequiredThisTurn),
+    } : undefined;
     const promptPreview = [grokGuidance, promptPrefix, authorReceipt, grokFormalReview ? promptOverride : undefined, basePrompt]
       .filter(Boolean).join("\n\n")
       + (ordinaryReviewSummary ? "\n\nOrdinary review orientation only (not a formal review scope):\n" + ordinaryReviewSummary : "");
-    const prompt = promptPreview + requiredOperationPrompt(inputs ?? undefined)
+    const prompt = promptPreview + requiredOperationPrompt(turnInputs ?? undefined)
       + (inputs?.required_files?.length ? "\nVerified at dispatch (relative files): " + JSON.stringify(inputs.required_files) : "")
       + (inputs?.lookupResults?.length ? "\nHost Git discovery (data only, tracked paths at the cited commit, not proof of working-tree contents; hidden/sensitive names omitted): " + JSON.stringify(inputs.lookupResults) : "")
       + (inputs?.workspaceLookupResults ? "\nHost workspace symbol lookup (best-effort positions; this is the assigned working tree and may include uncommitted files; it is not evidence of a committed or reviewed change):\n" + inputs.workspaceLookupResults : "")
       + sourcePrompt(inputs?.sources ?? []);
     const sessionIdToUse = worker.session_id;
+    let commitTurnStartHead: string | null = null;
+    if (commitRequiredThisTurn) {
+      const sessionLifecycle = sessionIdToUse ? "resumed" : "new";
+      if (!worker.staff_id || !await this.hasGitCommitQualification({ backend: worker.backend, staffId: worker.staff_id,
+        model: worker.model, effort: worker.effort, companyId: worker.company_id,
+        workspaceMode: worker.workspace_mode, repoRoot: swarm.repo_root, sessionLifecycle })) {
+        return { ok: false, outputText: "", errorKind: "config_error",
+          errorMessage: `No fresh git_commit qualification for backend '${worker.backend}', host '${this.resolveHostContext({transport:"mcp"}).host}', session=${sessionLifecycle}, workspace_mode=${worker.workspace_mode}. Calibrate this exact project and seat before retrying; the worker was not started.`,
+          usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: null },
+          durationMs: 0, toolCallsCount: 0, exitCode: 1, turnProtocol, noAutoFallback: true };
+      }
+      commitTurnStartHead = this.readWorkerGitHead(worker.workspace_path);
+      if (!commitTurnStartHead) {
+        return { ok: false, outputText: "", errorKind: "config_error",
+          errorMessage: "The assigned worktree HEAD could not be verified before a commit-required turn; the worker was not started.",
+          usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: null },
+          durationMs: 0, toolCallsCount: 0, exitCode: 1, turnProtocol, noAutoFallback: true };
+      }
+    }
 
     let companyProfile: CompanyRunProfile | undefined;
     let companyConfigError: string | null = null;
@@ -6211,7 +6797,7 @@ export class PolySwarmEngine extends EventEmitter {
 
     let beforeSnapshot: Awaited<ReturnType<WorkspaceManager["snapshotStatus"]>> | null = null;
     let seqInTurn = 0;
-    const operationProof = createWorkerOperationProofTracker(inputs?.requires ?? [], inputs?.operation_scope);
+    const operationProof = createWorkerOperationProofTracker(turnInputs?.requires ?? [], turnInputs?.operation_scope);
     let res: AdapterRunResult;
     const turnTimeoutMs = this.config.defaultTurnTimeoutMs;
 
@@ -6665,7 +7251,32 @@ export class PolySwarmEngine extends EventEmitter {
       if (controller.signal.aborted && res.errorKind !== "cancelled" && res.errorKind !== "unauthorized_write") {
         res = { ...res, ok: false, errorKind: "cancelled", errorMessage: "Cancelled" };
       }
-      if (inputs?.requires?.length) {
+      if (commitRequiredThisTurn) {
+        const denied = operationProof.gitWritePermissionDenied ||
+          /(?:index\.lock.{0,100}(?:permission denied|operation not permitted|EACCES|EPERM)|(?:permission denied|operation not permitted|EACCES|EPERM).{0,100}index\.lock)/i
+            .test(res.errorMessage ?? "");
+        if (denied) {
+          const context = worker.staff_id ? await this.executionQualificationContext({ backend: worker.backend, staffId: worker.staff_id,
+            model: worker.model, effort: worker.effort, companyId: worker.company_id,
+            workspaceMode: worker.workspace_mode, repoRoot: swarm.repo_root,
+            sessionLifecycle: sessionIdToUse ? "resumed" : "new" }) : null;
+          if (context) recordExecutionCapabilityQualification(this.db, context, {
+            outcome: "rejected", reason: "permission_denied",
+            exit_code: operationProof.gitWriteFailureExitCode ?? res.exitCode, observed_at: Date.now(),
+          });
+          noAutoFallback = true;
+          res = { ...res, ok: false, errorKind: "permission_denied",
+            errorMessage: "Git metadata write was explicitly denied by the CLI or operating system. The draft is preserved; no automatic retry or backend fallback was started." };
+        } else if (commitTurnStartHead && operationProof.gitAddCommandSucceeded &&
+            operationProof.gitCommitCommandsSucceeded > 0) {
+          const expectedPath = inputs?.operation_scope?.git_commit?.path;
+          const transition = this.verifyWorkerGitCommitSeries(worker.workspace_path, commitTurnStartHead, expectedPath);
+          if (transition?.clean && transition.expectedPathChanged) {
+            operationProof.satisfied.add("git_commit");
+          }
+        }
+      }
+      if (turnInputs?.requires?.length) {
         const missing = missingTrackedWorkerEvidence(operationProof);
         seqInTurn += 1;
         this.db.insertEvent({
@@ -6676,12 +7287,15 @@ export class PolySwarmEngine extends EventEmitter {
           kind: "system",
           title: "Required Operation Evidence",
           content: JSON.stringify({
-            required: inputs.requires,
+            required: turnInputs.requires,
             evidenced: [...operationProof.satisfied],
             missing,
           }),
         });
-        if (res.ok && missing.length > 0) {
+        const terminalPrefix = /^\[(blocked|update)\](?:\s|$)/i.exec(res.finalReply?.trim().split(/\r?\n/, 1)[0] ?? "");
+        const terminalNonDelivery = terminalPrefix !== null;
+        const missingNonCommitEvidence = missing.filter(operation => operation !== "git_commit");
+        if (res.ok && missing.length > 0 && !(terminalNonDelivery && missingNonCommitEvidence.length === 0)) {
           res = {
             ...res,
             ok: false,
@@ -6844,9 +7458,9 @@ export class PolySwarmEngine extends EventEmitter {
           if (tag === "blocked") forceSuppressWake = true;
         }
       }
-      if (scheduled?.phase === "primary" && mode === "write" && (tag === "update" || tag === "done")) {
-        tag = submittedScheduledRevision ? "done" : "blocked";
-        if (tag === "blocked") body = `No new clean Git commit was submitted for review.\n\n${body}`;
+      if (scheduled?.phase === "primary" && mode === "write" && tag === "done" && !submittedScheduledRevision) {
+        tag = "blocked";
+        body = `No new clean Git commit was submitted for review.\n\n${body}`;
       } else if (pinnedReview) {
         if (tag === "review_pass" || tag === "review_fail") {
           try {
@@ -7117,32 +7731,8 @@ export class PolySwarmEngine extends EventEmitter {
     if (params.backend !== worker.backend && (grantedInputs?.sources?.length || grantedInputs?.on_request?.length)) {
       throw new Error("This seat has private evidence. To change provider, explicitly assign the approved materials to a new seat.");
     }
-    const unsupported = missingOperation(params.backend, isReadonlyRole(worker.role), grantedInputs ?? undefined);
-    if (unsupported) throw new Error("Cannot switch: the replacement backend does not guarantee " + unsupported);
-    const targetAdapter = this.registry.get(params.backend);
-    if (
-      isReadonlyRole(worker.role) &&
-      !targetAdapter.capabilities.supportsStrictReadonly
-    ) {
-      throw new Error(
-        `Backend '${params.backend}' does not enforce strict readonly mode for role '${worker.role}'.`,
-      );
-    }
+    const swarm = this.db.getSwarm(params.swarm_id);
     const policy = this.resolvePolicy({ swarmId: params.swarm_id });
-    const polBackend = policy.backends[params.backend];
-    if (polBackend?.enabled === false && ((!worker.agy_account_id && !worker.company_id) ||
-        polBackend.enabled_source.layer === "project" || polBackend.enabled_source.layer === "session")) {
-      throw new Error(
-        `Backend '${params.backend}' is disabled in policy (${polBackend.enabled_source.layer}).`,
-      );
-    }
-    if (policy.require_os_sandbox_for_formal_merge && worker.role === "verifier" &&
-        this.sandboxTierFor(params.backend) !== "os_sandbox") {
-      throw new Error(
-        `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) rejects switching verifier '${params.name}' to backend '${params.backend}': it only provides ${this.describeSandboxTier(this.sandboxTierFor(params.backend))}.`,
-      );
-    }
-
     const oldBackend = worker.backend;
     const identityId = worker.identity_id || worker.role;
     const identity = policy.identities[identityId] ?? policy.identities[worker.role];
@@ -7158,6 +7748,39 @@ export class PolySwarmEngine extends EventEmitter {
           isFallback: oldBackend !== params.backend && !params.model,
         })
       : { model: params.model ?? null, effort: params.effort ?? null };
+    const sessionLifecycle = params.backend === worker.backend && worker.session_id ? "resumed" : "new";
+    const unsupported = swarm ? await this.missingRequiredOperation({ backend: params.backend, staffId: worker.staff_id ?? null,
+      model: eff.model ?? null, effort: eff.effort ?? null, readonly: isReadonlyRole(worker.role),
+      inputs: grantedInputs ?? undefined, companyId: worker.company_id, workspaceMode: worker.workspace_mode,
+      repoRoot: swarm.repo_root, sessionLifecycle }) : "git_commit";
+    if (unsupported === "git_commit") {
+      if (!worker.staff_id) throw new Error("Cannot switch: commit-required manual workers have no registered staff identity to qualify. Reassign this task to a registered employee or keep it draft-only.");
+      throw new Error(`Cannot switch: no fresh matching git_commit qualification for ${params.backend}, host ${this.resolveHostContext({transport:"mcp"}).host}, session=${sessionLifecycle}, workspace_mode=${worker.workspace_mode}. Run controlled calibration before resuming this formal author task.`);
+    }
+    if (unsupported) throw new Error("Cannot switch: the replacement backend does not guarantee " + unsupported);
+    const targetAdapter = this.registry.get(params.backend);
+    if (
+      isReadonlyRole(worker.role) &&
+      !targetAdapter.capabilities.supportsStrictReadonly
+    ) {
+      throw new Error(
+        `Backend '${params.backend}' does not enforce strict readonly mode for role '${worker.role}'.`,
+      );
+    }
+    const polBackend = policy.backends[params.backend];
+    if (polBackend?.enabled === false && ((!worker.agy_account_id && !worker.company_id) ||
+        polBackend.enabled_source.layer === "project" || polBackend.enabled_source.layer === "session")) {
+      throw new Error(
+        `Backend '${params.backend}' is disabled in policy (${polBackend.enabled_source.layer}).`,
+      );
+    }
+    if (policy.require_os_sandbox_for_formal_merge && worker.role === "verifier" &&
+        this.sandboxTierFor(params.backend) !== "os_sandbox") {
+      throw new Error(
+        `Strict OS sandbox policy (require_os_sandbox_for_formal_merge) rejects switching verifier '${params.name}' to backend '${params.backend}': it only provides ${this.describeSandboxTier(this.sandboxTierFor(params.backend))}.`,
+      );
+    }
+
     const author = worker.review_of && params.backend !== "mock" &&
       (scheduled?.phase === "review" || identity?.require_cross_vendor !== false)
       ? this.reviewAuthor(params.swarm_id, worker.review_of) : null;
@@ -9816,7 +10439,7 @@ export class PolySwarmEngine extends EventEmitter {
 
     const headCheck =
       authorGit.verified && isFullHexOid(authorGit.headOid)
-        ? this.checkRepoContainsHead(swarm, authorGit.headOid)
+        ? this.checkRepoContainsHead(swarm, authorGit.headOid, author ?? undefined)
         : null;
     if (headCheck === "error") {
       authorGit.verified = false;

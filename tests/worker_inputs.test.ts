@@ -4,7 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
 import { runGit } from "../src/core/worktree.js";
-import { summarizeCommittedPaths } from "../src/core/worker_inputs.js";
+import { missingOperation, summarizeCommittedPaths, WORKER_INPUTS } from "../src/core/worker_inputs.js";
+
+it("requires verified non-mock write capability for a personally required Git commit", () => {
+  const inputs = WORKER_INPUTS.parse({ requires: ["git_commit"] });
+  assert.equal(missingOperation("codex", false, inputs), "git_commit");
+  assert.equal(missingOperation("codex", false, inputs, ["git_commit"]), null);
+  assert.equal(missingOperation("codex", true, inputs, ["git_commit"]), "git_commit");
+  assert.equal(missingOperation("mock", false, inputs, ["git_commit"]), "git_commit");
+  assert.equal(missingOperation("agy", false, undefined), null);
+});
 
 it("summarizes only bounded safe paths from an immutable commit pair", async () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "poly-review-summary-"));

@@ -14,7 +14,7 @@ const relativeFile = z.string().min(1).max(512).refine(p =>
 export const WORKER_INPUTS = z.strictObject({
   on_request: MATERIAL_GRANTS.optional().describe("Private read-only material grants for this seat, supplied only when requested. A local directory grant is limited to the specified commit; a source grant contains a preselected external excerpt."),
   required_files: z.array(relativeFile).max(24).optional().describe("Files that must exist in the assigned checkout before launch."),
-  requires: z.array(z.enum(["git_read", "workspace_shell", "workspace_write", "directory_list", "text_search"])).max(5).optional()
+  requires: z.array(z.enum(["git_read", "git_commit", "workspace_shell", "workspace_write", "directory_list", "text_search"])).max(6).optional()
     .describe("Operations the employee must personally perform; omit git_read when frozen excerpts suffice."),
   operation_scope: z.strictObject({
     text_search: z.strictObject({
@@ -23,6 +23,9 @@ export const WORKER_INPUTS = z.strictObject({
     }).optional(),
     git_read: z.strictObject({
       commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    }).optional(),
+    git_commit: z.strictObject({
+      path: relativeFile,
     }).optional(),
   }).optional().describe("Optional target constraints for operation proof. Targets only count when the actual successful command/tool parameters include them."),
   lookups: z.array(z.strictObject({
@@ -45,6 +48,9 @@ export const WORKER_INPUTS = z.strictObject({
   if (v.operation_scope?.git_read && !v.requires?.includes("git_read")) {
     ctx.addIssue({ code: "custom", path: ["operation_scope", "git_read"], message: "A git_read scope requires git_read." });
   }
+  if (v.operation_scope?.git_commit && !v.requires?.includes("git_commit")) {
+    ctx.addIssue({ code: "custom", path: ["operation_scope", "git_commit"], message: "A git_commit scope requires git_commit." });
+  }
   if (v.operation_scope?.text_search && !v.requires?.includes("text_search")) {
     ctx.addIssue({ code: "custom", path: ["operation_scope", "text_search"], message: "A text_search scope requires text_search." });
   }
@@ -54,8 +60,15 @@ export const WORKER_INPUTS = z.strictObject({
 }).refine(v => (v.sources ?? []).reduce((n, s) => n + Buffer.byteLength(s.text), 0) <= 24000,
   "Source excerpts exceed 24 KB; narrow the selected ranges");
 export type WorkerInputs = z.infer<typeof WORKER_INPUTS>;
-export function missingOperation(backend: string, readonly: boolean, inputs?: WorkerInputs) {
+export type WorkerRequiredOperation = NonNullable<WorkerInputs["requires"]>[number];
+export function withRequiredGitCommit(inputs?: WorkerInputs): WorkerInputs {
+  const validated = WORKER_INPUTS.parse(inputs ?? {});
+  return { ...validated, requires: [...new Set([...(validated.requires ?? []), "git_commit" as const])] };
+}
+export function missingOperation(backend: string, readonly: boolean, inputs?: WorkerInputs,
+  qualifiedOperations: readonly WorkerRequiredOperation[] = []) {
   for (const op of inputs?.requires ?? []) {
+    if (op === "git_commit" && (backend === "mock" || readonly || !qualifiedOperations.includes(op))) return op;
     if (readonly && (op === "workspace_write" || (backend !== "codex" && backend !== "mock"))) return op;
   }
   return null;

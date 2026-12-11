@@ -1090,12 +1090,13 @@ export function createPolySwarmMcpServer(
     {
       title: "Poly Swarm Control",
       description:
-        "Manage multi-CLI swarms: detect backends, create swarm, add/inspect/switch/merge/kill workers, manage channels, update plan, or finish swarm.",
+        "Manage multi-CLI swarms. Only when the user explicitly requests calibration, calibrate_commit_capability invokes the selected real CLI/model for new and resumed turns and may consume quota. It creates only synthetic files in an isolated workspace and never imports caller-supplied qualification claims.",
       inputSchema: z.object({
         action: z.enum([
           "backends",
           "staff",
           "companies",
+          "calibrate_commit_capability",
           "create",
           "add",
           "status",
@@ -1271,6 +1272,43 @@ export function createPolySwarmMcpServer(
             return okJson(
               `Created swarm '${swarm.title}' (${swarm.id}) at ${swarm.repo_root} (base: ${swarm.base_branch ?? "detached"}).`,
               snap as unknown as Record<string, unknown>,
+            );
+          }
+
+          case "calibrate_commit_capability": {
+            if (!args.swarm_id || !args.staff_id || !args.workspace_mode) {
+              return errJson("calibrate_commit_capability requires 'swarm_id', 'staff_id', and 'workspace_mode'.");
+            }
+            if (args.workspace_mode !== "branch" && args.workspace_mode !== "share") {
+              return errJson("Calibration supports only the isolated branch clone or linked-worktree modes.");
+            }
+            const hostContext = engine.resolveHostContext({ clientName: detectedClientName(), transport: "mcp" });
+            if (hostContext.host === "http" || hostContext.host === "unknown") {
+              return errJson("Calibration requires a recognized local MCP host.");
+            }
+            const hostHints = extractHostSessionHints(extra);
+            if (!hostHints.conversationId) {
+              return errJson("Calibration requires the host-provided conversation binding.");
+            }
+            const boundSwarm = engine.db.getSwarm(args.swarm_id);
+            if (!boundSwarm || boundSwarm.status !== "active" ||
+                engine.db.getSessionBinding(hostHints.conversationId)?.active_swarm_id !== boundSwarm.id) {
+              return errJson("Calibration is limited to the active swarm bound to this conversation.");
+            }
+            if (hostHints.repoRoot) {
+              let sameRoot = false;
+              try { sameRoot = fs.realpathSync(hostHints.repoRoot) === fs.realpathSync(boundSwarm.repo_root); }
+              catch { /* A missing or unreadable workspace is not a verified binding. */ }
+              if (!sameRoot) return errJson("The host workspace does not match this swarm's repository binding.");
+            }
+            const result = await engine.calibrateGitCommitCapability({
+              swarm_id: args.swarm_id,
+              staff_id: args.staff_id,
+              workspace_mode: args.workspace_mode,
+            });
+            return okJson(
+              `Git commit capability calibration: ${result.status}. Only this project, seat, CLI identity, session lifecycle, and workspace layout can use the result.`,
+              result as unknown as Record<string, unknown>,
             );
           }
 

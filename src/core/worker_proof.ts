@@ -1,16 +1,13 @@
 import type { NormalizedEvent } from "./adapters/base.js";
-import type { WorkerInputs } from "./worker_inputs.js";
+import type { WorkerInputs, WorkerRequiredOperation } from "./worker_inputs.js";
 
-export type RequiredWorkerOperation =
-  | "git_read"
-  | "workspace_shell"
-  | "workspace_write"
-  | "directory_list"
-  | "text_search";
+export type RequiredWorkerOperation = WorkerRequiredOperation;
 
 interface PendingOperation {
   operations: Set<RequiredWorkerOperation>;
   title: string;
+  gitCommitCommand: boolean;
+  gitAddTarget: string | null;
 }
 
 export interface WorkerOperationProofTracker {
@@ -20,6 +17,12 @@ export interface WorkerOperationProofTracker {
   pendingByTitle: Map<string, string[]>;
   serial: number;
   operationScope?: WorkerInputs["operation_scope"];
+  gitCommitCommandsSucceeded: number;
+  gitAddCommandSucceeded: boolean;
+  gitAddTargetsSucceeded: Set<string>;
+  gitWritePermissionDenied: boolean;
+  gitWriteCommandFailed: boolean;
+  gitWriteFailureExitCode: number | null;
 }
 
 const MAX_PENDING = 64;
@@ -222,6 +225,56 @@ function operationsForTool(title: string, content: string, scope?: WorkerInputs[
   return result;
 }
 
+/** Exact command identity, used as an input to (not a substitute for) HEAD verification. */
+function isDirectGitCommitCommand(title: string, content: string): boolean {
+  if (title.toLowerCase() !== "command_execution") return false;
+  let parsed = shellSegments(content.trim());
+  if (!parsed || parsed.length !== 1) return false;
+  let words = parsed[0]!.words;
+  const wrapper = words[0]?.split("/").at(-1);
+  if (wrapper && ["sh", "bash", "zsh"].includes(wrapper)) {
+    if (words.length !== 3 || !["-lc", "-c"].includes(words[1]!)) return false;
+    parsed = shellSegments(words[2]!);
+    if (!parsed || parsed.length !== 1) return false;
+    words = parsed[0]!.words;
+  }
+  if (words[0]?.split("/").at(-1) === "rtk") words = words.slice(words[1] === "proxy" ? 2 : 1);
+  let first = 0;
+  while (/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(words[first] ?? "")) {
+    if (/^GIT_(?:DIR|WORK_TREE|INDEX_FILE)=/i.test(words[first]!)) return false;
+    first += 1;
+  }
+  words = words.slice(first);
+  return (words[0]?.split("/").at(-1) ?? "") === "git" && words[1] === "commit";
+}
+
+function gitAddTarget(title: string, content: string, expectedPath?: string): string | null {
+  if (title.toLowerCase() !== "command_execution") return null;
+  const parsed = shellSegments(content.trim());
+  if (!parsed || parsed.length !== 1) return null;
+  let words = parsed[0]!.words;
+  const wrapper = words[0]?.split("/").at(-1);
+  if (wrapper && ["sh", "bash", "zsh"].includes(wrapper)) {
+    if (words.length !== 3 || !["-lc", "-c"].includes(words[1]!)) return null;
+    const inner = shellSegments(words[2]!);
+    if (!inner || inner.length !== 1) return null;
+    words = inner[0]!.words;
+  }
+  if (words[0]?.split("/").at(-1) === "rtk") words = words.slice(words[1] === "proxy" ? 2 : 1);
+  let first = 0;
+  while (/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(words[first] ?? "")) {
+    if (/^GIT_(?:DIR|WORK_TREE|INDEX_FILE)=/i.test(words[first]!)) return null;
+    first += 1;
+  }
+  words = words.slice(first);
+  if ((words[0]?.split("/").at(-1) ?? "") !== "git" || words[1] !== "add") return null;
+  const pathArgs = words.slice(2);
+  if (expectedPath) {
+    return pathArgs.length === 2 && pathArgs[0] === "--" && pathArgs[1] === expectedPath ? expectedPath : null;
+  }
+  return pathArgs.length ? pathArgs.at(-1)! : "*";
+}
+
 export function createWorkerOperationProofTracker(
   required: readonly RequiredWorkerOperation[] = [],
   operationScope?: WorkerInputs["operation_scope"],
@@ -233,6 +286,12 @@ export function createWorkerOperationProofTracker(
     pendingByTitle: new Map(),
     serial: 0,
     operationScope,
+    gitCommitCommandsSucceeded: 0,
+    gitAddCommandSucceeded: false,
+    gitAddTargetsSucceeded: new Set(),
+    gitWritePermissionDenied: false,
+    gitWriteCommandFailed: false,
+    gitWriteFailureExitCode: null,
   };
 }
 
@@ -298,10 +357,12 @@ export function trackWorkerOperationProof(
 
   if (event.kind === "tool_call") {
     const operations = operationsForTool(event.title, event.content, tracker.operationScope);
-    if (operations.size === 0) return;
+    const gitCommitCommand = isDirectGitCommitCommand(event.title, event.content);
+    const gitAddPath = gitAddTarget(event.title, event.content, tracker.operationScope?.git_commit?.path);
+    if (operations.size === 0 && !gitCommitCommand && gitAddPath === null) return;
     tracker.serial += 1;
     const key = callId ?? "call:" + tracker.serial;
-    tracker.pending.set(key, { operations, title });
+    tracker.pending.set(key, { operations, title, gitCommitCommand, gitAddTarget: gitAddPath });
     const keys = tracker.pendingByTitle.get(title) ?? [];
     keys.push(key);
     tracker.pendingByTitle.set(title, keys);
@@ -317,8 +378,35 @@ export function trackWorkerOperationProof(
     const key = choosePendingKey(tracker, title, callId);
     if (!key) return;
     const pending = removePending(tracker, key)!;
-    if (event.kind === "tool_result" && isSuccessfulToolResult(event, pending)) {
-      for (const operation of pending.operations) tracker.satisfied.add(operation);
+    if (event.kind === "tool_result") {
+      const success = isSuccessfulToolResult(event, pending);
+      if (success) {
+        for (const operation of pending.operations) tracker.satisfied.add(operation);
+        if (pending.gitCommitCommand) tracker.gitCommitCommandsSucceeded += 1;
+        if (pending.gitAddTarget !== null) {
+          tracker.gitAddCommandSucceeded = true;
+          tracker.gitAddTargetsSucceeded.add(pending.gitAddTarget);
+        }
+      } else if (pending.gitCommitCommand) {
+        tracker.gitWriteCommandFailed = true;
+        const exitCode = normalizedMeta(event).exitCode ?? normalizedMeta(event).exit_code;
+        tracker.gitWriteFailureExitCode = typeof exitCode === "number" ? exitCode : null;
+        if (/(?:permission denied|operation not permitted|operation not allowed|access is denied|\bEACCES\b|\bEPERM\b)/i.test(event.content)) {
+          tracker.gitWritePermissionDenied = true;
+        }
+      } else if (pending.gitAddTarget !== null) {
+        tracker.gitWriteCommandFailed = true;
+        const exitCode = normalizedMeta(event).exitCode ?? normalizedMeta(event).exit_code;
+        tracker.gitWriteFailureExitCode = typeof exitCode === "number" ? exitCode : null;
+        if (/(?:permission denied|operation not permitted|operation not allowed|access is denied|\bEACCES\b|\bEPERM\b)/i.test(event.content)) {
+          tracker.gitWritePermissionDenied = true;
+        }
+      }
+    } else if (pending.gitCommitCommand || pending.gitAddTarget !== null) {
+      tracker.gitWriteCommandFailed = true;
+      if (/(?:permission denied|operation not permitted|operation not allowed|access is denied|\bEACCES\b|\bEPERM\b)/i.test(event.content)) {
+        tracker.gitWritePermissionDenied = true;
+      }
     }
   }
 }

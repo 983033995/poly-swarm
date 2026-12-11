@@ -29,6 +29,7 @@ export const STAFF_SCHEDULE_SCHEMA = z.strictObject({
   task: z.enum(["read", "write"]),
   strategy: z.enum(["economy", "rigorous", "auto"]).default("auto"),
   risk: z.enum(["low", "normal", "high"]).default("normal"),
+  workspace_mode: z.enum(["share", "branch"]).optional(),
   preview: z.boolean().default(false),
   request_id: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).optional(),
   template: z.literal("reviewed_change").optional(),
@@ -54,6 +55,9 @@ export const STAFF_SCHEDULE_SCHEMA = z.strictObject({
       path: ["acceptance"],
       message: "acceptance requires template='reviewed_change'.",
     });
+  }
+  if (data.workspace_mode !== undefined && data.template !== "reviewed_change") {
+    ctx.addIssue({ code: "custom", path: ["workspace_mode"], message: "workspace_mode requires template='reviewed_change'." });
   }
   if (data.template === "reviewed_change") {
     if (data.task !== "write") {

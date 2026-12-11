@@ -8,6 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
+import type { AdapterRunInput } from "../src/core/adapters/base.js";
+import { createCommitCalibrationExecutor, makeTestCliBinary, qualifyTestAuthorCommit } from "./helpers/commit_qualification.js";
 import { REAL_BACKEND_IDS } from "../src/core/adapters/registry.js";
 import { AgyAccounts } from "../src/core/agy_accounts.js";
 import { loadPolySwarmConfig } from "../src/core/config.js";
@@ -120,6 +122,80 @@ it("routes WorkBuddy workbench tools to its native panel without weakening other
   });
   assert.match(instructionsForMcpHost("workbuddy"), /explicit swarm_id/);
   assert.match(instructionsForMcpHost("codex"), /open_in_codex/);
+});
+
+it("binds commit capability calibration to the local host conversation and forwards only user selectors", async () => {
+  const dataDir = makeTempDir("poly-mcp-calibration-");
+  const repo = makeTempDir("poly-mcp-calibration-repo-");
+  await runGit(repo, ["init", "-b", "main"]);
+  await runGit(repo, ["config", "user.name", "Poly Test"]);
+  await runGit(repo, ["config", "user.email", "poly@example.com"]);
+  fs.writeFileSync(path.join(repo, "README.md"), "synthetic fixture\n", "utf8");
+  await runGit(repo, ["add", "-A"]);
+  await runGit(repo, ["commit", "-m", "init"]);
+  const configPath = path.join(dataDir, "backends.json");
+  fs.writeFileSync(configPath, JSON.stringify({}));
+  const db = new PolySwarmDB(dataDir);
+  const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(configPath), explicitHost: "codex" });
+  const swarm = await engine.createSwarm({
+    title: "Calibration binding test", repo_root: repo, conversation_id: "bound-conversation",
+  });
+  const calls: Array<Record<string, unknown>> = [];
+  (engine as unknown as {
+    calibrateGitCommitCapability: (input: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  }).calibrateGitCommitCapability = async (input) => {
+    calls.push(input);
+    return { status: "inconclusive" };
+  };
+  const server = createPolySwarmMcpServer(engine, undefined, false, { host: "codex" });
+  const tools = (server as unknown as {
+    _registeredTools: Record<string, {
+      handler: (args: Record<string, unknown>, extra: unknown) => Promise<{
+        isError?: boolean; structuredContent?: Record<string, unknown>;
+      }>;
+    }>;
+  })._registeredTools;
+  const call = (conversationId: string | undefined, workspacePath: string | undefined, extraArgs = {}) =>
+    tools.poly_swarm!.handler({
+      action: "calibrate_commit_capability",
+      swarm_id: swarm.id,
+      staff_id: "registered-codex-seat",
+      workspace_mode: "branch",
+      host: "caller-cannot-set-host",
+      proof: { outcome: "qualified", source_oid: "a".repeat(40) },
+      ...extraArgs,
+    }, {
+      _meta: {
+        ...(conversationId ? { conversationId } : {}),
+        ...(workspacePath ? { workspacePath } : {}),
+      },
+    });
+
+  try {
+    const missingHostBinding = await call(undefined, repo);
+    assert.equal(missingHostBinding.isError, true);
+    const wrongConversation = await call("other-conversation", repo);
+    assert.equal(wrongConversation.isError, true);
+    const wrongRepo = await call("bound-conversation", path.join(repo, "nested"));
+    assert.equal(wrongRepo.isError, true);
+    assert.equal(calls.length, 0);
+
+    const valid = await call("bound-conversation", repo, { workspace_mode: "share" });
+    assert.equal(valid.isError, undefined);
+    assert.equal(valid.structuredContent?.status, "inconclusive");
+    assert.deepEqual(calls, [{
+      swarm_id: swarm.id,
+      staff_id: "registered-codex-seat",
+      workspace_mode: "share",
+    }]);
+    await engine.createSwarm({ title: "New active task", repo_root: repo, conversation_id: "bound-conversation" });
+    assert.equal((await call("bound-conversation", repo)).isError, true, "the previous task is no longer the active binding");
+    assert.equal(calls.length, 1);
+  } finally {
+    await server.close();
+    engine.shutdown();
+    db.close();
+  }
 });
 
 it("does not let WorkBuddy implicitly select a task or repository", async () => {
@@ -2290,11 +2366,13 @@ it("enforces poly_swarm_schedule pre-fallback validation, pre-branch idempotency
 
   const db = new PolySwarmDB(dataDir);
   const cfgPath = path.join(dataDir, "backends.json");
+  const testBinary = makeTestCliBinary(dataDir);
+  const calibration = createCommitCalibrationExecutor();
   fs.writeFileSync(cfgPath, JSON.stringify({
     backends: {
       ...Object.fromEntries(REAL_BACKEND_IDS.map((id) => [id, { enabled: false }])),
-      codex: { enabled: true },
-      grok: { enabled: true },
+      codex: { enabled: true, command: testBinary },
+      grok: { enabled: true, command: testBinary },
     },
   }));
   const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(cfgPath) });
@@ -2315,16 +2393,20 @@ it("enforces poly_swarm_schedule pre-fallback validation, pre-branch idempotency
     },
     buildCommand: () => ({ args: [] }),
     checkHealth: async () => ({
-      backend: id, installed: 1, binary_path: "/bin/fake", version: "1.0",
+      backend: id, installed: 1, binary_path: testBinary, version: "1.0",
       supports_acp: 0, cli_supports_acp: 0, active_protocol: "headless_cli",
       supports_headless: 1, supports_resume: 1, supports_exact_usage: 1,
       supports_strict_readonly: 1, last_checked_at: Date.now(),
     }),
-    runTurn: async () => ({
-      ok: true, outputText: "[update] ok", sessionId: `s-${id}`, actualModel: `${id}-m`,
-      errorKind: "none", usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: null },
-      durationMs: 5, toolCallsCount: 0, exitCode: 0,
-    }),
+    runTurn: async (input: AdapterRunInput) => {
+      const isProbe = id === "codex" && /poly-swarm-capability-[0-9a-f]{24}\.txt/.test(input.prompt);
+      return {
+        ok: true, outputText: isProbe ? await calibration.execute(input) : "[update] ok",
+        sessionId: isProbe ? calibration.sessionId : `s-${id}`, actualModel: `${id}-m`,
+        errorKind: "none", usage: { accuracy: "exact", input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: null },
+        durationMs: 5, toolCallsCount: isProbe ? 2 : 0, exitCode: 0,
+      };
+    },
   });
   registry.adapters.set("codex", makeFakeAdapter("codex"));
   registry.adapters.set("grok", makeFakeAdapter("grok"));
@@ -2428,6 +2510,7 @@ it("enforces poly_swarm_schedule pre-fallback validation, pre-branch idempotency
     assert.equal(prepRes.structuredContent?.status, "preparing");
 
     // 4. Dispatched dual-mode receipt + pre-branch-check request_id idempotency across branch switch.
+    await qualifyTestAuthorCommit(engine, { swarmId: existingSwarm.id, staffId: "w1", workspaceMode: "branch" });
     const dispatchArgs = {
       title: "Template Wave",
       repo_root: repo,

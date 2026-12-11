@@ -20,6 +20,17 @@ Heterogeneous CLI multi-agent orchestrator and Antigravity MCP App. For v0.6 Tea
 
 - **Dispatch, Workbench & Recap**: Manual dispatch and recap can render inline or link to the workbench. To open an exact task pass its `swarm_id`. The session workbench has **工作台 / 流程 / 群聊 / 人力**; the workbench links directly to delivery evidence, and the global hub holds account, employee and history settings.
 - **Automatic Assignment**: [`poly_swarm_schedule`](staff-scheduling.md) supports a preview without starting workers and requires eligible employees with explicit company bindings. A completed CLI turn does not imply an accepted delivery.
+- **Commit Capability Calibration**: Only after a user explicitly requests it, call the local `poly_swarm` tool with `action: "calibrate_commit_capability"`, an explicit `swarm_id` already bound to the host conversation, a registered `staff_id`, and `workspace_mode: "branch"` or `"share"`. Example:
+
+  ```json
+  {"action":"calibrate_commit_capability","swarm_id":"<bound-swarm-id>","staff_id":"<registered-seat-id>","workspace_mode":"branch"}
+  ```
+
+  Calibration invokes the selected real CLI/model for a new turn and, only after a verified first commit, a resumed turn; it may consume provider quota. The engine creates a synthetic seed and synthetic files under its managed workspace parent rather than cloning project contents. It records evidence only from the actual adapter tool events, successful command result, verified parent/child commit IDs, and clean isolated checkout. A final-answer claim or an untracked file is not a commit proof. The record is local, expires after 24 hours, and matches only the exact host, service/adapter build, CLI binary, seat configuration, repository scope, session lifecycle, and Git-write topology. No request-supplied context or JSON receipt can create a qualification.
+
+  `branch` calibration places a synthetic repository under `.poly-swarm/clones` with its `.git` directory inside the assigned workspace; the production branch mode uses an isolated local clone. `share` uses a linked worktree whose Git metadata is outside the workspace; it is not granted an extra write mount, so calibration returns unsupported until an equivalent safe proof is available. A denied/inconclusive run is not retried automatically. Dispatches that explicitly require `git_commit` are blocked before any paid worker turn unless a fresh exact-context qualification exists.
+  Qualifications expire after 24 hours at most. Restarting the service, changing the CLI or its effective configuration, or changing the checked repository or sandbox layout requires a new calibration. A new-session pass alone does not authorize resumed sessions.
+
 - **Lean Model Payloads**: `poly_swarm_open`, `poly_swarm_dispatch`, and `poly_swarm_recap` return projected summaries (`projected: true`) to keep main coordinator context lean; UI views hydrate full snapshots via app-only `app_get_dashboard`.
 - **Readonly History Browsing & Hard Isolation**: Inspecting past sessions enforces UI write-locks across board posting, follow-ups, worker actions, global settings, and chat handoff. `WorkflowRunner` runs all steps through the global concurrency pool with sibling abort on failure and restricts steps to readonly mode in `v0.5`.
 - **Local HTTP Dashboard Security**: Optional `--http-port` mode binds strictly to `127.0.0.1` and enforces `Host` / `Origin` / `Sec-Fetch-Site` checks, mandatory `application/json` on all `POST` requests (including chunked), and strict backend enum validation.
@@ -128,6 +139,10 @@ dispatches only; an existing task will not switch accounts.
 
 
 ## Reviewed merge gate
+
+Editing a file, creating a Git commit, and merging a reviewed commit are separate operations. A draft can be useful even if the author's CLI cannot commit. Codex starts without persisting project trust on the user's behalf. Neither Codex nor Trae grants write access to a common Git directory merely because a linked checkout points to it. New managed `branch` clones copy Git objects instead of hard-linking the source repository's files; existing checkouts are not rewritten.
+
+If the CLI cannot create the Git index lock, keep the author's working tree and inspect the draft in the delivery panel. A successful CLI exit does not cancel an explicit blocker in its final reply. The coordinator can take over the draft or assign a separately qualified author. Review starts only after there is a submitted commit; one-time tool approval in the dashboard cannot grant filesystem access denied by the operating system.
 
 New and existing installations default to requiring independently reviewed code before any Poly Swarm merge (MCP, HTTP, workbench). The verifier must be assigned to the author's `review_of`, complete a strict-readonly turn, use a different backend/model vendor family from the author and recorded write turns, and return `[review_pass] commit: <full SHA>`. The author must commit changes before review. The runtime resolves and validates the SHA, checks the clean author worktree, and merges that exact object. A failed, stale, ambiguous or unattested review blocks merging, even if the caller supplies an expected SHA.
 

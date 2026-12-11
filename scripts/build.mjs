@@ -1,4 +1,5 @@
 import * as esbuild from "esbuild";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,23 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_DIR = path.join(ROOT, "dist");
 const DIST_TESTS_DIR = path.join(ROOT, "dist-tests");
 const BUILD_ID = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+const ADAPTER_BUILD_SHA256 = (() => {
+  const adapterDir = path.join(ROOT, "src", "core", "adapters");
+  const safetySources = ["approvals.ts", "config.ts", "development_git.ts", "development_plan.ts", "engine.ts",
+    "execution_capability.ts", "formal_review_evidence.ts", "policy.ts", "prepare_worker_inputs.ts",
+    "review_scheduling.ts", "staff_scheduler.ts", "worker_inputs.ts", "worker_materials.ts", "worker_proof.ts", "worktree.ts"]
+    .map(file => path.join(ROOT, "src", "core", file));
+  const files = [...safetySources,
+    ...fs.readdirSync(adapterDir).filter(file => file.endsWith(".ts")).map(file => path.join(adapterDir, file))].sort();
+  const hash = crypto.createHash("sha256");
+  for (const file of files) {
+    hash.update(path.relative(ROOT, file));
+    hash.update("\0");
+    hash.update(fs.readFileSync(file));
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+})();
 
 const NODE_ESM_BANNER = `import { createRequire as __createRequire } from "node:module";
 const require = __createRequire(import.meta.url);`;
@@ -79,6 +97,7 @@ async function buildServer() {
     sourcemap: false,
     define: {
       __POLY_SWARM_BUILD_ID__: JSON.stringify(BUILD_ID),
+      __POLY_SWARM_ADAPTER_BUILD_SHA256__: JSON.stringify(ADAPTER_BUILD_SHA256),
     },
   });
   console.error(`[build] wrote ${outPath}`);
@@ -126,6 +145,7 @@ async function buildTests() {
     banner: { js: NODE_ESM_BANNER },
     define: {
       __POLY_SWARM_BUILD_ID__: JSON.stringify(BUILD_ID),
+      __POLY_SWARM_ADAPTER_BUILD_SHA256__: JSON.stringify(ADAPTER_BUILD_SHA256),
     },
   });
   console.error(`[build] wrote ${files.length} test bundle(s) to ${DIST_TESTS_DIR}`);
