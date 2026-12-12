@@ -342,7 +342,7 @@ function isSuccessfulToolResult(
   pending: PendingOperation,
 ): boolean {
   const meta = normalizedMeta(event);
-  if (meta.isError === true || meta.is_error === true) return false;
+  if (meta.isError === true || meta.is_error === true || meta.sandboxDenied === true) return false;
   const exitCode = meta.exitCode ?? meta.exit_code;
   if (pending.title === "run_command") {
     if (normalize(event.title ?? "") !== pending.title || meta.status !== "completed") return false;
@@ -365,7 +365,7 @@ export function trackWorkerOperationProof(
   tracker: WorkerOperationProofTracker,
   event: Pick<NormalizedEvent, "kind" | "title" | "content" | "meta">,
 ): void {
-  if (tracker.required.size === 0 || !event.title) return;
+  if (tracker.required.size === 0 || !event.title || event.meta?.unverified === true) return;
   const title = normalize(event.title);
   const callId = eventCallId(event);
 
@@ -401,18 +401,13 @@ export function trackWorkerOperationProof(
           tracker.gitAddCommandSucceeded = true;
           tracker.gitAddTargetsSucceeded.add(pending.gitAddTarget);
         }
-      } else if (pending.gitCommitCommand) {
+      } else if (pending.gitCommitCommand || pending.gitAddTarget !== null) {
         tracker.gitWriteCommandFailed = true;
-        const exitCode = normalizedMeta(event).exitCode ?? normalizedMeta(event).exit_code;
+        const meta = normalizedMeta(event);
+        const exitCode = meta.exitCode ?? meta.exit_code;
         tracker.gitWriteFailureExitCode = typeof exitCode === "number" ? exitCode : null;
-        if (/(?:permission denied|operation not permitted|operation not allowed|access is denied|\bEACCES\b|\bEPERM\b)/i.test(event.content)) {
-          tracker.gitWritePermissionDenied = true;
-        }
-      } else if (pending.gitAddTarget !== null) {
-        tracker.gitWriteCommandFailed = true;
-        const exitCode = normalizedMeta(event).exitCode ?? normalizedMeta(event).exit_code;
-        tracker.gitWriteFailureExitCode = typeof exitCode === "number" ? exitCode : null;
-        if (/(?:permission denied|operation not permitted|operation not allowed|access is denied|\bEACCES\b|\bEPERM\b)/i.test(event.content)) {
+        if (meta.sandboxDenied === true ||
+            /(?:permission denied|operation not permitted|operation not allowed|access is denied|\bEACCES\b|\bEPERM\b)/i.test(event.content)) {
           tracker.gitWritePermissionDenied = true;
         }
       }

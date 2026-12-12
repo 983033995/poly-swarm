@@ -145,7 +145,19 @@ export class CodeBuddyAdapter extends BaseCliAdapter {
     return { ...health, supports_acp: 0, active_protocol: "headless_cli" as const };
   }
 
+  // A result has no tool name. Keep IDs local to each stream, including tombstones
+  // so an ambiguous or replayed ID cannot establish a second operation.
+  private readonly receiptTools = new WeakMap<StreamTurnTracker, Map<string, string | null>>();
+
   override async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+    if (input.commitRequired && (input.override?.extraArgs?.length || input.override?.protocol === "acp")) {
+      const message = "Verified CodeBuddy commits require headless mode without extra CLI arguments.";
+      input.onEvent({ kind: "error", title: "CodeBuddy Configuration", content: message });
+      return {
+        ok: false, outputText: "", errorKind: "config_error", errorMessage: message, exitCode: null,
+        usage: buildEstimatedUsage(input.prompt, ""), durationMs: 0, toolCallsCount: 0,
+      };
+    }
     if (input.override?.protocol !== "acp") return super.runTurn(input);
     const rejected = this.rejectReadonlyExtraArgs(input);
     if (rejected) return rejected;
@@ -231,6 +243,16 @@ export class CodeBuddyAdapter extends BaseCliAdapter {
         READONLY_CODEBUDDY_DISALLOWED_TOOLS.join(","),
         "--strict-mcp-config",
       );
+    } else if (input.commitRequired) {
+      // No interactive approvals or unsandboxed fallback on an isolated formal author.
+      args.push(
+        "--permission-mode", "dontAsk", "--strict-mcp-config",
+        "--tools", "Read,Glob,Grep,Write,Edit,Bash",
+        "--allowedTools", "Read", "Glob", "Grep", "Edit", "Write", "Bash(git add -- *)", "Bash(git commit -m *)",
+        "--settings", JSON.stringify({ sandbox: {
+          enabled: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false, excludedCommands: [],
+        } }),
+      );
     } else {
       args.push("-y");
     }
@@ -281,10 +303,28 @@ export class CodeBuddyAdapter extends BaseCliAdapter {
           tracker.toolCallsCount += 1;
           const toolName = strVal(b.name) ?? "tool";
           const input = b.input ?? "";
+          const callId = strVal(b.id);
+          const args = input && typeof input === "object" ? input as Record<string, unknown> : {};
+          const command = strVal(args.command);
+          const path = strVal(args.file_path);
+          const fileEdit = toolName === "Write" || toolName === "Edit";
+          const preview = fileEdit ? JSON.stringify({ file_path: path })
+            : toolName === "Bash" ? command ?? ""
+            : typeof input === "string" ? input : JSON.stringify(input);
+          let title: string | null = null;
+          if (callId?.trim() && obj.parent_tool_use_id == null) {
+            const tools = this.receiptTools.get(tracker) ?? new Map<string, string | null>();
+            this.receiptTools.set(tracker, tools);
+            if (!tools.has(callId)) {
+              if (toolName === "Bash" && command && command.length <= 2000 && !args.run_in_background &&
+                  !args.dangerouslyDisableSandbox && !args.cwd) title = "command_execution";
+              if (fileEdit && path) title = toolName === "Write" ? "write_file" : "edit_file";
+            }
+            tools.set(callId, title);
+          }
           emit({
-            kind: "tool_call",
-            title: toolName,
-            content: (typeof input === "string" ? input : JSON.stringify(input)).slice(0, 2000),
+            kind: "tool_call", title: title ?? toolName, content: preview.slice(0, 2000),
+            meta: title ? { callId } : { unverified: true },
           });
           continue;
         }
@@ -308,10 +348,25 @@ export class CodeBuddyAdapter extends BaseCliAdapter {
         const bType = (strVal(b.type) ?? "").toLowerCase();
         if (bType === "tool_result") {
           const out = extractTextContent(b.content ?? b.text ?? b);
+          const callId = strVal(b.tool_use_id);
+          const tools = this.receiptTools.get(tracker);
+          const title = callId && tools?.get(callId);
+          if (!title || !callId || !tools || obj.parent_tool_use_id != null) {
+            emit({ kind: "tool_result", title: callId ?? "tool_result", content: out.slice(0, 2000),
+              meta: { unverified: true } });
+            continue;
+          }
+          tools.set(callId, null);
+          const raw = (b._meta as { rawResponse?: Record<string, unknown> } | undefined)?.rawResponse;
+          const shell = title === "command_execution";
+          const isError = b.is_error !== false || (shell && (!raw || !Number.isInteger(raw.exitCode) ||
+            raw.interrupted !== false || raw.signal !== null || raw.sandboxDenied !== false));
           emit({
-            kind: "tool_result",
-            title: strVal(b.tool_use_id) ?? "tool_result",
-            content: (out || JSON.stringify(b)).slice(0, 2000),
+            kind: "tool_result", title, content: out.slice(0, 2000),
+            meta: {
+              callId, isError, status: isError ? "failed" : "completed",
+              ...(shell ? { exitCode: raw?.exitCode, sandboxDenied: raw?.sandboxDenied === true } : {}),
+            },
           });
         }
       }

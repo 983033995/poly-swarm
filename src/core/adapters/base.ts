@@ -107,6 +107,8 @@ export interface AdapterRunInput {
   mode: "readonly" | "write";
   /** The host has attached evidence for a formal review of a fixed revision. */
   formalReview?: boolean;
+  /** Engine-controlled: both synthetic qualification and the matching isolated author turn. */
+  commitRequired?: boolean;
   sessionId?: string | null;
   model?: string | null;
   effort?: string | null;

@@ -30,7 +30,9 @@ export async function prepareWorkerInputs(repo: string, isolated: boolean, input
 export function requiredOperationPrompt(inputs?: WorkerInputs) {
   if (!inputs?.requires?.length) return "";
   const commit = inputs.requires.includes("git_commit")
-    ? " Stage the intended files with git add, then run git commit as a separate tool call in your assigned checkout. Leave it clean. If either step is denied, keep the draft and report [blocked] with the failed step."
+    ? " In your assigned checkout use TWO standalone tool calls, in order: (1) git add -- <intended paths> (2) git commit -m <message>." +
+      " Each call must contain ONLY that command. Never append git status or any other command with &&, ;, pipes or newlines. Run checks in separate calls." +
+      " Leave the checkout clean. If either step is denied, keep the draft and report [blocked] with the failed step."
     : "";
   return "\nPersonal execution required in this turn: " + JSON.stringify({operations:inputs.requires, targets:inputs.operation_scope ?? {}}) +
     ". Use permitted tools on the specified targets." + commit + " For scoped Git or literal searches, perform independently observable read commands (e.g. a separate git show of the pinned commit or rg -F -e <literal> -- <path>). A host lookup, reading a known file, or reporting that you searched does not prove you ran the search. If evidence is unavailable, report [blocked].";
