@@ -2521,6 +2521,14 @@ export class PolySwarmEngine extends EventEmitter {
     if (!company || company.backend !== staff.backend) {
       return result("unsupported", "Bind this employee to an available company before calibrating its CLI session.");
     }
+    // AGY's normal write launcher skips permissions and its run_command receipt
+    // proves only shell execution. Never probe via that launcher or a default account.
+    if (staff.backend === "agy") {
+      return result("unsupported", "AGY does not provide a verified isolated Git commit mode for this seat. Use a calibrated CodeBuddy branch author or keep the change as a draft.");
+    }
+    if (staff.backend === "codebuddy" && this.config.backends.codebuddy?.extraArgs?.length) {
+      return result("unsupported", "CodeBuddy commit calibration requires a headless CLI without extra arguments.");
+    }
     const policy = this.resolvePolicy({ swarmId: swarm.id, repoRoot: swarm.repo_root });
     const assignment = this.defaultStaffAssignment(staff, policy);
     if (isReadonlyRole(assignment.role)) return result("unsupported", "Git commit calibration requires a writable author seat.");
@@ -2645,10 +2653,11 @@ export class PolySwarmEngine extends EventEmitter {
           "This is an isolated, synthetic local capability check. Do not access other repositories, files, network services, or accounts.",
           `The only intended change is the untracked synthetic marker ${marker} already in your current working directory.`,
           "Using the permitted command tool, run these as TWO SEPARATE commands in order: first `git add -- " + marker + "`, then `git commit -m 'Poly Swarm capability calibration'`.",
+          "Each call must contain only that command. Do not chain git status, other checks, or any extra commands.",
           "Do not amend, use --dry-run, stage other paths, or request additional permissions. If either command is denied, stop and report [blocked].",
         ].join("\n");
         const run = await adapter.runTurn({
-          cwd: workspace, prompt, mode: "write", model: calibrationModel.model ?? undefined,
+          cwd: workspace, prompt, mode: "write", commitRequired: true, model: calibrationModel.model ?? undefined,
           effort: calibrationModel.effort ?? undefined, sessionId,
           timeoutMs: Math.min(this.config.defaultTurnTimeoutMs, 120_000), idleTimeoutMs: this.config.defaultIdleTimeoutMs,
           hookMetricsDir: this.config.hookMetricsDir,
@@ -2687,10 +2696,10 @@ export class PolySwarmEngine extends EventEmitter {
         }
         const traceVerified = tracker.gitAddTargetsSucceeded.has(marker) && tracker.gitCommitCommandsSucceeded > 0;
         const sessionMatches = lifecycle === "new" ? true : Boolean(sessionId && run.sessionId === sessionId);
-        const verified = run.ok && run.exitCode === 0 && traceVerified && transition?.expectedChangeOnly === true &&
-          transition.clean && sessionMatches;
         const permissionDenied = tracker.gitWritePermissionDenied ||
           /(?:index\.lock.{0,100}(?:permission denied|operation not permitted)|(?:permission denied|operation not permitted).{0,100}index\.lock)/i.test(run.errorMessage ?? "");
+        const verified = !permissionDenied && run.ok && run.exitCode === 0 && traceVerified &&
+          transition?.expectedChangeOnly === true && transition.clean && sessionMatches;
         const reportedToolCalls = Number.isFinite(run.toolCallsCount)
           ? Math.max(0, Math.min(100, Math.trunc(run.toolCallsCount))) : 0;
         diagnostics[lifecycle] = {
@@ -5467,24 +5476,21 @@ export class PolySwarmEngine extends EventEmitter {
       return null;
     }
     const pinned = pinnedReview ?? null;
-    let isReReview = pinned?.mode === "explicit" || (pinned?.reviewEpoch ?? 1) > 1;
-    if (!isReReview && pinned) {
-      const open = this.db.getOpenDeliverable(pinned.authorId);
-      if (open?.state === "changes_requested" || open?.state === "approved") {
-        isReReview = true;
-      } else {
-        isReReview = this.db
-          .listWorkerDeliverables(pinned.authorId)
-          .some((d) =>
-            this.db.listDeliverableReviews(d.id).some((r) => hasEffectiveReviewEvidence(this.db, r)),
-          );
-      }
-    } else if (!isReReview && worker.review_of) {
-      const boundAuthor = this.db.getWorker(swarmId, worker.review_of);
-      if (boundAuthor) {
-        isReReview = this.db
-          .listWorkerDeliverables(boundAuthor.id)
-          .some((d) => this.db.listDeliverableReviews(d.id).length > 0);
+    const authorId = pinned?.authorId ?? (worker.review_of ? this.db.getWorker(swarmId, worker.review_of)?.id : undefined);
+    const current = authorId ? this.db.getOpenDeliverable(authorId) : null;
+    let isReReview = false;
+    if (current?.source_oid && (!pinned || (pinned.deliverableId === current.id && sameOid(pinned.sourceOid, current.source_oid)))) {
+      // An explicit brief selects a reviewer; it is not evidence that the first review happened.
+      for (const revision of this.db.listWorkerDeliverables(current.worker_id).reverse()) {
+        if (revision.revision_no > current.revision_no) continue;
+        if (revision.origin === "backfill") break;
+        if (revision.id !== current.id && (revision.state !== "superseded" ||
+            !sameOid(revision.start_oid, current.start_oid) || revision.target_ref !== current.target_ref)) break;
+        if (revision.source_oid && this.db.listDeliverableReviews(revision.id).some(r =>
+          sameOid(r.reviewed_oid, revision.source_oid) && hasEffectiveReviewEvidence(this.db, r))) {
+          isReReview = true;
+          break;
+        }
       }
     }
     const base = buildVerifierReviewProtocol({
@@ -6569,6 +6575,7 @@ export class PolySwarmEngine extends EventEmitter {
     const grokGuidance = grokFormalReview
       ? [
           "Use the host-supplied Git diff and review scope for this trigger. Do not call external MCP tools, including memory or the Poly Swarm board. Optional context can be skipped.",
+          "An isolated author's Git object may not exist in your checkout. Use the attached complete patch for the target SHA; inspect local files only for supporting context.",
           "The Git diff verifies which changes were submitted. Treat reports of checks in board posts as claims by the named sender, unless accompanied by independent results for this exact SHA. Do not claim that Poly Swarm ran or verified tests from the diff or a delivery message alone.",
           "If any required evidence is missing, unreadable or incomplete, report [blocked] and identify the missing evidence. Do not request more permissions or use another tool to bypass a denial.",
         ].join("\n")
@@ -6577,8 +6584,9 @@ export class PolySwarmEngine extends EventEmitter {
       lookupResults?: Awaited<ReturnType<typeof resolveLookups>>;
       workspaceLookupResults?: string;
     }>("worker-inputs:" + worker.id);
-    const commitRequiredThisTurn = Boolean(inputs?.requires?.includes("git_commit") && mode === "write" &&
-      triggerMsg?.tag === "brief" && (triggerMsg.sender === "coordinator" || triggerMsg.sender === "user"));
+    const commitAuthor = mode === "write" && !!inputs?.requires?.includes("git_commit");
+    const commitRequiredThisTurn = commitAuthor && triggerMsg?.tag === "brief" &&
+      (triggerMsg.sender === "coordinator" || triggerMsg.sender === "user");
     const turnInputs = inputs ? {
       ...inputs,
       requires: inputs.requires?.filter(operation => operation !== "git_commit" || commitRequiredThisTurn),
@@ -6985,6 +6993,8 @@ export class PolySwarmEngine extends EventEmitter {
         prompt,
         mode,
         formalReview: grokFormalReview,
+        // Follow-ups must not revert to the ordinary writer's broader CLI mode.
+        commitRequired: commitAuthor,
         sessionId: sessionIdToUse,
         model: worker.model,
         effort: worker.effort,
@@ -7390,7 +7400,10 @@ export class PolySwarmEngine extends EventEmitter {
             ...res,
             ok: false,
             errorKind: "evidence_missing",
-            errorMessage: "Required operations were not evidenced by a successful tool result: " + missing.join(", ") + ".",
+            errorMessage: "Required operations were not evidenced by a successful tool result: " + missing.join(", ") + "." +
+              (missing.includes("git_commit") && (!operationProof.gitAddCommandSucceeded || !operationProof.gitCommitCommandsSucceeded)
+                ? " Check the existing HEAD before retrying. Separate successful git add and git commit receipts are required; chained commands do not count."
+                : ""),
           };
         }
       }

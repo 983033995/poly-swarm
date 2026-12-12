@@ -15,6 +15,8 @@ import {
 } from "../src/core/adapters/models.js";
 import { AgyAdapter } from "../src/core/adapters/agy.js";
 import { BaseCliAdapter, classifyError, createTurnTracker, spawnStreamingCli, type AdapterTurnApprovalBridge } from "../src/core/adapters/base.js";
+import type { NormalizedEvent } from "../src/core/adapters/base.js";
+import { createWorkerOperationProofTracker, trackWorkerOperationProof } from "../src/core/worker_proof.js";
 import { CodeBuddyAdapter, extractCodeBuddyTurnCredits } from "../src/core/adapters/codebuddy.js";
 import { CodexAdapter } from "../src/core/adapters/codex.js";
 import { CursorAdapter } from "../src/core/adapters/cursor.js";
@@ -940,6 +942,80 @@ process.stdout.write(JSON.stringify({ type:"item.completed", item:{type:"agent_m
       }),
       "auth_error",
     );
+  });
+
+  it("keeps new and resumed CodeBuddy commit authors in the headless sandbox", async () => {
+    const adapter = new CodeBuddyAdapter();
+    const base = {
+      prompt: "fixture", cwd: "/tmp", mode: "write" as const, commitRequired: true,
+      timeoutMs: 1000, hookMetricsDir: "/tmp", onEvent: () => {},
+    };
+    for (const sessionId of [null, "continued"]) {
+      const { args } = adapter.buildCommand({ ...base, sessionId });
+      assert.equal(args.includes("-y"), false);
+      assert.equal(args[args.indexOf("--permission-mode") + 1], "dontAsk");
+      assert.ok(args.includes("--strict-mcp-config"));
+      assert.deepEqual(args.filter(arg => arg.startsWith("Bash(")), ["Bash(git add -- *)", "Bash(git commit -m *)"]);
+      assert.deepEqual(JSON.parse(args[args.indexOf("--settings") + 1]!).sandbox, {
+        enabled: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false, excludedCommands: [],
+      });
+    }
+    for (const override of [{ extraArgs: ["-y"] }, { protocol: "acp" as const }]) {
+      const res = await adapter.runTurn({ ...base, override: { ...override, command: "/nonexistent-fixture" } });
+      assert.equal(res.errorKind, "config_error");
+      assert.equal(res.toolCallsCount, 0);
+    }
+    const readonly = adapter.buildCommand({ ...base, mode: "readonly" }).args;
+    assert.ok(readonly.includes("--disallowedTools") && !readonly.includes("--allowedTools"));
+  });
+
+  it("matches CodeBuddy write and Git receipts by top-level call ID, never by output text", () => {
+    const adapter = new CodeBuddyAdapter() as unknown as {
+      handleStdoutLine(line: string, tracker: ReturnType<typeof createTurnTracker>, emit: (e: NormalizedEvent) => void): void;
+    };
+    const stream = createTurnTracker();
+    const proof = createWorkerOperationProofTracker(["workspace_write", "git_commit"], { git_commit: { path: "badge.txt" } });
+    const events: NormalizedEvent[] = [];
+    const send = (type: string, block: object, parent?: string) => adapter.handleStdoutLine(
+      JSON.stringify({ type, parent_tool_use_id: parent, message: { content: [block] } }), stream,
+      e => { events.push(e); trackWorkerOperationProof(proof, e); },
+    );
+    const bash = (id: string, command = "git commit -m QA", extra = {}, parent?: string) =>
+      send("assistant", { type: "tool_use", name: "Bash", id, input: { command, ...extra } }, parent);
+    const ok = { exitCode: 0, signal: null, interrupted: false, sandboxDenied: false };
+    const result = (id: string, rawResponse?: object, parent?: string, error = false) =>
+      send("user", { type: "tool_result", tool_use_id: id, is_error: error, content: "Exit Code: 0", _meta: { rawResponse } }, parent);
+    send("assistant", { type: "tool_use", id: "w", name: "Write", input: { file_path: "badge.txt", content: "private body" } });
+    result("write_file");
+    assert.equal(proof.satisfied.has("workspace_write"), false);
+    result("w");
+    assert.ok(proof.satisfied.has("workspace_write"));
+    assert.doesNotMatch(JSON.stringify(events), /private body/);
+    bash("mixed", "git add -- badge.txt && git status --porcelain");
+    result("mixed", ok);
+    assert.equal(proof.gitAddCommandSucceeded, false);
+    bash("a", "git add -- badge.txt");
+    result("a", ok);
+    assert.ok(proof.gitAddTargetsSucceeded.has("badge.txt"));
+    for (const [i, raw] of [undefined, {}, { ...ok, exitCode: 1 }, { ...ok, signal: "SIGTERM" },
+      { ...ok, interrupted: true }, { ...ok, exitCode: "0" }].entries()) {
+      bash(String(i));
+      result(String(i), raw);
+    }
+    bash("err"); result("err", ok, undefined, true);
+    bash("child", undefined, {}, "nested"); result("child", ok, "nested");
+    bash("bg", undefined, { run_in_background: true }); result("bg", ok);
+    bash("dup"); bash("dup"); result("dup", ok);
+    bash("chain", "git add -- badge.txt && git commit -m QA"); result("chain", ok);
+    bash("c"); result("wrong", ok); result("c", ok, "nested"); result("", ok);
+    assert.equal(proof.gitCommitCommandsSucceeded, 0);
+    assert.equal(proof.gitWritePermissionDenied, false);
+    result("c", ok); result("c", ok);
+    assert.equal(proof.gitCommitCommandsSucceeded, 1);
+    assert.equal(proof.satisfied.has("git_commit"), false, "the engine must still verify actual Git history");
+    bash("denied"); result("denied", { ...ok, sandboxDenied: true });
+    assert.equal(proof.gitCommitCommandsSucceeded, 1);
+    assert.equal(proof.gitWritePermissionDenied, true);
   });
 
   it("ignores non-fatal MCP stderr warnings when exitCode is 0 and parses codebuddy assistant/user stream cleanly", () => {

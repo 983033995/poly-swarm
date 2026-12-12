@@ -1216,6 +1216,28 @@ describe("reviewed_change team task contract and projection", () => {
     db.upsertCompany({ id: "fixture-grok", backend: "grok", name: "Grok Fixture" });
   }
 
+  it("does not launch AGY's ordinary writer to qualify isolated commits", async () => {
+    const { db, engine } = makeEngine();
+    try {
+      const repoRoot = await initRepo();
+      const company = "agy-0123456789abcdef01234567";
+      db.upsertCompany({ id: company, backend: "agy", name: "Fixture" });
+      db.setAppKv("staff_roster", [{ id: "agy-author", name: "AGY", role: "author", backend: "agy", company_id: company }]);
+      const calls = installFakeAdapter(engine, "agy");
+      const swarm = await engine.createSwarm({ title: "AGY commit qualification", repo_root: repoRoot });
+      const result = await engine.calibrateGitCommitCapability({
+        swarm_id: swarm.id, staff_id: "agy-author", workspace_mode: "branch",
+      });
+      assert.equal(result.status, "unsupported");
+      assert.match(result.reason, /AGY.*CodeBuddy.*draft/);
+      assert.deepEqual(result.session, { new: "not_run", resumed: "not_run" });
+      assert.equal(calls.length, 0);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   it("returns bounded per-session diagnostics when capability calibration is inconclusive", async () => {
     const { db, engine } = makeEngine({ backends: Object.fromEntries(
       ["agy", "claude-code", "cursor", "opencode", "qoder", "trae"].map((id) => [id, { enabled: false }]),
@@ -1355,6 +1377,7 @@ describe("reviewed_change team task contract and projection", () => {
         toolCallsCount: 4,
         actualModel: "gpt-6.2-sol",
         execute: async (input) => {
+          assert.equal(input.commitRequired, true);
           if (/\bpoly-swarm-capability-[0-9a-f]{24}\.txt\b/.test(input.prompt)) return calibrator.execute(input);
           authorPrompts.push(input.prompt);
           fs.writeFileSync(path.join(input.cwd, "app.ts"), "export const v = 2;\n", "utf8");
