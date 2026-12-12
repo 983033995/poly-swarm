@@ -7421,9 +7421,9 @@ describe("Poly Swarm UI view models", () => {
     const html = renderDeliverablesPanel(snap, false);
     assert.match(html, /交付仍是草稿/);
     assert.match(html, /src\/fix\.ts/);
-    assert.match(html, /Git 提交被本机权限拒绝（index\.lock）/);
+    assert.match(html, /报告显示 Git 无法写入 index\.lock/);
     assert.match(html, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
-    assert.match(html, /下一步负责人：协调者/);
+    assert.match(html, /下一步负责人：协调者.*export-draft\.mjs.*新 SHA/);
     assert.match(html, /不会因这次拒绝自动重试/);
     assert.doesNotMatch(html, /old revision finding|审校未通过 FAIL|review_fail/);
     assert.doesNotMatch(html, /待独立只读审校 PENDING|Strict readonly review PENDING|交付提交 SHA[^<]*a{7}/);

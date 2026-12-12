@@ -534,13 +534,13 @@ function renderUnsubmittedBlockedDraft(
     ? `<ul>${files.map((file) => `<li><code>${esc(file)}</code></li>`).join("")}${dirtyFiles.length > files.length ? `<li>${esc(words(`另有 ${dirtyFiles.length - files.length} 个文件`, `${dirtyFiles.length - files.length} more files`))}</li>` : ""}</ul>`
     : `<p>${words("工作区有未提交改动，文件清单暂不可用。", "The workspace has uncommitted changes; the file list is unavailable.")}</p>`;
   const failure = permissionRejected
-    ? words("失败步骤：Git 提交被本机权限拒绝（index.lock）。", "Failed step: the local OS denied Git commit access to index.lock.")
+    ? words("失败线索：报告显示 Git 无法写入 index.lock，请核对暂存命令回执。", "Reported issue: Git could not write index.lock. Check the staging command receipt.")
     : words("失败步骤：作者提交未完成。", "Failed step: the author submission did not complete.");
   return `<div class="deliverable-blocked-banner" role="status">
 <strong>${words("交付仍是草稿", "Delivery remains a draft")}</strong>
 ${fileList}
 <p>${esc(failure)} ${words("这份草稿未生成提交 SHA，因此尚未触发正式审校。", "This draft has no submission SHA, so formal review has not started for this draft.")}</p>
-<p>${words("下一步负责人：协调者核对席位能力后决定修复环境或改派；原任务不会因这次拒绝自动重试。", "Next responsible: the coordinator verifies seat capability, then fixes the environment or reassigns. This refused task will not be retried automatically.")}</p>
+<p>${words("下一步负责人：协调者可用 scripts/export-draft.mjs 按文件导出草稿，交给有权限的人在独立工作区提交并按新 SHA 送审；原任务不会因这次拒绝自动重试。", "Next responsible: the coordinator can export selected files with scripts/export-draft.mjs for an authorized person to commit separately and submit for review at the new SHA. This refused task will not be retried automatically.")}</p>
 </div>`;
 }
 
