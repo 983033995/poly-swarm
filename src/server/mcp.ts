@@ -1779,7 +1779,7 @@ export function createPolySwarmMcpServer(
     {
       title: "Wait on Poly Board",
       description:
-        "Sleep until a new matching message arrives on the board (zero LLM token polling cost).",
+        "Sleep until a new matching message arrives on the board (zero LLM token polling cost). Gemini App defaults to 10s and caps each wait at 12s.",
       inputSchema: z.object({
         swarm_id: z.string(),
         since: z.number().int().min(0),
@@ -1794,7 +1794,7 @@ export function createPolySwarmMcpServer(
         since: args.since,
         channel: args.channel,
         mentions_only_for: args.mentions_only === false ? undefined : "coordinator",
-        timeout_ms: args.timeout_ms ?? 30000,
+        timeout_ms: isGemini() ? Math.min(args.timeout_ms ?? 10000, 12000) : args.timeout_ms ?? 30000,
       });
       const packed = packBoardMessagesWithinBudget(msgs, {
         nextSinceFallback: args.since,
@@ -1869,7 +1869,7 @@ export function createPolySwarmMcpServer(
     {
       title: "Run Heterogeneous Workflow DAG",
       description:
-        "Execute a declarative multi-phase workflow (parallel/pipeline) across different CLI backends with {{step_id}} template interpolation and JSON Schema validation.",
+        "Execute a declarative multi-phase workflow (parallel/pipeline) across different CLI backends with {{step_id}} template interpolation and JSON Schema validation. Gemini App defaults to background execution; set background=false only for short synchronous calls.",
       inputSchema: z.object({
         description: z.string(),
         ...SESSION_FIELDS,
@@ -1907,7 +1907,7 @@ export function createPolySwarmMcpServer(
         conversation_id: args.conversation_id,
         phases: args.phases,
       };
-      if (args.background) {
+      if (args.background ?? isGemini()) {
         const promise = workflowRunner.run(def);
         void promise.catch((err) => console.error("[poly-swarm] background workflow failed:", err));
         return okJson(`Started background workflow '${args.description}'. Watch progress in Poly Swarm dashboard.`);

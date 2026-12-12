@@ -311,6 +311,19 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
       type Res = { isError?: boolean; content: Array<{ text: string }>; structuredContent?: Record<string, unknown> };
       const tools = (server as unknown as { _registeredTools: Record<string, { handler: (a: Record<string, unknown>, e: unknown) => Promise<Res> }> })._registeredTools;
       const swarm = await engine.createSwarm({ title: "Gem Wave", repo_root: repo, conversation_id: "gem-chat-1" });
+      const waits: Array<number | undefined> = [];
+      engine.waitForBoard = async params => { waits.push(params.timeout_ms); return []; };
+      for (const timeout_ms of [undefined, 2500, 20000]) {
+        await tools.poly_board_wait!.handler({ swarm_id: swarm.id, since: 0, timeout_ms }, {});
+      }
+      assert.deepEqual(waits, [10000, 2500, 12000]);
+      const workflow = { swarm_id: swarm.id, description: "short mock", phases: [
+        { mode: "pipeline", name: "test", steps: [{ id: "test", backend: "mock", prompt: "test" }] },
+      ] };
+      const background = await tools.poly_workflow!.handler(workflow, {});
+      assert.match(background.content[0]!.text, /Started background workflow/);
+      const sync = await tools.poly_workflow!.handler({ ...workflow, background: false }, {});
+      assert.match(sync.content[0]!.text, /completed/);
       const hub = await tools.poly_swarm_hub!.handler({}, {});
       assert.equal(hub.structuredContent?.workbench_url, publicUrlFor());
       assert.deepEqual(hub.structuredContent?.workbench_open, { status: "focused", browser: "Google Chrome" });

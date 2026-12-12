@@ -181,6 +181,15 @@ function operationsForTool(title: string, content: string, scope?: WorkerInputs[
   }
   if (["file_change", "write_file", "edit_file", "apply_patch", "create_file", "delete_file"].includes(name)) result.add("workspace_write");
 
+  // AGY wraps even compound commands in a single CommandLine invocation.
+  // Its aggregate exit code proves shell execution only, never individual Git operations.
+  if (name === "run_command") {
+    try {
+      const line = JSON.parse(content)?.CommandLine;
+      if (typeof line === "string" && line.trim()) result.add("workspace_shell");
+    } catch { /* Missing or truncated parameters are not proof. */ }
+    return result;
+  }
   let segments = shellSegments(command);
   if (!segments || segments.length !== 1) return result;
   let commandWords = segments[0]!.words;
@@ -206,7 +215,7 @@ function operationsForTool(title: string, content: string, scope?: WorkerInputs[
     const executable = (commandWords[0] ?? "").split("/").at(-1) ?? "";
     const git = gitVerb(commandWords);
 
-    if (["command_execution", "run_command", "shell", "terminal"].includes(name)) result.add("workspace_shell");
+    result.add("workspace_shell");
     if (commandWords.some(arg=>["--help","--version","-V"].includes(arg))) return result;
     if (["ls", "find", "tree"].includes(executable) || git?.verb === "ls-tree") result.add("directory_list");
     if (["rg", "grep", "egrep", "fgrep"].includes(executable) || git?.verb === "grep") {
@@ -335,6 +344,11 @@ function isSuccessfulToolResult(
   const meta = normalizedMeta(event);
   if (meta.isError === true || meta.is_error === true) return false;
   const exitCode = meta.exitCode ?? meta.exit_code;
+  if (pending.title === "run_command") {
+    if (normalize(event.title ?? "") !== pending.title || meta.status !== "completed") return false;
+    const header = /^Command exited with code (-?\d+)\.(?:\r?\n|$)/.exec(event.content);
+    return header?.[1] === "0" && (exitCode === undefined || exitCode === 0);
+  }
   if (pending.title === "command_execution") {
     if (typeof exitCode !== "number") return false;
     if (exitCode === 0) return true;

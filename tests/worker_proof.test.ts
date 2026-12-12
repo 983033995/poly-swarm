@@ -125,3 +125,18 @@ describe("required operation proof", () => {
     assert.deepEqual(missingRequiredWorkerEvidence(req, events, scope), []);
   });
 });
+
+
+describe("AGY run_command receipts", () => {
+  it("recognizes successful compound shell calls without inferring individual operations", () => {
+    const start = { kind: "tool_call", title: "run_command", content: JSON.stringify({ CommandLine: "node --test && git status" }) } as const;
+    const done = { kind: "tool_result", title: "run_command", content: "Command exited with code 0.\n\nCommand output:\nok", meta_json: '{"status":"completed"}' } as const;
+    assert.deepEqual(missingRequiredWorkerEvidence(["workspace_shell", "git_read", "git_commit"], [start, done]), ["git_read", "git_commit"]);
+    for (const events of [
+      [start, { ...done, content: "Command exited with code 1.\n" + done.content }],
+      [start, { ...done, content: "done" }], [start, start, done],
+      [{ ...start, content: "{}" }, done], [start, { ...done, meta: { status: "completed", exitCode: 1 } }],
+      [start, { ...done, kind: "error" as const }], [start, { ...done, meta: { status: "completed", callId: "unmatched" } }],
+    ]) assert.deepEqual(missingRequiredWorkerEvidence(["workspace_shell"], events), ["workspace_shell"]);
+  });
+});
