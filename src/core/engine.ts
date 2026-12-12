@@ -5467,24 +5467,21 @@ export class PolySwarmEngine extends EventEmitter {
       return null;
     }
     const pinned = pinnedReview ?? null;
-    let isReReview = pinned?.mode === "explicit" || (pinned?.reviewEpoch ?? 1) > 1;
-    if (!isReReview && pinned) {
-      const open = this.db.getOpenDeliverable(pinned.authorId);
-      if (open?.state === "changes_requested" || open?.state === "approved") {
-        isReReview = true;
-      } else {
-        isReReview = this.db
-          .listWorkerDeliverables(pinned.authorId)
-          .some((d) =>
-            this.db.listDeliverableReviews(d.id).some((r) => hasEffectiveReviewEvidence(this.db, r)),
-          );
-      }
-    } else if (!isReReview && worker.review_of) {
-      const boundAuthor = this.db.getWorker(swarmId, worker.review_of);
-      if (boundAuthor) {
-        isReReview = this.db
-          .listWorkerDeliverables(boundAuthor.id)
-          .some((d) => this.db.listDeliverableReviews(d.id).length > 0);
+    const authorId = pinned?.authorId ?? (worker.review_of ? this.db.getWorker(swarmId, worker.review_of)?.id : undefined);
+    const current = authorId ? this.db.getOpenDeliverable(authorId) : null;
+    let isReReview = false;
+    if (current?.source_oid && (!pinned || (pinned.deliverableId === current.id && sameOid(pinned.sourceOid, current.source_oid)))) {
+      // An explicit brief selects a reviewer; it is not evidence that the first review happened.
+      for (const revision of this.db.listWorkerDeliverables(current.worker_id).reverse()) {
+        if (revision.revision_no > current.revision_no) continue;
+        if (revision.origin === "backfill") break;
+        if (revision.id !== current.id && (revision.state !== "superseded" ||
+            !sameOid(revision.start_oid, current.start_oid) || revision.target_ref !== current.target_ref)) break;
+        if (revision.source_oid && this.db.listDeliverableReviews(revision.id).some(r =>
+          sameOid(r.reviewed_oid, revision.source_oid) && hasEffectiveReviewEvidence(this.db, r))) {
+          isReReview = true;
+          break;
+        }
       }
     }
     const base = buildVerifierReviewProtocol({

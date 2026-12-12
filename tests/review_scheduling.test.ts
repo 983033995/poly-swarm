@@ -1068,14 +1068,21 @@ describe("review scheduling & delivery protocol gating", () => {
     db.updateWorkerBackend(swarm.id, revSame.name, "codex", "gpt-5", null);
 
     const c1 = await commitInAuthor(author, "e.ts", "export const e = 1;\n", "explicit commit");
+    // A coordinator can submit a clean revision and explicitly request its very
+    // first review. A missing-evidence reply does not complete that review.
+    db.submitDeliverableRevision({ worker_id: author.id, source_oid: c1 });
+    mode = "blocked";
     await engine.postMessage({
       swarm_id: swarm.id,
-      sender: author.name,
-      tag: "done",
-      text: `[done] @coordinator ${c1}`,
+      sender: "coordinator", tag: "brief", text: "[brief] @rev1 inspect the submitted revision",
     });
+    await waitForCondition(() => db.listBlackboardMessages(swarm.id).some(m => m.sender === "rev1" && m.tag === "blocked"));
+    assert.match(revCap[0]!.prompt, /Current review phase: FIRST-ROUND REVIEW/);
+    mode = "pass";
+    await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: "[brief] @rev1 evidence is now available" });
     await waitForCondition(() => db.getOpenDeliverable(author.id)?.state === "approved");
-    assert.equal(revCap.length, 1);
+    assert.equal(revCap.length, 2);
+    assert.match(revCap[1]!.prompt, /Current review phase: FIRST-ROUND REVIEW/);
 
     // Same-vendor G6 violator cannot be bypassed even by coordinator [brief] @rev-same.
     const badBrief = await engine.postMessage({
@@ -1098,7 +1105,7 @@ describe("review scheduling & delivery protocol gating", () => {
     });
     assert.deepEqual(dirtyBrief.woken, []);
     assert.deepEqual(dirtyBrief.review_dispatch, [{ reviewer: "rev1", status: "blocked", reason: "dirty_worktree" }]);
-    assert.equal(revCap.length, 1);
+    assert.equal(revCap.length, 2);
     fs.rmSync(path.join(author.workspace_path, "dirty.txt"));
 
     // Clean worktree + coordinator explicit [brief] @rev1 bypasses auto-dedup and runs RE-REVIEW on approved c1.
@@ -1111,8 +1118,8 @@ describe("review scheduling & delivery protocol gating", () => {
       text: "[brief] @rev1 re-check commit thoroughly",
     });
     assert.deepEqual(explicitBrief.woken, ["rev1"]);
-    await waitForCondition(() => revCap.length === 2 && db.getWorker(swarm.id, "rev1")?.state === "waiting");
-    assert.match(revCap[1]!.prompt, /RE-REVIEW/);
+    await waitForCondition(() => revCap.length === 3 && db.getWorker(swarm.id, "rev1")?.state === "waiting");
+    assert.match(revCap[2]!.prompt, /Current review phase: RE-REVIEW/);
 
     assert.equal(db.getOpenDeliverable(author.id)?.state, "approved", "prior review_pass must not be revoked on [blocked]");
     const warnMsg = db.listBlackboardMessages(swarm.id).find(
