@@ -344,6 +344,25 @@ fs.writeFileSync(file,JSON.stringify(a));
     await assert.rejects(managed.prepareForLaunch(id), /Authorize this account again/);
   });
 
+  it("returns the other model catalogs while a single backend stalls", async (t) => {
+    const dir = makeTempDir("poly-catalog-timeout-");
+    const db = new PolySwarmDB(dir);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(dir, "config.json")) });
+    try {
+      // Model discovery is local-fixture only; no installed vendor binary is invoked.
+      t.mock.method(engine.registry, "get", (id: string) => ({
+        listAvailableModels: () => id === "agy" ? new Promise(() => {})
+          : Promise.resolve([{ id: "fixture-model", label: "fixture model", source: "detected" }]),
+      }));
+      const catalogs = await engine.listAllBackendModels(true);
+      assert.ok(catalogs.agy?.some(m => m.source === "fallback"));
+      assert.ok(catalogs.codex?.some(m => m.id === "fixture-model" && m.source === "detected"));
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   it("migrates legacy seats and keeps AGY company settings, execution and usage separate", { skip: process.platform !== "darwin" }, async () => {
     const dataDir = makeTempDir("poly-agy-");
     const source = fs.realpathSync(makeTempDir("poly-agy-vault-"));
@@ -485,12 +504,14 @@ console.log(JSON.stringify({type:"result", conversation_id:login, result: "@coor
       { change: "none", status: "completed", error: "none" },
       { change: "disable", status: "failed", error: "config_error", message: /company is disabled/ },
       { change: "cooldown", status: "failed", error: "config_error", message: /company is cooling down/ },
+      { change: "sandbox", status: "failed", error: "config_error", message: /Strict OS sandbox policy/ },
       { change: "cancel", status: "cancelled", error: "cancelled" },
       { change: "finish", status: "cancelled", error: "cancelled" },
     ] as const;
 
-    for (const role of ["author", "researcher"] as const) {
+    for (const role of ["author", "researcher", "verifier"] as const) {
       for (const outcome of outcomes) {
+        if (outcome.change === "sandbox" && role !== "verifier") continue;
         await t.test(role + ": " + outcome.change, async (fixture) => {
           const dir = makeTempDir("poly-agy-renewal-gate-");
           const db = new PolySwarmDB(dir);
@@ -523,6 +544,11 @@ console.log(JSON.stringify({type:"result", conversation_id:login, result: "@coor
               engine.handleCompaniesRequest({ op: "update", id: companyId, config: { enabled: false } });
             }
             if (outcome.change === "cooldown") db.setAgyCompanyCooldown(companyId, Date.now() + 60_000);
+            if (outcome.change === "sandbox") {
+              engine.updateDispatchPolicy({
+                scope: "session", swarm_id: swarm.id, patch: { require_os_sandbox_for_formal_merge: true },
+              });
+            }
             if (outcome.change === "cancel") {
               db.disableAgyCompany(companyId);
               assert.equal(engine.cancelWorkerTurn(swarm.id, worker.name), true);
@@ -1866,6 +1892,76 @@ console.log(JSON.stringify({
     }
   });
 
+  it("uses only the terminal Codex author reply to recognize a formal delivery", async () => {
+    const repo = await initTempRepo();
+    const db = new PolySwarmDB(makeTempDir("poly-delivery-output-data-"));
+    const fakeCodex = path.join(makeTempDir("poly-delivery-output-bin-"), "fake-codex.mjs");
+    fs.writeFileSync(fakeCodex, `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli fixture");
+  process.exit(0);
+}
+readFileSync(0, "utf8");
+const replyMode = readFileSync("app.ts", "utf8");
+const premature = replyMode.includes("author-progress");
+const terminalBlocked = replyMode.includes("author-progress-blocked");
+const sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+const message = (text, phase) =>
+  emit({ type: "item.completed", item: { type: "agent_message", text, phase } });
+message(premature ? "[done] commit: " + sha + "\\n" : "[update] Inspecting the revision.", "commentary");
+message(terminalBlocked ? "[blocked] Input needed before delivery." : premature ? "Still checking the revision." : "[done] commit: " + sha, "final_answer");
+emit({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } });
+`, { mode: 0o755 });
+    const config: PolySwarmConfig = {
+      ...loadPolySwarmConfig("/nonexistent-path"),
+      backends: { codex: { command: fakeCodex } },
+    };
+    const engine = new PolySwarmEngine({ db, config });
+    try {
+      await engine.refreshBackends();
+      const swarm = await engine.createSwarm({ title: "Author delivery framing", repo_root: repo, base_branch: "main" });
+      for (const [name, brief, tag] of [
+        ["author-terminal", "fixture-terminal-done", "done"],
+        ["author-progress", "fixture-progress-only", "update"],
+        ["author-progress-blocked", "fixture-terminal-blocked", "blocked"],
+      ] as const) {
+        const { worker } = await engine.addWorker({
+          swarm_id: swarm.id, name, role: "author", backend: "codex", workspace_mode: "share", brief: "",
+        });
+        fs.writeFileSync(path.join(worker.workspace_path, "app.ts"), `export const author = ${JSON.stringify(name)};\n`);
+        await runGit(worker.workspace_path, ["add", "app.ts"]);
+        await runGit(worker.workspace_path, ["commit", "-m", "Deliver fixture revision"]);
+        const sha = (await runGit(worker.workspace_path, ["rev-parse", "HEAD"])).stdout.trim();
+        await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: `@${name} ${brief}` });
+        const deliveryMessage = () => db.readBoardTail(swarm.id).find((message) => message.sender === name && message.turn_id);
+        await waitForCondition(() => Boolean(deliveryMessage()));
+        const message = deliveryMessage()!;
+        assert.equal(message.tag, tag, message.text);
+        const revision = db.getOpenDeliverable(worker.id);
+        // This commit predates the worker turn. A terminal refusal preserves
+        // it in the checkout without registering it as a submitted delivery.
+        assert.equal((await runGit(worker.workspace_path, ["rev-parse", "HEAD"])).stdout.trim(), sha);
+        if (tag === "blocked") {
+          assert.equal(revision?.state, "draft");
+          assert.equal(revision?.source_oid, null);
+        } else {
+          assert.equal(revision?.source_oid, sha);
+        }
+        assert.equal(revision?.submit_seq, tag === "done" ? message.seq : null);
+        if (tag === "done") assert.equal(message.text, `@coordinator [done] commit: ${sha}`);
+        if (tag === "blocked") assert.equal(message.text, "@coordinator [blocked] Input needed before delivery.");
+      }
+    } finally {
+      engine.shutdown();
+      const active = (engine as unknown as { activeTurnPromises: Map<string, Promise<unknown>> }).activeTurnPromises;
+      await Promise.allSettled([...active.values()]);
+      db.close();
+    }
+  });
+
   it("resumes pending dispatches on restart while warning instead of re-running uncertain write dispatches", async () => {
     const repo = await initTempRepo();
     const dataDir = makeTempDir("poly-eng-resume-data-");
@@ -2467,9 +2563,15 @@ console.log(JSON.stringify({
     const engine = new PolySwarmEngine({ db, config });
     installApprovalMock(engine);
     let approvalRequests = 0;
+    let pendingNotice: ReturnType<typeof engine.waitForBoard> | undefined;
     const requestApproval = engine.approvals.requestApproval.bind(engine.approvals);
     engine.approvals.requestApproval = (async (...args: Parameters<typeof engine.approvals.requestApproval>) => {
       approvalRequests += 1;
+      const id = args[0].swarmId;
+      pendingNotice = engine.waitForBoard({
+        swarm_id: id, since: db.readBoardTail(id, 1)[0]?.seq ?? 0,
+        mentions_only_for: "coordinator", timeout_ms: 5000,
+      });
       return requestApproval(...args);
     }) as typeof engine.approvals.requestApproval;
     try {
@@ -2487,6 +2589,12 @@ console.log(JSON.stringify({
       const dash = await engine.getDashboardSnapshot(swarm.id);
       assert.equal(dash.pending_approval_count, 1);
       assert.equal(dash.pending_approvals?.[0]?.title, "Edit app.ts");
+      assert.equal(dash.ui_focus.worker_name, "dev");
+      assert.ok(pendingNotice);
+      const notices = await pendingNotice;
+      const notice = notices.find(m => m.tag === "system" && m.text.includes("等待工具审批"));
+      assert.ok(notice);
+      assert.doesNotMatch(notice.text, /Edit app|patch <script>|action_token/);
       assert.equal(dash.ui_action_token, engine.getUiActionToken());
       assert.equal(dash.workers.find((worker) => worker.name === "dev")?.pending_approval_count, 1);
       assert.equal(dash.workers.find((worker) => worker.name === "dev")?.takeover?.supported, false);
@@ -3723,6 +3831,107 @@ console.log(JSON.stringify({ type: "result", session_id: "qd-eng-1", result: "@c
       assert.equal(engine.getUiFocus(swA.id).workbench_alive, false, "expires once elapsed >= WORKBENCH_HEARTBEAT_TTL_MS");
     } finally {
       engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("stores workspace symbol locations as uncommitted-capable data, not source content", async () => {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-workspace-lookup-");
+    const db = new PolySwarmDB(dataDir);
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(dataDir, "backends.json")) });
+    try {
+      const swarm = await engine.createSwarm({ title: "Workspace lookup", repo_root: repo });
+      const src = path.join(repo, "src");
+      fs.mkdirSync(src);
+      fs.writeFileSync(path.join(src, "uncommitted.ts"), "const SecretValue = 'never include file contents';\nclass RequestedSymbol {}\n");
+      const { worker } = await engine.addWorker({
+        swarm_id: swarm.id,
+        name: "researcher",
+        backend: "mock",
+        role: "researcher",
+        workspace_mode: "inherit",
+        brief: "Locate the symbol.",
+        deferWake: true,
+        inputs: { workspace_lookups: [{ directory: "src", symbol: "RequestedSymbol" }] },
+      });
+      const inputs = db.getAppKv<{ workspaceLookupResults?: string }>(`worker-inputs:${worker.id}`);
+      assert.equal(inputs?.workspaceLookupResults, 'RequestedSymbol in src: "src/uncommitted.ts":2');
+      assert.ok(!inputs?.workspaceLookupResults?.includes("never include file contents"));
+      await assert.rejects(engine.addWorker({
+        swarm_id: swarm.id,
+        name: "writer",
+        backend: "mock",
+        role: "author",
+        workspace_mode: "inherit",
+        brief: "Invalid search role.",
+        deferWake: true,
+        inputs: { workspace_lookups: [{ directory: "src", symbol: "RequestedSymbol" }] },
+      }), /inherited researcher or verifier workspace/);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("adds a metadata-only fixed-SHA summary to ordinary bound Qoder reviews", async () => {
+    const repo = await initTempRepo();
+    const base = (await runGit(repo, ["rev-parse", "HEAD"])).stdout.trim();
+    fs.mkdirSync(path.join(repo, "src"));
+    fs.writeFileSync(path.join(repo, "src", "changed.ts"), "export const REVIEW_ONLY_MARKER = 'private source text';\\n");
+    await runGit(repo, ["add", "src/changed.ts"]);
+    await runGit(repo, ["commit", "-m", "fixture review revision"]);
+    const target = (await runGit(repo, ["rev-parse", "HEAD"])).stdout.trim();
+    const dataDir = makeTempDir("poly-ordinary-review-summary-");
+    const db = new PolySwarmDB(dataDir);
+    const registry = new AdapterRegistry();
+    const originalGet = registry.get.bind(registry);
+    const prompts: string[] = [];
+    registry.get = ((backend: BackendId): WorkerAdapter => {
+      const adapter = originalGet(backend);
+      if (backend !== "qoder") return adapter;
+      return {
+        ...adapter,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          prompts.push(input.prompt);
+          return originalGet("mock").runTurn({ ...input, prompt: '[MOCK:{"text":"[update] reviewed"}]' });
+        },
+      };
+    }) as AdapterRegistry["get"];
+    const engine = new PolySwarmEngine({
+      db,
+      registry,
+      config: {
+        ...loadPolySwarmConfig(path.join(dataDir, "backends.json")),
+        backends: { qoder: { enabled: true } },
+      },
+    });
+    try {
+      const swarm = await engine.createSwarm({ title: "Ordinary review summary", repo_root: repo });
+      const { worker: author } = await engine.addWorker({
+        swarm_id: swarm.id, name: "author", backend: "mock", role: "author", workspace_mode: "inherit",
+        brief: "Submitted fixture revision.", deferWake: true,
+      });
+      db.submitDeliverableRevision({ worker_id: author.id, source_oid: target, start_oid: base });
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "reviewer", backend: "qoder", role: "verifier", review_of: author.name,
+        workspace_mode: "inherit", brief: "Ordinary review seat.", deferWake: true,
+      });
+      await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", tag: "update", text: "@reviewer Check the submitted revision for orientation.",
+      });
+      await waitForCondition(() => prompts.length === 1);
+      assert.ok(prompts[0]!.includes(`base ${base} and commit ${target}`));
+      assert.ok(prompts[0]!.includes("src/changed.ts"));
+      assert.ok(prompts[0]!.includes("Ordinary review orientation only"));
+      assert.ok(prompts[0]!.includes("NOT a diff"));
+      assert.ok(prompts[0]!.includes("cannot establish source contents") || prompts[0]!.includes("does NOT establish source contents"));
+      assert.ok(!prompts[0]!.includes("private source text"));
+      assert.ok(!prompts[0]!.includes("BEGIN GIT DIFF"));
+    } finally {
+      engine.shutdown();
+      const active = (engine as unknown as { activeTurnPromises: Map<string, Promise<unknown>> }).activeTurnPromises;
+      await Promise.allSettled([...active.values()]);
       db.close();
     }
   });

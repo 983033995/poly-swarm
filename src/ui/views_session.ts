@@ -1,3 +1,4 @@
+import { accessDescription } from "../shared/worker_access.js";
 import { buildConversationBlocks, coalesceEvents, extractTurnPrompt, formatToolPayload, isMissingReadFileResult, summarizeToolStep, type CoalescedEvent, type ConversationBlock } from "./trace_model.js";
 
 import type {
@@ -100,6 +101,8 @@ function lifecycleBadgeText(key: string, count: number | null): LifecycleBadgeTe
       return { text: zh ? "待审校" : "Awaiting review", tone: "info" };
     case "changes_requested":
       return { text: zh ? "需返修" : "Changes requested", tone: "err" };
+    case "unsubmitted_draft":
+      return { text: zh ? "未提交草稿" : "Unsubmitted draft", tone: "warn" };
     case "coding":
       return { text: zh ? "编码中" : "Coding", tone: "info" };
     case "superseded":
@@ -386,6 +389,7 @@ export function renderPendingApprovalCards(
       <div class="approval-card-title">${esc(t("toolApprovalTitle"))} · ${esc(item.title)}</div>
       <div class="approval-card-kinds"><span class="badge badge-warn">${esc(item.action_kind)}</span><span class="badge">${label("pendingApproval")}</span></div>
       <pre class="approval-preview">${esc(item.preview)}</pre>
+      <small>${label("approvalScope")}</small>
       ${buttons.length ? `<div class="approval-actions">${buttons.join("")}</div>` : ""}
     </article>`;
   });
@@ -461,6 +465,85 @@ ${evidence ? `<p>${label("task.evidence")}: ${esc(evidence.worker_name ?? "")} $
     : evidence.sha ? `<code title="${esc(evidence.sha)}">${esc(evidence.shortSha)}</code>` : ""}</p>` : ""}</div>`;
 }
 
+/** Render P0 repeat-blocker pause metadata and bound single-wake repair form. */
+export function renderRepeatRepairGateCard(
+  w: WorkerSummary,
+  readOnly: boolean,
+  scope: "deliv" | "detail",
+): string {
+  const gate = w.repeat_repair_gate;
+  if (!gate) return "";
+  const shortSha = (sha: string) => (sha ? sha.slice(0, 7) : "—");
+  const isScheduled = gate.status === "scheduled";
+  const statusBadge = isScheduled
+    ? `<span class="badge badge-info">${words("定向返修已放行（单次）", "Bound repair dispatched (1x)")}</span>`
+    : `<span class="badge badge-err">${words("重复阻断暂停", "Repeat-blocker paused")}</span>`;
+  const locked = readOnly || w.state === "killed" || (Boolean(w.seat_state) && w.seat_state !== "active");
+  const idPrefix = `repair-${esc(scope)}-${esc(w.name)}`;
+  const ch = esc(w.channels[0] || "main");
+  const findingField = gate.finding_ids.length > 0
+    ? `<select id="${idPrefix}-finding" data-repair-field="finding_id">${gate.finding_ids.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join("")}</select>`
+    : `<input id="${idPrefix}-finding" type="text" data-repair-field="finding_id" placeholder="Finding-ID" />`;
+  const formHtml = !isScheduled && !locked
+    ? `<details class="repeat-repair-details">
+  <summary>${words("提交绑定当前裁决的定向返修单（仅唤醒一次）", "Submit bound repair brief (single wake)")}</summary>
+  <div class="repeat-repair-form" data-repair-form data-worker="${esc(w.name)}" data-target-sha="${esc(gate.source_oid)}" data-verdict-seq="${esc(gate.verdict_seq)}" data-channel="${ch}">
+    <div class="repeat-repair-meta">
+      <span>${words("绑定 SHA", "Target SHA")}: <code title="${esc(gate.source_oid)}">${esc(shortSha(gate.source_oid))}</code></span>
+      <span>${words("生效裁决", "Verdict")}: <strong>#${esc(gate.verdict_seq)}</strong></span>
+    </div>
+    <label class="repeat-repair-field"><span>${words("Finding-ID（必填）", "Finding-ID (required)")}</span>${findingField}</label>
+    <label class="repeat-repair-field"><span>${words("失守规则 / 契约（必填）", "Violated rule / contract (required)")}</span><input id="${idPrefix}-rule" type="text" data-repair-field="violated_rule" placeholder="${words("写明本次复发违背的规则或接口契约", "State the violated rule or invariant")}" /></label>
+    <label class="repeat-repair-field"><span>${words("应拦反例（必填）", "Blocked counterexample (required)")}</span><textarea id="${idPrefix}-counter" rows="2" data-repair-field="blocked_counterexample" placeholder="${words("写明必须被拦截的失败/越权/回归场景", "Describe the case that must be blocked")}"></textarea></label>
+    <label class="repeat-repair-field"><span>${words("应保正例（必填）", "Preserved positive case (required)")}</span><textarea id="${idPrefix}-positive" rows="2" data-repair-field="preserved_positive_case" placeholder="${words("写明不得误伤的正常流程或既有行为", "Describe valid behavior that must keep working")}"></textarea></label>
+    <label class="repeat-repair-field"><span>${words("复验方式与通过条件（必填）", "Re-verification method & criteria (required)")}</span><input id="${idPrefix}-verify" type="text" data-repair-field="reverification" placeholder="${words("例如：单测用例、构建/类型检查或复审检查点", "e.g., unit test, typecheck/build, review check")}" /></label>
+    <label class="repeat-repair-field"><span>${words("范围边界 / 补充约束（可选）", "Constraints / notes (optional)")}</span><input id="${idPrefix}-constraints" type="text" data-repair-field="constraints" placeholder="${words("例如：禁止改动无关文件", "e.g., do not touch unrelated files")}" /></label>
+    <div class="pill-row">
+      <button ${buttonAttrs("submit-repair-recovery", "btn btn-sm-pad btn-primary")} data-worker="${esc(w.name)}">${words("发送定向返修单并唤醒一次", "Dispatch bound repair (wake once)")}</button>
+      <button ${buttonAttrs("open-switch")} data-worker="${esc(w.name)}">${label("reassign")}</button>
+    </div>
+  </div>
+</details>`
+    : "";
+  const guidance = isScheduled
+    ? `<div class="muted">${words(`已于 #${gate.scheduled_seq ?? "?"} 放行单次定向返修；重复或过期返修单不再唤醒。`, `Single targeted repair dispatched at #${gate.scheduled_seq ?? "?"}; duplicates and stale briefs will not wake again.`)}</div>`
+    : `<div class="muted">${words("普通点名、广播及不完整/过期返修不会自动唤醒该作者；可在此填写定向返修单（仅唤醒一次）、点击「换人」，或让原审校员同 SHA 补证。", "Ordinary mentions, broadcasts, and incomplete/stale briefs will not wake this author. Submit a bound repair brief below (single wake), reassign the seat, or request same-SHA re-review.")}</div>`;
+  return `<section class="repeat-repair-card${isScheduled ? " is-scheduled" : ""}" aria-label="${words("重复阻断返修门禁", "Repeat-blocker repair gate")}">
+  <div class="repeat-repair-meta">${statusBadge}<span>Finding: <code>${esc(gate.finding_ids.join(", ") || "—")}</code></span><span>SHA <code title="${esc(gate.source_oid)}">${esc(shortSha(gate.source_oid))}</code> #${esc(gate.verdict_seq)}</span><span>${words("前次", "Prev")}: <code title="${esc(gate.previous_oid)}">${esc(shortSha(gate.previous_oid))}</code> #${esc(gate.previous_seq)}</span>${gate.stall_seq ? jump(gate.stall_seq) : ""}${gate.scheduled_seq ? jump(gate.scheduled_seq) : ""}</div>
+  ${guidance}
+  ${formHtml}
+</section>`;
+}
+
+function safeDraftFileLabels(paths: string[]): string[] {
+  return [...new Set(paths.map((raw) => {
+    const normalized = raw.replace(/\\/g, "/").replace(/[\u0000-\u001f\u007f]/g, "").replace(/^\.\//, "");
+    if (!normalized || normalized.startsWith("/") || /^[a-z]:\//i.test(normalized) || normalized.split("/").includes("..")) return null;
+    return normalized.length <= 160 ? normalized : `${normalized.slice(0, 157)}…`;
+  }).filter((value): value is string => Boolean(value)))].slice(0, 8);
+}
+
+function renderUnsubmittedBlockedDraft(
+  dirtyFiles: string[],
+  ...diagnostics: Array<string | null | undefined>
+): string {
+  const detail = diagnostics.filter(Boolean).join(" ");
+  const permissionRejected = /index\.lock/i.test(detail) && /(operation not permitted|permission denied|eacces|eperm)/i.test(detail);
+  const files = safeDraftFileLabels(dirtyFiles);
+  const fileList = files.length
+    ? `<ul>${files.map((file) => `<li><code>${esc(file)}</code></li>`).join("")}${dirtyFiles.length > files.length ? `<li>${esc(words(`另有 ${dirtyFiles.length - files.length} 个文件`, `${dirtyFiles.length - files.length} more files`))}</li>` : ""}</ul>`
+    : `<p>${words("工作区有未提交改动，文件清单暂不可用。", "The workspace has uncommitted changes; the file list is unavailable.")}</p>`;
+  const failure = permissionRejected
+    ? words("失败线索：报告显示 Git 无法写入 index.lock，请核对暂存命令回执。", "Reported issue: Git could not write index.lock. Check the staging command receipt.")
+    : words("失败步骤：作者提交未完成。", "Failed step: the author submission did not complete.");
+  return `<div class="deliverable-blocked-banner" role="status">
+<strong>${words("交付仍是草稿", "Delivery remains a draft")}</strong>
+${fileList}
+<p>${esc(failure)} ${words("这份草稿未生成提交 SHA，因此尚未触发正式审校。", "This draft has no submission SHA, so formal review has not started for this draft.")}</p>
+<p>${words("下一步负责人：协调者可用 scripts/export-draft.mjs 按文件导出草稿，交给有权限的人在独立工作区提交并按新 SHA 送审；原任务不会因这次拒绝自动重试。", "Next responsible: the coordinator can export selected files with scripts/export-draft.mjs for an authorized person to commit separately and submit for review at the new SHA. This refused task will not be retried automatically.")}</p>
+</div>`;
+}
+
 export function renderDeliverablesPanel(snap: DashboardSnapshot, readOnly: boolean): string {
   const rows = projectDeliverables(snap);
   const task = projectTeamTaskCard(snap);
@@ -477,42 +560,65 @@ ${rows.map((item) => {
     const worker = esc(item.workerName);
     const disabled = item.canMerge ? "" : "disabled";
     const evidence = snap.deliverables?.[item.workerName];
+    const visibleDirtyFiles = safeDraftFileLabels(item.dirtyFiles);
     const latestReviewTag = evidence?.latest_review?.tag ?? null;
-    const hasDrift = Boolean(item.headSha && item.reviewedSha && item.headSha !== item.reviewedSha) || (!item.merged && item.status === "stale");
-    const blockedMsg = [...boardPool]
-      .reverse()
-      .find((m) => m.tag === "blocked" && (m.sender === item.workerName || m.text.toLowerCase().includes(`@${item.workerName.toLowerCase()}`)));
-    const reviewStatusBadge = latestReviewTag === "review_pass" && !hasDrift && !item.independentReviewNeeded
+    const seatWorker = snap.workers.find((candidate) => candidate.name === item.workerName);
+    const latestTurn = seatWorker?.latest_turn;
+    const blockedMsg = latestTurn && latestTurn.status !== "running"
+      ? [...boardPool]
+          .filter((m) => m.tag === "blocked" && (m.sender === item.workerName || m.text.toLowerCase().includes(`@${item.workerName.toLowerCase()}`)))
+          .filter((m) => m.turn_id === latestTurn.id || (!m.turn_id && latestTurn.trigger_seq != null && m.seq > latestTurn.trigger_seq))
+          .sort((a, b) => b.seq - a.seq)[0]
+      : undefined;
+    const reviewStartedForDraft = Boolean(
+      (evidence?.latest_review && blockedMsg && evidence.latest_review.seq > blockedMsg.seq) ||
+      snap.workers.some((candidate) => candidate.review_of === item.workerName &&
+        ((candidate.pending_dispatch_seq != null && blockedMsg != null && candidate.pending_dispatch_seq > blockedMsg.seq) ||
+          (candidate.state === "working" && candidate.latest_turn?.status === "running" &&
+            blockedMsg != null && candidate.latest_turn.trigger_seq != null && candidate.latest_turn.trigger_seq > blockedMsg.seq))),
+    );
+    const unsubmittedBlockedDraft = Boolean(
+      blockedMsg && !seatWorker?.pending_dispatch_seq && !reviewStartedForDraft && evidence?.lifecycle_state === "draft" && evidence.dirty === true,
+    );
+    const hasDrift = !unsubmittedBlockedDraft &&
+      (Boolean(item.headSha && item.reviewedSha && item.headSha !== item.reviewedSha) || (!item.merged && item.status === "stale"));
+    const reviewStatusBadge = unsubmittedBlockedDraft
+      ? ""
+      : latestReviewTag === "review_pass" && !hasDrift && !item.independentReviewNeeded
       ? badge("badge-ok", esc(words("独立只读审校 PASS", "Strict readonly review PASS")))
       : latestReviewTag === "review_fail"
         ? badge("badge-err", esc(words("审校未通过 FAIL", "Strict readonly review FAIL")))
         : !item.merged
           ? badge("badge-warn", esc(words("待独立只读审校 PENDING", "Strict readonly review PENDING")))
           : "";
-    const blockedBanner = blockedMsg
-      ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${esc(blockedMsg.text.replace(/\s+/g, " ").trim().slice(0, 140))}</div>`
+    const blockedBanner = unsubmittedBlockedDraft && evidence
+      ? renderUnsubmittedBlockedDraft(evidence.dirty_files, latestTurn?.error_message, seatWorker?.last_error, blockedMsg?.text)
+      : blockedMsg
+      ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${words("该席位报告阻塞；请由协调者核对本轮失败步骤。", "This seat reported a blocker; the coordinator should inspect this turn's failed step.")}</div>`
       : item.status === "review_failed"
         ? `<div class="deliverable-blocked-banner"><strong>[blocked]</strong> ${esc(words("审校未通过，合入已锁定。", "Review verdict FAIL; merge locked."))}</div>`
         : "";
+    const repeatGateCard = seatWorker && !unsubmittedBlockedDraft ? renderRepeatRepairGateCard(seatWorker, readOnly, "deliv") : "";
     return `<article class="deliverable-row delivery-${item.merged || item.canMerge ? "green" : "amber"}">
 <div class="section-head"><button ${buttonAttrs("open-worker-detail", "link-btn")} data-worker="${worker}" title="@${worker}">${esc(workerLabel)}</button>
 ${item.dirty === true ? badge("badge-warn", label("dirty")) : item.dirty === null ? badge("badge-warn", words("未核实", "Unverified")) : item.headSha ? badge("badge-ok", label("clean")) : ""}</div>
 <div class="mono">${esc(item.branch || "—")} → ${esc(item.targetBranch || "—")}</div>
-<div class="deliverable-sha-row mono"><span>HEAD <code title="${esc(item.headSha || "—")}">${esc(shortSha(item.headSha))}</code></span>${item.reviewedSha ? `<span>${esc(words("审校基准", "Reviewed"))} <code title="${esc(item.reviewedSha)}">${esc(shortSha(item.reviewedSha))}</code></span>` : ""}</div>
+${unsubmittedBlockedDraft ? `<div class="deliverable-sha-row mono">${words("交付提交 SHA", "Submission SHA")} —</div>` : `<div class="deliverable-sha-row mono"><span>HEAD <code title="${esc(item.headSha || "—")}">${esc(shortSha(item.headSha))}</code></span>${item.reviewedSha ? `<span>${esc(words("审校基准", "Reviewed"))} <code title="${esc(item.reviewedSha)}">${esc(shortSha(item.reviewedSha))}</code></span>` : ""}</div>`}
 <div class="pill-row">
 ${item.merged ? badge("badge-ok", esc(item.mergedCount > 1 ? `${words("已合入", "Merged")} ×${item.mergedCount}` : words("已合入", "Merged"))) : item.status === "accepted" ? badge("badge-ok", label("reviewPassed")) : ""}
 ${reviewStatusBadge}
 ${!item.merged && item.shaMatches ? badge("badge-ok", label("shaMatch")) : ""}
 ${hasDrift ? badge("badge-warn", esc(words("HEAD 已漂移 · 需重新审校", "HEAD drifted · re-review required"))) : ""}
-${!item.merged && snap.deliverables?.[item.workerName]?.latest_review?.tag === "review_fail" ? badge("badge-err", label("reviewFailed")) : ""}
-${item.independentReviewNeeded ? badge("badge-warn", label("independentReview")) : ""}
-${item.reviewSeq ? jump(item.reviewSeq) : ""}
+${!unsubmittedBlockedDraft && !item.merged && snap.deliverables?.[item.workerName]?.latest_review?.tag === "review_fail" ? badge("badge-err", label("reviewFailed")) : ""}
+${item.independentReviewNeeded && !unsubmittedBlockedDraft ? badge("badge-warn", label("independentReview")) : ""}
+${item.reviewSeq && !unsubmittedBlockedDraft ? jump(item.reviewSeq) : ""}
 </div>
 ${blockedBanner}
-${item.reviewText ? `<details><summary>${words("审校证据", "Review evidence")} · <code title="${esc(item.reviewedSha ?? "—")}">${esc(shortSha(item.reviewedSha))}</code></summary><p class="review-text">${esc(item.reviewText)}</p></details>` : ""}
-${item.dirtyFiles.length ? `<div class="muted mono">${item.dirtyFiles.map(esc).join(" · ")}</div>` : ""}
+${repeatGateCard}
+${item.reviewText && !unsubmittedBlockedDraft ? `<details><summary>${words("审校证据", "Review evidence")} · <code title="${esc(item.reviewedSha ?? "—")}">${esc(shortSha(item.reviewedSha))}</code></summary><p class="review-text">${esc(item.reviewText)}</p></details>` : ""}
+${visibleDirtyFiles.length ? `<div class="muted mono">${visibleDirtyFiles.map(esc).join(" · ")}</div>` : item.dirtyFiles.length ? `<div class="muted">${words("部分文件路径已隐藏", "Some file paths are hidden")}</div>` : ""}
 ${readOnly ? "" : `<div class="pill-row">
-${item.independentReviewNeeded ? `<button ${buttonAttrs("review-candidates")} data-worker="${worker}">${label("reviewCandidates")}</button>` : ""}
+${item.independentReviewNeeded && !unsubmittedBlockedDraft ? `<button ${buttonAttrs("review-candidates")} data-worker="${worker}">${label("reviewCandidates")}</button>` : ""}
 <button ${buttonAttrs("copy-merge")} data-worker="${worker}" ${disabled}>${label("copyMerge")}</button>
 <button ${buttonAttrs("safe-merge", "btn btn-sm-pad btn-primary delivery-cta")} data-worker="${worker}" data-expected-sha="${esc(item.headSha || "")}" ${disabled}>${label("safeMerge")}</button>
 </div>`}</article>`;
@@ -992,7 +1098,8 @@ export const CHAT_EVENT_PAGE_SIZE = 500;
 
 const tr = words;
 
-function turnStatusMeta(status: string): { label: string; cls: string } {
+function turnStatusMeta(status: string, errorKind?: string): { label: string; cls: string } {
+  if (errorKind === "evidence_missing") return {label: tr("待补证","Evidence needed"), cls:"badge-warn"};
   if (status === "completed") return { label: "本轮已结束", cls: "badge-ok" };
   if (status === "running") return { label: "执行中", cls: "badge-info" };
   if (status === "cancelled") return { label: "已取消", cls: "badge-warn" };
@@ -1280,7 +1387,7 @@ function renderChatView(
         ? `<div class="muted">${turn.status === "running" ? "正在等待模型响应..." : "(本轮无可见文本输出)"}</div>`
         : "";
 
-      const st = turnStatusMeta(turn.status);
+      const st = turnStatusMeta(turn.status,turn.error_kind);
 
       return `<div class="chat-turn">
 <div class="chat-prompt-wrap">
@@ -1428,7 +1535,7 @@ ${offset ? `<span>${esc(offset)}</span>` : ""}
 
   return `
     ${turnsBar}
-    ${currentTurn ? `<div class="trace-status ${turnStatusMeta(currentTurn.status).cls}"><strong>${esc(turnStatusMeta(currentTurn.status).label)}</strong><span>${esc(currentTurn.error_message || `${fmtDuration(currentTurn.duration_ms)} · ${currentTurn.tool_calls_count} tools`)}</span></div>` : ""}
+    ${currentTurn ? `<div class="trace-status ${turnStatusMeta(currentTurn.status,currentTurn.error_kind).cls}"><strong>${esc(turnStatusMeta(currentTurn.status,currentTurn.error_kind).label)}</strong><span>${esc(currentTurn.error_message || `${fmtDuration(currentTurn.duration_ms)} · ${currentTurn.tool_calls_count} tools`)}</span></div>` : ""}
     ${rawPromptBox}
     <div class="trace-feed">${eventsHtml}</div>
     ${traceWindowNoticeHtml}
@@ -1471,6 +1578,7 @@ export function renderEmployeeDetail(state: EmployeeDetailState, w: WorkerSummar
     [tr("工位分支", "Seat branch"), w.worktree_branch ?? w.workspace_mode],
     [tr("配置来源", "Policy source"), policyLayerShortLabel(w.policy_source)],
   ];
+  if (w.work_access) metaRows.push([tr("本次分工", "Task access"), accessDescription(w.work_access, getLanguage() === "en")]);
   const liveCounts = diff && diffMode !== "replayed" ? diffCounts(diff) : null;
   const replayCounts = diff?.merged_stat ? statCounts(diff.merged_stat) : null;
   const summary = diffMode === "replayed" ? replayCounts : liveCounts;
@@ -1514,6 +1622,7 @@ ${diff ? `<div class="mono">HEAD ${esc(diff.head_sha ?? "—")}</div><div class=
     </header>
     <div class="detail-actions">${([["follow-up","followUp"],["open-switch","reassign"],["kill","release"],["cancel","interrupt"]] as const).map(([action,key]) => `<button ${buttonAttrs(action)} data-worker="${esc(w.name)}" ${disabled || (action === "cancel" && w.state !== "working" ? "disabled" : "")}>${label(key)}</button>`).join("")}<button ${buttonAttrs("takeover")} data-worker="${esc(w.name)}" title="${esc(w.takeover?.reason ?? "")}" ${takeoverDisabled}>${label("takeover")}</button>${canRetire ? `<button ${buttonAttrs("retire-worker")} data-worker="${esc(w.name)}" ${disabled}>${words("退役", "Retire")}</button>` : ""}${canDiscard ? `<button ${buttonAttrs("discard-worker")} data-worker="${esc(w.name)}" ${disabled}>${words("废弃交付", "Discard")}</button>` : ""}</div>
     ${approvalCards}
+    ${renderRepeatRepairGateCard(w, Boolean(state.readOnly || state.historyBrowsingMode), "detail")}
     <nav class="top-nav">${tab("chat", "conversation")}${tab("trace", "trace")}${tab("config", "configDiff")}</nav>
     ${state.detailViewMode === "config" ? config : state.detailViewMode === "trace" ? renderTraceView(state, detail) : `
       ${renderChatView(state, w, detail, snap)}

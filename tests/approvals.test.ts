@@ -113,6 +113,11 @@ describe("ApprovalManager readonly policy", () => {
       );
       assert.equal(nested.decision, "allow_once");
 
+      fs.symlinkSync(path.join(workspace, "src"), path.join(workspace, "source-alias"), "dir");
+      const linked = await manager.requestApproval(ctx(db, workspace),
+        request({ rpcId: "local-alias", rawTargetPaths: ["source-alias/a.ts"] }));
+      assert.equal(linked.decision, "allow_once");
+
       for (const rawTargetPaths of [["../secret"], ["/etc/passwd"], ["src/../../outside"]]) {
         const blocked = await manager.requestApproval(
           ctx(db, workspace),

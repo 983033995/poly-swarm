@@ -24,7 +24,14 @@ import type {
   WorkspaceMode,
 } from "../shared/types.js";
 import {
+  STUDIO_AVATAR_URIS,
+  STUDIO_BG_URI,
+  STUDIO_DESK_GIFS,
+  STUDIO_DESK_STATIC_URIS,
+} from "./assets_studio.generated.js";
+import {
   backendColor,
+  registerStudioAssets,
   renderBackendLogoDataUri,
   renderBrandLogoSvg,
   renderEmployeeAvatarSvg,
@@ -39,6 +46,13 @@ import opencodeLogo from "./assets/agent-logos/opencode.webp";
 import qoderLogo from "./assets/agent-logos/qoder.webp";
 import traeLogo from "./assets/agent-logos/trae.webp";
 import { isReadonlyBuiltinIdentity, READONLY_BUILTIN_IDENTITY_IDS } from "../shared/role_skills.js";
+
+registerStudioAssets({
+  bgUri: STUDIO_BG_URI,
+  avatars: STUDIO_AVATAR_URIS,
+  deskGifs: STUDIO_DESK_GIFS,
+  deskStaticUris: STUDIO_DESK_STATIC_URIS,
+});
 import {
   buildDefaultTeamFlowProfile,
   detectHostContext,
@@ -394,7 +408,7 @@ export function renderCompanyEditorModal(snap: DashboardSnapshot, draft: Company
     : draft.existingHasEnvFile ? label("existingEnvHint") : words("可选，绝对路径", "Optional, absolute path");
   return `<div class="drawer-scrim staff-modal-scrim" data-action="close-company-editor">
     <section class="panel-card staff-editor-modal company-editor-modal" role="dialog" aria-modal="true"
-      aria-label="${isCreate ? label("registerCompany") : words("编辑公司", "Edit company")}" onclick="event.stopPropagation()">
+      aria-label="${isCreate ? label("registerCompany") : words("编辑公司", "Edit company")}">
       <header class="section-head"><h3>${isCreate ? label("registerCompany") : `${words("编辑公司", "Edit company")} · ${esc(draft.name)}`}</h3>
         <button type="button" class="btn btn-icon" data-action="close-company-editor" aria-label="${label("cancel")}">×</button></header>
       <div class="staff-editor-form">
@@ -494,7 +508,7 @@ export function renderCustomAgentEditorModal(draft: CustomAgentEditorDraft | nul
       : words("留空保持不变", "Leave blank to keep");
   return `<div class="drawer-scrim staff-modal-scrim" data-action="close-custom-agent-editor">
     <section class="panel-card staff-editor-modal custom-agent-editor-modal" role="dialog" aria-modal="true"
-      aria-label="${isCreate ? words("新增自定义 Agent", "Add custom agent") : words("编辑自定义 Agent", "Edit custom agent")}" onclick="event.stopPropagation()">
+      aria-label="${isCreate ? words("新增自定义 Agent", "Add custom agent") : words("编辑自定义 Agent", "Edit custom agent")}">
       <header class="section-head"><h3>${isCreate ? words("新增自定义 Agent", "Add custom agent") : `${words("编辑自定义 Agent", "Edit custom agent")} · ${esc(draft.id)}`}</h3>
         <button type="button" class="btn btn-icon" data-action="close-custom-agent-editor" aria-label="${label("cancel")}">×</button></header>
       <div class="staff-editor-form">
@@ -977,7 +991,7 @@ export function renderAgyCompanyImport(params: {
   const accounts = params.accounts.filter((a) => !existing.has(`agy-${a.id}`));
   return `<div class="drawer-scrim staff-modal-scrim" data-action="close-agy-company-import">
     <section class="panel-card staff-editor-modal agy-company-import" role="dialog" aria-modal="true"
-      aria-label="${words("添加账号公司", "Add account companies")}" onclick="event.stopPropagation()">
+      aria-label="${words("添加账号公司", "Add account companies")}">
       <header class="section-head"><h3>${words("添加 Antigravity 外包公司", "Add Antigravity companies")}</h3>
         <button type="button" class="btn btn-icon" data-action="close-agy-company-import" aria-label="${label("cancel")}">×</button></header>
       <div class="staff-editor-form">
@@ -1104,7 +1118,7 @@ export function renderStaffEditorModal(params: {
     return "";
   })();
   return `<div class="drawer-scrim staff-modal-scrim" role="presentation" data-action="close-staff-modal">
-    <section class="panel-card staff-editor-modal" role="dialog" aria-modal="true" aria-label="${isCreate ? label("recruitStaff") : label("editProfile")}" onclick="event.stopPropagation()">
+    <section class="panel-card staff-editor-modal" role="dialog" aria-modal="true" aria-label="${isCreate ? label("recruitStaff") : label("editProfile")}">
       <header class="section-head">
         <h3>${isCreate ? label("recruitStaff") : `${label("editProfile")} · ${esc(d.name || d.id)}`}</h3>
         <button type="button" class="btn btn-icon" data-action="close-staff-modal" aria-label="${label("cancel")}">×</button>
@@ -1236,6 +1250,8 @@ function hostDisplayLabel(host: HostContext["host"]): string {
   switch (host) {
     case "antigravity":
       return "Antigravity";
+    case "gemini-app":
+      return "Gemini App";
     case "codex":
       return "Codex";
     case "workbuddy":
@@ -1755,6 +1771,8 @@ export function renderTeamCards(teams: TeamSummary[], options: TeamCardRenderOpt
           })));
           const latest = preferredWave ?? waves.find((wave) => wave.id === team.active_swarm_id) ?? waves[0];
           const active = waves.find((wave) => wave.id === team.active_swarm_id) ?? latest;
+          const liveActive = waves.find((wave) => wave.id === team.active_swarm_id && wave.status === "active")
+            ?? waves.find((wave) => wave.status === "active") ?? null;
           const current = is_bound_to_current || options.currentTeam === team.id;
           const target = (wave: typeof latest) => `data-team-id="${esc(team.id)}"${wave ? ` data-swarm-id="${esc(wave.id)}"` : ""}`;
           const disabled = options.busy ? "disabled" : "";
@@ -1801,6 +1819,7 @@ export function renderTeamCards(teams: TeamSummary[], options: TeamCardRenderOpt
         <time class="muted" title="${esc(new Date(team.updated_at).toLocaleString(lang))}">${esc(formatRelativeTime(team.updated_at, lang))}</time>
         <div class="pill-row">
           ${latest ? `<button type="button" class="btn btn-sm-pad" data-action="open-history-swarm" ${target(latest)}>${esc(t("archiveReviewWave"))}</button>` : ""}
+          ${intent === "browse" && liveActive ? renderEnterWorkbenchButton(liveActive.id, team.id, Boolean(options.busy), "") : ""}
           ${attachBtn}
         </div>
       </footer>
@@ -1809,6 +1828,24 @@ export function renderTeamCards(teams: TeamSummary[], options: TeamCardRenderOpt
       )
       .join("") || `<p class="muted">${label("noRecords")}</p>`
   );
+}
+
+function renderEnterWorkbenchButton(
+  swarmId: string,
+  teamId: string | null | undefined,
+  busy = false,
+  suffix = " ›",
+): string {
+  return `<button type="button" class="btn btn-sm-pad btn-primary" data-action="enter-workbench" data-swarm-id="${esc(swarmId)}"${teamId ? ` data-team-id="${esc(teamId)}"` : ""}${busy ? " disabled" : ""}>${words("进入实时工作台", "Enter live workbench")}${suffix}</button>`;
+}
+
+function renderArchiveWaveActions(
+  wave: ConversationWaveSummary,
+  opts: { busy: boolean; reviewPrimaryWhenInactive?: boolean },
+): string {
+  const isActive = wave.swarm.status === "active";
+  const reviewCls = isActive || !opts.reviewPrimaryWhenInactive ? "btn btn-sm-pad" : "btn btn-sm-pad btn-primary";
+  return `<button type="button" class="${reviewCls}" data-action="open-history-swarm" data-swarm-id="${esc(wave.swarm.id)}" ${wave.team_id ? `data-team-id="${esc(wave.team_id)}"` : ""}>${esc(t("archiveReviewWave"))} ›</button>${isActive ? renderEnterWorkbenchButton(wave.swarm.id, wave.team_id, opts.busy) : ""}`;
 }
 
 export interface ArchiveViewState {
@@ -2163,7 +2200,7 @@ function renderSessionArchiveDetail(
       </div>
       <div class="pill-row">
         ${w.is_manual_assignment ? `<button type="button" class="btn btn-sm-pad" data-action="unassign-wave-conv" data-swarm-id="${esc(w.swarm.id)}" ${disabled}>${esc(t("archiveUnassign"))}</button>` : ""}
-        <button type="button" class="btn btn-sm-pad btn-primary" data-action="open-history-swarm" data-swarm-id="${esc(w.swarm.id)}" ${w.team_id ? `data-team-id="${esc(w.team_id)}"` : ""}>${esc(t("archiveReviewWave"))} ›</button>
+        ${renderArchiveWaveActions(w, { busy: state.busy, reviewPrimaryWhenInactive: true })}
       </div>
     </article>`;
   }).join("") || `<p class="muted">${esc(t("noRecords"))}</p>`;
@@ -2321,7 +2358,7 @@ export function renderGlobalHistory(snap: DashboardSnapshot, stateOrBusy: Archiv
                     </div>
                     <div class="pill-row">
                       ${assignSelect}
-                      <button type="button" class="btn btn-sm-pad" data-action="open-history-swarm" data-swarm-id="${esc(w.swarm.id)}" ${w.team_id ? `data-team-id="${esc(w.team_id)}"` : ""}>${esc(t("archiveReviewWave"))} ›</button>
+                      ${renderArchiveWaveActions(w, { busy: archiveState.busy })}
                     </div>
                   </article>`;
                 }).join("")}
@@ -2966,7 +3003,7 @@ export function renderAdvancedRulesModal(
 ): string {
   if (!open) return "";
   return `<div class="drawer-scrim rules-drawer-scrim" role="presentation" data-action="close-advanced-rules">
-    <section class="panel-card rules-drawer-modal" role="dialog" aria-modal="true" aria-label="${label("advancedRules")}" onclick="event.stopPropagation()">
+    <section class="panel-card rules-drawer-modal" role="dialog" aria-modal="true" aria-label="${label("advancedRules")}">
       <header class="section-head rules-drawer-head">
         <div>
           <h3>${label("advancedRules")} · ${words("16 岗路由、分层策略与厂商默认配置", "Role routes, L2/L3/L4 policy layers & provider defaults")}</h3>

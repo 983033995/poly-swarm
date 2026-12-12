@@ -6,12 +6,6 @@ import {
 import type { BackendId, StaffAvatarId, StaffRosterMember, WorkerRole, WorkerSummary } from "../shared/types.js";
 import { BRAND_LOGO_URI } from "./assets_inline.generated.js";
 import { VENDOR_BUILDING_URIS } from "./assets_3d.generated.js";
-import {
-  STUDIO_AVATAR_URIS,
-  STUDIO_BG_URI,
-  STUDIO_DESK_GIFS,
-  STUDIO_DESK_STATIC_URIS,
-} from "./assets_studio.generated.js";
 import { EAST_ASIAN_AVATAR_URIS } from "./avatars_east_asian.js";
 import { esc } from "./markdown.js";
 import { duplicateWorkerDisplayNames, workerAvatarId, workerDisplayName, workerHeadingLabel, workerTitleWithSeat } from "./swarm_view_model.js";
@@ -151,6 +145,60 @@ export function renderBackendLogoDataUri(backend: BackendId | string): string {
 
 const STUDIO_CHAR_IDS: readonly StudioClassicAvatarId[] = STUDIO_CLASSIC_AVATAR_IDS;
 
+export interface StudioAssetsBundle {
+  bgUri: string;
+  avatars: Record<string, string>;
+  deskGifs: Record<string, string>;
+  deskStaticUris: Record<string, string>;
+}
+
+let registeredStudioAssets: StudioAssetsBundle | null = null;
+let registeredEmployeeAvatarAssets: Record<string, string> | null = null;
+
+/**
+ * Registers the full 3D studio bundle for workbench views.
+ * Compact inline surfaces can register employee portraits separately and fall back for other assets.
+ */
+export function registerStudioAssets(assets: StudioAssetsBundle | null): StudioAssetsBundle | null {
+  const prev = registeredStudioAssets;
+  registeredStudioAssets = assets;
+  return prev;
+}
+
+/** Registers only the employee portraits for compact surfaces that omit the full studio bundle. */
+export function registerEmployeeAvatarAssets(avatars: Record<string, string> | null): Record<string, string> | null {
+  const previous = registeredEmployeeAvatarAssets;
+  registeredEmployeeAvatarAssets = avatars;
+  return previous;
+}
+
+const CLASSIC_FALLBACK_STYLE: Record<StudioClassicAvatarId, { bg: string; accent: string; initial: string }> = {
+  aria: { bg: "#5b5bd6", accent: "#c7d2fe", initial: "A" },
+  leo: { bg: "#c2632b", accent: "#fed7aa", initial: "L" },
+  theo: { bg: "#0f766e", accent: "#99f6e4", initial: "T" },
+  jules: { bg: "#be185d", accent: "#fbcfe8", initial: "J" },
+  mia: { bg: "#1d4ed8", accent: "#bfdbfe", initial: "M" },
+};
+
+const CLASSIC_FALLBACK_AVATAR_URIS: Record<StudioClassicAvatarId, string> = {
+  aria: makeClassicFallbackAvatarUri("aria"),
+  leo: makeClassicFallbackAvatarUri("leo"),
+  theo: makeClassicFallbackAvatarUri("theo"),
+  jules: makeClassicFallbackAvatarUri("jules"),
+  mia: makeClassicFallbackAvatarUri("mia"),
+};
+
+function makeClassicFallbackAvatarUri(id: StudioClassicAvatarId): string {
+  const meta = CLASSIC_FALLBACK_STYLE[id];
+  return "data:image/svg+xml," + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="18" fill="${meta.bg}"/><circle cx="32" cy="24" r="10" fill="${meta.accent}" opacity="0.92"/><path d="M16 52c2-9 9-14 16-14s14 5 16 14" fill="${meta.accent}" opacity="0.88"/><text x="32" y="28" text-anchor="middle" font-family="system-ui,sans-serif" font-size="12" font-weight="700" fill="${meta.bg}">${meta.initial}</text></svg>`,
+  );
+}
+
+const STUDIO_BG_FALLBACK_URI = "data:image/svg+xml," + encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 120"><defs><linearGradient id="sb" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2a2438"/><stop offset="100%" stop-color="#1b1826"/></linearGradient></defs><rect width="320" height="120" fill="url(#sb)"/><rect y="88" width="320" height="32" fill="#242032" opacity="0.9"/><line x1="0" y1="88" x2="320" y2="88" stroke="#4c4368" stroke-width="1"/></svg>`,
+);
+
 function hash(text: string): number {
   let n = 2166136261;
   for (let i = 0; i < text.length; i += 1) n = Math.imul(n ^ text.charCodeAt(i), 16777619);
@@ -220,17 +268,18 @@ interface EmployeeAvatarIdentity {
 }
 
 export function employeeAvatarDataUri(params: EmployeeAvatarIdentity): string {
-  return isEastAsianAvatarId(params.avatar)
-    ? EAST_ASIAN_AVATAR_URIS[params.avatar]
-    : STUDIO_AVATAR_URIS[
-        pickStudioCharId({
-          avatar: params.avatar,
-          backend: String(params.backend),
-          model: params.model,
-          name: params.name,
-          role: params.role,
-        })
-      ] ?? STUDIO_AVATAR_URIS.aria!;
+  if (isEastAsianAvatarId(params.avatar)) {
+    return EAST_ASIAN_AVATAR_URIS[params.avatar];
+  }
+  const charId = pickStudioCharId({
+    avatar: params.avatar,
+    backend: String(params.backend),
+    model: params.model,
+    name: params.name,
+    role: params.role,
+  });
+  const studio = registeredEmployeeAvatarAssets ?? registeredStudioAssets?.avatars;
+  return studio?.[charId] ?? studio?.aria ?? CLASSIC_FALLBACK_AVATAR_URIS[charId];
 }
 
 export function renderEmployeeAvatarSvg(params: EmployeeAvatarIdentity & {
@@ -275,9 +324,11 @@ export function renderMiniOfficeSvg(
   workers: Array<Pick<WorkerSummary, "name" | "backend" | "model" | "role" | "state" | "staff_id" | "display_name" | "staff_avatar"> & { needs_handoff?: number }>,
   options: { empty?: boolean; compact?: boolean; animated?: boolean; statusTexts?: Record<string, string>; selectedName?: string | null; staffRoster?: readonly StaffRosterMember[] | null } = {},
 ): string {
+  const studio = registeredStudioAssets;
+  const bgUri = studio?.bgUri || STUDIO_BG_FALLBACK_URI;
   if (options.empty || workers.length === 0) {
     return `<div class="studio-stage is-empty" role="region" aria-label="Studio Workspace">
-      <img class="studio-backdrop" src="${STUDIO_BG_URI}" alt="Warm studio room" draggable="false" />
+      <img class="studio-backdrop" src="${bgUri}" alt="Warm studio room" draggable="false" />
       <div class="studio-empty-pill">尚无在岗成员 · 等待分配席位</div>
     </div>`;
   }
@@ -292,9 +343,10 @@ export function renderMiniOfficeSvg(
       const disp = workerDisplayName(w, options.staffRoster);
       const seatLabel = workerHeadingLabel(w, options.staffRoster, dups);
       const seatTitle = workerTitleWithSeat(w, options.staffRoster);
+      const avatarId = workerAvatarId(w, options.staffRoster);
       let charId = pickStudioCharId({
         backend: String(w.backend),
-        avatar: workerAvatarId(w, options.staffRoster),
+        avatar: avatarId,
         model: w.model,
         name: disp,
         role: w.role,
@@ -304,9 +356,16 @@ export function renderMiniOfficeSvg(
         if (nextUnused) charId = nextUnused;
       }
       usedChars.add(charId);
-      const gifOrStaticUri = animated
-        ? (STUDIO_DESK_GIFS[charId] ?? STUDIO_DESK_STATIC_URIS[charId]!)
-        : (STUDIO_DESK_STATIC_URIS[charId] ?? STUDIO_DESK_GIFS[charId]!);
+      const deskUri = animated
+        ? (studio?.deskGifs[charId] ?? studio?.deskStaticUris[charId])
+        : (studio?.deskStaticUris[charId] ?? studio?.deskGifs[charId]);
+      const gifOrStaticUri = deskUri ?? employeeAvatarDataUri({
+        backend: String(w.backend),
+        avatar: avatarId,
+        model: w.model,
+        name: disp,
+        role: w.role,
+      });
       const stateLabel = options.statusTexts?.[w.name] ?? (w.state === "working" ? "执行中" : w.state === "error" ? "异常" : "待命");
       const activeCls = options.selectedName === w.name ? " is-selected" : "";
       const animCls = animated ? " is-animated" : "";
@@ -318,7 +377,7 @@ export function renderMiniOfficeSvg(
     })
     .join("");
   return `<div class="studio-stage count-${count}" role="group" aria-label="Studio Office">
-    <img class="studio-backdrop" src="${STUDIO_BG_URI}" alt="" aria-hidden="true" draggable="false" />
+    <img class="studio-backdrop" src="${bgUri}" alt="" aria-hidden="true" draggable="false" />
     <div class="studio-seats">${seats}</div>
   </div>`;
 }

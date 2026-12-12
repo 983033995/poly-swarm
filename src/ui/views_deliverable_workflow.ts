@@ -1,3 +1,4 @@
+import { renderStepMaterialEditor, type StepMaterialDraft } from "./step_materials.js";
 import {
   BUILTIN_DELIVERABLE_WORKFLOWS,
   supportsDeliverableStepCapability,
@@ -49,6 +50,7 @@ export interface DeliverableWorkflowData {
   route?: WorkflowRouteSummary;
 }
 export interface DeliverableWorkflowViewOptions {
+  privateMaterials?: Record<string,StepMaterialDraft>;
   data: DeliverableWorkflowData | null; open: boolean; loading: boolean; busy: boolean;
   dirty: boolean; readOnly: boolean; error: string | null; pendingAssignees: Record<string, string>;
   pendingReturnReason: string; showRerun: boolean;
@@ -291,6 +293,9 @@ function renderTaskExecutionView(data: DeliverableWorkflowData, options: Deliver
       outputs.map((item) => "<details class=\"dwf-output\"><summary>" + tr("交付版本 ", "Deliverable revision ") +
         esc(item.revision) + " · SHA-256 <code>" + esc(item.sha256.slice(0, 12)) + "…</code></summary><pre>" +
         esc(item.content) + "</pre></details>").join("");
+    if (editable && !runStep && config.enabled && (draft.template_id === "analysis_research" || draft.template_id === "business_decision")) {
+      detail += renderStepMaterialEditor(spec.id, options.privateMaterials?.[spec.id] ?? {}, getLanguage() === "en");
+    }
     if (runStep && ["queued", "failed", "blocked"].includes(runStep.status) && canActOnRun) {
       const runAssignments = data.run?.steps.map((step) => ({
         id: step.id,

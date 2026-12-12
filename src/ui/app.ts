@@ -1,3 +1,4 @@
+import { stepMaterialInputs, type StepMaterialDraft } from "./step_materials.js";
 import {
   App,
   applyHostStyleVariables,
@@ -28,6 +29,7 @@ import type {
   PromptMergeMode,
   RealBackendId,
   RegisteredCompanyView,
+  RepairRecoveryDispatchResult,
   ResolvedDispatchPolicy,
   StaffAvatarId,
   StaffRosterMember,
@@ -57,15 +59,29 @@ import {
   type TeamWorkflowDefaultsData,
 } from "./views_deliverable_workflow.js";
 import {
-  newDevelopmentPlan, renderDevelopmentPlan,
+  developmentPlanSeatInputs, newDevelopmentPlan, renderDevelopmentPlan,
   type DevelopmentPlanDraft, type DevelopmentPlanReceipt, type DevelopmentReviewPlan,
 } from "./development_plan.js";
 import {
+  STUDIO_AVATAR_URIS,
+  STUDIO_BG_URI,
+  STUDIO_DESK_GIFS,
+  STUDIO_DESK_STATIC_URIS,
+} from "./assets_studio.generated.js";
+import {
   BACKEND_COLORS,
+  registerStudioAssets,
   renderBrandLogoSvg,
   renderChatIdentityAvatar,
   renderEmployeeAvatarSvg,
 } from "./avatars_3d.js";
+
+registerStudioAssets({
+  bgUri: STUDIO_BG_URI,
+  avatars: STUDIO_AVATAR_URIS,
+  deskGifs: STUDIO_DESK_GIFS,
+  deskStaticUris: STUDIO_DESK_STATIC_URIS,
+});
 import { applyPreferences, getLanguage, getPreferences, t, hydratePreferences } from "./i18n.js";
 import { esc, isSafeRenderedImageUrl, isSafeWorkspaceImageRef, renderMarkdown } from "./markdown.js";
 import {
@@ -80,8 +96,11 @@ import {
   actorDisplayName,
   buildLifecycleActionRequest,
   buildMentionLabelMap,
+  buildWorkbenchSyncUrl,
+  canReturnToSessionFromGlobal,
   dashboardTarget,
   duplicateWorkerDisplayNames,
+  effectiveSurface,
   formatWorkerActivity,
   groupBlackboard,
   readSessionHints,
@@ -98,6 +117,10 @@ import {
   policyLayerLabel,
   policyLayerShortLabel,
   reconcileDraftAfterSave,
+  resolveLiveWorkbenchSwarm,
+  resolveSwarmTeamId,
+  switchStateToGlobal,
+  switchStateToWorkbench,
   teamTaskRenderDigest,
   workbenchRiskDigest,
   workerAvatarId,
@@ -239,6 +262,7 @@ interface UiState {
   deliverableWorkflowSelectedStep: string | null;
   deliverableWorkflowError: string | null;
   deliverableWorkflowAssignees: Record<string, string>;
+  stepMaterialDrafts: Record<string,StepMaterialDraft>;
   deliverableWorkflowReturnReason: string;
   developmentPlanDraft: DevelopmentPlanDraft | null;
   developmentPlanReceipt: DevelopmentPlanReceipt | null;
@@ -384,6 +408,7 @@ const state: UiState = {
   deliverableWorkflowSelectedStep: null,
   deliverableWorkflowError: null,
   deliverableWorkflowAssignees: {},
+  stepMaterialDrafts: {},
   deliverableWorkflowReturnReason: "",
   developmentPlanDraft: null,
   developmentPlanReceipt: null,
@@ -520,11 +545,13 @@ const state: UiState = {
 
 let mcpApp: App | null = null;
 let isMcpMode = false;
+let httpActionToken: string | null = null;
 let toastTimer: number | null = null;
 let graphReplayTimer: number | null = null;
 let timelineReplayTimer: number | null = null;
 let highlightTimer: number | null = null;
 let mentionBlurTimer: number | null = null;
+let dashboardHashchangeListener: (() => void) | null = null;
 let candidateRequest = 0;
 let hostTheme: "dark" | "light" | undefined;
 let isImeComposing = false;
@@ -541,7 +568,15 @@ let lastSyncedDetailKey: string | null = null;
 let lastTrackedWorkerState: WorkerState | null = null;
 const chatEventCursors = new Map<string, number>();
 let workbenchDisposed = false;
+let workbenchEpoch = 0;
 let visibilityListener: (() => void) | null = null;
+let dashboardKeydownListener: ((event: KeyboardEvent) => void) | null = null;
+let dashboardScrollListener: ((event: Event) => void) | null = null;
+let narrowMediaListener: (() => void) | null = null;
+let wideMediaListener: (() => void) | null = null;
+let colorSchemeMedia: MediaQueryList | null = null;
+let colorSchemeMediaListener: (() => void) | null = null;
+let reducedMotionMediaListener: (() => void) | null = null;
 let preferencesBusy = false;
 let teamBusy = false;
 let pendingHandoff: string | null = null;
@@ -649,6 +684,32 @@ function avatarFor(backend: string): { letter: string; bg: string } {
   return { ...current, bg: BACKEND_COLORS[backend] ?? current.bg };
 }
 
+export function formatBuildMismatchBanner(
+  serverBuildId: string | null | undefined,
+  localBuildId: string,
+  lang: "zh-CN" | "en" = getLanguage(),
+): string | null {
+  if (!serverBuildId || localBuildId === "dev" || serverBuildId === localBuildId) return null;
+  const en = lang === "en";
+  if (serverBuildId > localBuildId) {
+    return en
+      ? `Service updated (${serverBuildId} vs panel ${localBuildId}). Reopen this panel.`
+      : `服务版本已更新（服务 ${serverBuildId}，面板 ${localBuildId}），请重新打开面板。`;
+  }
+  return en
+    ? `Panel is newer than running service (panel ${localBuildId} vs service ${serverBuildId}). Restart the Poly Swarm service.`
+    : `面板版本高于运行中服务（面板 ${localBuildId}，服务 ${serverBuildId}），请重启 Poly Swarm 服务。`;
+}
+
+export function shouldHandleDialogScrimClick(btn: Element, target: EventTarget | null): boolean {
+  if (!btn.classList?.contains("drawer-scrim")) return true;
+  const el = target && typeof (target as Element).closest === "function"
+    ? (target as Element)
+    : (target as Node | null)?.parentElement ?? null;
+  if (!el) return false;
+  return !el.closest('.staff-editor-modal, .rules-drawer-modal, [role="dialog"]');
+}
+
 function showToast(msg: string): void {
   state.toast = msg;
   render();
@@ -699,6 +760,31 @@ function extractStructured<T>(result: unknown): T | null {
   return null;
 }
 
+function readHttpActionToken(): string | null {
+  const key = "poly-swarm.ui-action-token";
+  const loc = window.location;
+  let token: string | null = null;
+  if (loc?.href) {
+    try {
+      const url = new URL(loc.href);
+      token = new URLSearchParams(url.hash.slice(1)).get("action_token");
+      if (token !== null) {
+        url.hash = "";
+        window.history?.replaceState?.(window.history.state, "", url);
+      }
+    } catch {
+      // Ignore malformed or synthetic URLs without a valid href.
+    }
+  } else if (typeof loc?.hash === "string" && loc.hash) {
+    token = new URLSearchParams(loc.hash.replace(/^#/, "")).get("action_token");
+  }
+  if (token !== null && /^[a-f0-9]{48}$/.test(token)) {
+    try { window.sessionStorage?.setItem(key, token); } catch { /* this page still has the token */ }
+    return token;
+  }
+  try { return window.sessionStorage?.getItem(key) ?? null; } catch { return null; }
+}
+
 async function callBackendTool<T>(
   toolName: string,
   args: Record<string, unknown>,
@@ -721,8 +807,14 @@ async function callBackendTool<T>(
 
   const resp = await fetch(httpFallback.url, {
     method: httpFallback.method,
-    headers: httpFallback.method === "POST" ? { "Content-Type": "application/json" } : undefined,
-    body: httpFallback.method === "POST" ? JSON.stringify(httpFallback.body ?? args) : undefined,
+    ...(httpFallback.method === "POST" ? {
+      mode: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(httpActionToken ? { "X-Poly-Swarm-Action-Token": httpActionToken } : {}),
+      },
+      body: JSON.stringify(httpFallback.body ?? args),
+    } : {}),
   });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
@@ -751,9 +843,7 @@ async function syncFocusToServer(params: {
 }
 
 function currentSurface(): "workbench" | "global" {
-  if (state.historyBrowsingMode) return "workbench";
-  if (state.surfaceMode === "global") return "global";
-  return state.globalOverride ? "global" : "workbench";
+  return effectiveSurface(state);
 }
 
 let draggingStaffId: string | null = null;
@@ -791,7 +881,7 @@ async function loadTeamWorkflowDefaults(
     const result = await callBackendTool<TeamWorkflowDefaultsData>(
       "poly_team_workflow_default",
       request,
-      { method: "POST", url: "/api/team-workflow-default", body: { ...request, action_token: snap.ui_action_token } },
+      { method: "POST", url: "/api/team-workflow-default" },
     );
     if (state.teamWorkflowDefaultsTeamId !== teamId || generation !== teamWorkflowDefaultsGeneration ||
         state.teamWorkflowDefaultsWorkflowId !== workflowId ||
@@ -830,7 +920,7 @@ async function saveTeamWorkflowDefaults(): Promise<void> {
     const result = await callBackendTool<TeamWorkflowDefaultsData>(
       "poly_team_workflow_default",
       request,
-      { method: "POST", url: "/api/team-workflow-default", body: { ...request, action_token: snap.ui_action_token } },
+      { method: "POST", url: "/api/team-workflow-default" },
     );
     if (state.teamWorkflowDefaultsTeamId !== teamId || state.teamWorkflowDefaultsWorkflowId !== workflowId ||
         generation !== teamWorkflowDefaultsGeneration) return;
@@ -868,16 +958,39 @@ function setTeamWorkflowPresetEnabled(enabled: boolean): void {
   render();
 }
 
+function syncWorkbenchBrowserUrl(swarmId: string): void {
+  if (isMcpMode || typeof window === "undefined") return;
+  if (window.parent && window.parent !== window) return;
+  if (typeof window.history?.replaceState !== "function") return;
+  window.history.replaceState(window.history.state ?? null, "", buildWorkbenchSyncUrl(swarmId, window.location));
+}
+
+async function enterWorkbench(targetSwarmId: string, targetTeamId: string | null = null): Promise<void> {
+  const swarmId = targetSwarmId.trim();
+  if (!swarmId) return;
+  stopTimelineReplay();
+  stopGraphReplay(true);
+  hoveredGraphTarget = null;
+  const resolvedTeamId = targetTeamId?.trim() || resolveSwarmTeamId(state.snapshot, swarmId);
+  if (state.selectedSwarmId !== swarmId || state.historyBrowsingMode) {
+    resetWorkerSelection();
+  }
+  Object.assign(state, switchStateToWorkbench(state, { swarmId, teamId: resolvedTeamId }));
+  syncWorkbenchBrowserUrl(swarmId);
+  pollScheduler.bumpEpoch();
+  ++dashboardRequest;
+  void syncFocusToServer({ swarm_id: swarmId, tab: "detail" });
+  await refreshDashboard(false, true).catch((err) => showToast(String(err)));
+}
+
 function goGlobal(section: GlobalHrSection | "rules" = "companies"): void {
   stopTimelineReplay();
-  if (state.historyBrowsingMode) {
-    state.historySwarmId = state.historyTeamId = null;
-    state.historyBrowsingMode = false;
+  const wasHistory = state.historyBrowsingMode;
+  Object.assign(state, switchStateToGlobal(state));
+  if (wasHistory) {
     selectActiveWorker(null, { openDetail: false });
     pollScheduler.bumpEpoch();
   }
-  state.teamDockOpen = false;
-  state.globalOverride = true;
   state.globalTab = "hr";
   if (section === "rules") {
     state.globalHrSection = "staff";
@@ -933,6 +1046,7 @@ function computeRenderDigest(): string {
       : "no-policy";
     return JSON.stringify([
       surf, state.canSendMessage, state.surfaceMode, state.globalOverride, teamBusy,
+      !canReturnToSessionFromGlobal(state) ? resolveLiveWorkbenchSwarm(snap, state)?.swarmId ?? "" : "",
       state.globalTab, state.globalHrSection, state.selectedVendor,
       state.staffQuery, state.staffFilter, state.staffEditorDraft, state.staffSaving, snap.staff_roster, snap.staff_performance,
       state.advancedRulesOpen, state.teamFlowDraft, state.teamFlowSaving, snap.team_flow, snap.host_context,
@@ -946,7 +1060,7 @@ function computeRenderDigest(): string {
       state.agyImportAccounts, [...state.agyImportPicked],
       state.archiveQuery, state.archiveRepoFilter, state.archiveSort, state.archiveViewMode,
       state.selectedArchiveConvId, state.archiveUnassignedOpen, state.archiveRenamingConvId,
-      state.globalTab === "history" ? snap.conversation_archives : null,
+      state.globalTab === "history" ? [snap.conversation_archives, snap.teams] : null,
       state.policyEditScope, state.expandedIdentityId ?? "", state.newIdentityOpen, state.savingPolicy,
       policySig, snap.dispatch_policy, state.selectedSwarmId ?? "", snap.swarm?.id ?? "", snap.swarm?.repo_root ?? "",
       state.modelsLoading, state.modelsLoaded, state.backendModels,
@@ -1354,58 +1468,76 @@ function isWorkbenchHidden(): boolean {
   return false;
 }
 
-const pollScheduler = createPollScheduler<{
-  snap: DashboardSnapshot;
-  surf: "workbench" | "global";
-  request: number;
-}>({
-  isHidden: isWorkbenchHidden,
-  shouldDeferPoll,
-  getDelay: () =>
-    nextPollDelay(state.snapshot, {
-      hidden: isWorkbenchHidden(),
-      surface: currentSurface(),
-      readOnlyArchive: state.historyBrowsingMode,
-      hasPendingCatchUp: hasPendingLiveTurnRecovery(),
-    }),
-  fetch: async () => {
-    const surf = currentSurface();
-    const request = ++dashboardRequest;
-    const scope =
-      surf === "global" &&
-      state.globalTab === "hr" &&
-      state.selectedSwarmId;
-    const target = dashboardTarget({
-      surface: surf,
-      swarmId: state.selectedSwarmId,
-      teamId: state.selectedTeamId,
-      conversationId: state.conversationId,
-      repoRoot: state.repoRoot,
-      historySwarmId: state.historySwarmId,
-    });
-    if (scope) {
-      target.args.swarm_id = scope;
-      delete target.args.conversation_id;
-      delete target.args.repo_root;
-    }
-    const query = new URLSearchParams(
-      Object.entries(target.args).map(([k, v]) => [k, typeof v === "boolean" ? (v ? "1" : "0") : v]),
-    ).toString();
-    const snap = await callBackendTool<DashboardSnapshot>(
-      "app_get_dashboard",
-      target.args,
-      { method: "GET", url: `/api/dashboard?${query}` },
-    );
-    return { snap, surf, request };
-  },
-  isCurrent: ({ surf, request }) => request === dashboardRequest && surf === currentSurface(),
-  apply: async ({ snap, surf, request }, ctx) => {
-    await applyDashboardPollResult(snap, surf, request, ctx);
-  },
-  onError: (err, ctx) => {
-    if (!ctx.fromPoll) showToast(String(err));
-  },
-});
+function isSessionPollCurrent(expectedSessionEpoch: number, expectedPollEpoch: number): boolean {
+  return (
+    !workbenchDisposed &&
+    expectedSessionEpoch === workbenchEpoch &&
+    expectedPollEpoch === pollScheduler.currentEpoch
+  );
+}
+
+function buildPollScheduler() {
+  return createPollScheduler<{
+    snap: DashboardSnapshot;
+    surf: "workbench" | "global";
+    request: number;
+    sessionEpoch: number;
+  }>({
+    isHidden: isWorkbenchHidden,
+    shouldDeferPoll,
+    getDelay: () =>
+      nextPollDelay(state.snapshot, {
+        hidden: isWorkbenchHidden(),
+        surface: currentSurface(),
+        readOnlyArchive: state.historyBrowsingMode,
+        hasPendingCatchUp: hasPendingLiveTurnRecovery(),
+      }),
+    fetch: async () => {
+      const surf = currentSurface();
+      const request = ++dashboardRequest;
+      const sessionEpoch = workbenchEpoch;
+      const scope =
+        surf === "global" &&
+        state.globalTab === "hr" &&
+        state.selectedSwarmId;
+      const target = dashboardTarget({
+        surface: surf,
+        swarmId: state.selectedSwarmId,
+        teamId: state.selectedTeamId,
+        conversationId: state.conversationId,
+        repoRoot: state.repoRoot,
+        historySwarmId: state.historySwarmId,
+      });
+      if (scope) {
+        target.args.swarm_id = scope;
+        delete target.args.conversation_id;
+        delete target.args.repo_root;
+      }
+      const query = new URLSearchParams(
+        Object.entries(target.args).map(([k, v]) => [k, typeof v === "boolean" ? (v ? "1" : "0") : v]),
+      ).toString();
+      const snap = await callBackendTool<DashboardSnapshot>(
+        "app_get_dashboard",
+        target.args,
+        { method: "GET", url: `/api/dashboard?${query}` },
+      );
+      return { snap, surf, request, sessionEpoch };
+    },
+    isCurrent: ({ surf, request, sessionEpoch }) =>
+      !workbenchDisposed &&
+      sessionEpoch === workbenchEpoch &&
+      request === dashboardRequest &&
+      surf === currentSurface(),
+    apply: async ({ snap, surf, request, sessionEpoch }, ctx) => {
+      await applyDashboardPollResult(snap, surf, request, sessionEpoch, ctx);
+    },
+    onError: (err, ctx) => {
+      if (!ctx.fromPoll) showToast(String(err));
+    },
+  });
+}
+
+let pollScheduler = buildPollScheduler();
 
 async function refreshDashboard(fromPoll = false, forceDetail = false): Promise<void> {
   await pollScheduler.trigger({
@@ -1419,8 +1551,10 @@ async function applyDashboardPollResult(
   snap: DashboardSnapshot,
   surf: "workbench" | "global",
   request: number,
+  sessionEpoch: number,
   ctx: { epoch: number; fromPoll: boolean; forceDetail: boolean; skipNoopRender: boolean },
 ): Promise<void> {
+  if (!isSessionPollCurrent(sessionEpoch, ctx.epoch) || request !== dashboardRequest) return;
   acceptSessionSnapshot(snap);
   void refreshDeliverableWorkflowRun();
 
@@ -1517,10 +1651,12 @@ async function applyDashboardPollResult(
       await refreshWorkerDetail(snap.swarm.id, state.selectedWorkerName, focusChangedWorker, false, {
         detailKey: syncPlan.detailKey,
         expectedEpoch: ctx.epoch,
+        expectedSessionEpoch: sessionEpoch,
       });
     } else if (syncPlan.reloadTurnEvents && syncPlan.turnId && snap.swarm && state.selectedWorkerName) {
       await refreshTurnEvents(syncPlan.turnId, false, {
         expectedEpoch: ctx.epoch,
+        expectedSessionEpoch: sessionEpoch,
         expectedSwarmId: snap.swarm.id,
         expectedWorkerName: state.selectedWorkerName,
         expectedWorkerState: syncPlan.nextWorkerState,
@@ -1529,6 +1665,7 @@ async function applyDashboardPollResult(
       await fetchLiveTurnEventsDelta(syncPlan.turnId, syncPlan.afterEventId, {
         isCatchUp: syncPlan.isCatchUp,
         expectedEpoch: ctx.epoch,
+        expectedSessionEpoch: sessionEpoch,
         expectedSwarmId: snap.swarm.id,
         expectedWorkerName: state.selectedWorkerName,
         expectedWorkerState: syncPlan.nextWorkerState,
@@ -1541,7 +1678,7 @@ async function applyDashboardPollResult(
   if (surf === "global" && state.globalTab === "hr" && !state.modelsLoaded && !state.modelsLoading) {
     void loadBackendModels(false);
   }
-  if (request !== dashboardRequest || ctx.epoch !== pollScheduler.currentEpoch || isWorkbenchHidden()) return;
+  if (request !== dashboardRequest || !isSessionPollCurrent(sessionEpoch, ctx.epoch) || isWorkbenchHidden()) return;
   if (ctx.skipNoopRender && computeRenderDigest() === state.lastRenderDigest) return;
   if (paintedBeforeDetail && computeRenderDigest() === state.lastRenderDigest) return;
   render();
@@ -1550,7 +1687,7 @@ async function applyDashboardPollResult(
 function makeWorkbenchCatchUpController(
   turnId: string,
   req: number,
-  guard: { expectedEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
+  guard: { expectedEpoch: number; expectedSessionEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
 ): TurnCatchUpController {
   return {
     getTurnEvents: () => state.turnEvents,
@@ -1566,9 +1703,8 @@ function makeWorkbenchCatchUpController(
       pendingCatchUp = next;
     },
     isCurrent: () =>
-      !workbenchDisposed &&
+      isSessionPollCurrent(guard.expectedSessionEpoch, guard.expectedEpoch) &&
       req === turnEventsRequest &&
-      guard.expectedEpoch === pollScheduler.currentEpoch &&
       state.selectedSwarmId === guard.expectedSwarmId &&
       state.selectedWorkerName === guard.expectedWorkerName &&
       state.selectedTurnId === turnId &&
@@ -1591,7 +1727,7 @@ async function runBoundedTurnCatchUp(
   turnId: string,
   startAfterId: number,
   targetEventId: number | null,
-  guard: { expectedEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
+  guard: { expectedEpoch: number; expectedSessionEpoch: number; expectedSwarmId: string; expectedWorkerName: string },
 ): Promise<void> {
   if (turnFullLoadInFlightTurnId === turnId) return;
   const req = ++turnEventsRequest;
@@ -1610,20 +1746,21 @@ async function fetchLiveTurnEventsDelta(
   opts: {
     isCatchUp: boolean;
     expectedEpoch: number;
+    expectedSessionEpoch?: number;
     expectedSwarmId: string;
     expectedWorkerName: string;
     expectedWorkerState: WorkerState | null;
   },
 ): Promise<void> {
   if (turnFullLoadInFlightTurnId === turnId) return;
+  const expectedSessionEpoch = opts.expectedSessionEpoch ?? workbenchEpoch;
   if (!opts.isCatchUp) {
     if (turnEventsTurnId !== turnId) return;
     const req = ++turnEventsRequest;
     const data = await fetchTurnEvents(turnId, afterEventId);
     if (
-      workbenchDisposed ||
+      !isSessionPollCurrent(expectedSessionEpoch, opts.expectedEpoch) ||
       req !== turnEventsRequest ||
-      opts.expectedEpoch !== pollScheduler.currentEpoch ||
       state.selectedSwarmId !== opts.expectedSwarmId ||
       state.selectedWorkerName !== opts.expectedWorkerName ||
       turnFullLoadInFlightTurnId === turnId ||
@@ -1654,12 +1791,12 @@ async function fetchLiveTurnEventsDelta(
   const targetEventId = pendingCatchUp?.turnId === turnId ? pendingCatchUp.targetEventId : null;
   await runBoundedTurnCatchUp(turnId, afterEventId, targetEventId, {
     expectedEpoch: opts.expectedEpoch,
+    expectedSessionEpoch,
     expectedSwarmId: opts.expectedSwarmId,
     expectedWorkerName: opts.expectedWorkerName,
   });
   if (
-    !workbenchDisposed &&
-    opts.expectedEpoch === pollScheduler.currentEpoch &&
+    isSessionPollCurrent(expectedSessionEpoch, opts.expectedEpoch) &&
     state.selectedSwarmId === opts.expectedSwarmId &&
     state.selectedWorkerName === opts.expectedWorkerName &&
     opts.expectedWorkerState
@@ -1673,10 +1810,11 @@ async function refreshWorkerDetail(
   name: string,
   forceResetTurn = false,
   _explicitTrigger = false,
-  syncMeta?: { detailKey?: string | null; expectedEpoch?: number },
+  syncMeta?: { detailKey?: string | null; expectedEpoch?: number; expectedSessionEpoch?: number },
 ): Promise<void> {
   const req = ++workerDetailRequest;
   const expectedEpoch = syncMeta?.expectedEpoch ?? pollScheduler.currentEpoch;
+  const expectedSessionEpoch = syncMeta?.expectedSessionEpoch ?? workbenchEpoch;
   const prevState = lastTrackedWorkerState;
   const detail = await callBackendTool<WorkerDetailPayload>(
     "app_get_worker_detail",
@@ -1687,9 +1825,8 @@ async function refreshWorkerDetail(
     },
   );
   if (
-    workbenchDisposed ||
+    !isSessionPollCurrent(expectedSessionEpoch, expectedEpoch) ||
     req !== workerDetailRequest ||
-    expectedEpoch !== pollScheduler.currentEpoch ||
     state.selectedSwarmId !== swarmId ||
     state.selectedWorkerName !== name
   ) {
@@ -1720,6 +1857,7 @@ async function refreshWorkerDetail(
     await reconcilePostDetailTurnEvents(
       makeWorkbenchCatchUpController("", ++turnEventsRequest, {
         expectedEpoch,
+        expectedSessionEpoch,
         expectedSwarmId: swarmId,
         expectedWorkerName: name,
       }),
@@ -1740,6 +1878,7 @@ async function refreshWorkerDetail(
   await reconcilePostDetailTurnEvents(
     makeWorkbenchCatchUpController(selectedTurnId, eventsReq, {
       expectedEpoch,
+      expectedSessionEpoch,
       expectedSwarmId: swarmId,
       expectedWorkerName: name,
     }),
@@ -1772,6 +1911,7 @@ async function refreshTurnEvents(
   incremental: boolean,
   recoveryOpts?: {
     expectedEpoch: number;
+    expectedSessionEpoch?: number;
     expectedSwarmId: string;
     expectedWorkerName: string;
     expectedWorkerState: WorkerState | null;
@@ -1779,6 +1919,7 @@ async function refreshTurnEvents(
 ): Promise<void> {
   const req = ++turnEventsRequest;
   const expectedEpoch = recoveryOpts?.expectedEpoch ?? pollScheduler.currentEpoch;
+  const expectedSessionEpoch = recoveryOpts?.expectedSessionEpoch ?? workbenchEpoch;
   const expectedSwarm = recoveryOpts?.expectedSwarmId ?? state.selectedSwarmId;
   const expectedWorker = recoveryOpts?.expectedWorkerName ?? state.selectedWorkerName;
   if (!incremental) {
@@ -1791,9 +1932,8 @@ async function refreshTurnEvents(
   try {
     const data = await fetchTurnEvents(turnId, after);
     if (
-      workbenchDisposed ||
+      !isSessionPollCurrent(expectedSessionEpoch, expectedEpoch) ||
       req !== turnEventsRequest ||
-      expectedEpoch !== pollScheduler.currentEpoch ||
       state.selectedSwarmId !== expectedSwarm ||
       state.selectedWorkerName !== expectedWorker ||
       state.selectedTurnId !== turnId
@@ -1858,6 +1998,7 @@ async function refreshTurnEvents(
     if (gap.catchUpAfterId !== null) {
       await runBoundedTurnCatchUp(turnId, gap.catchUpAfterId, gap.targetEventId, {
         expectedEpoch,
+        expectedSessionEpoch,
         expectedSwarmId: expectedSwarm,
         expectedWorkerName: expectedWorker,
       });
@@ -1874,6 +2015,7 @@ async function loadTraceEvents(turnId: string): Promise<void> {
   const req = ++turnEventsRequest;
   const expectedSwarm = state.selectedSwarmId;
   const expectedEpoch = pollScheduler.currentEpoch;
+  const expectedSessionEpoch = workbenchEpoch;
   const seeded =
     detail.events_by_turn?.[turnId] ??
     (detail.turns[0]?.id === turnId ? detail.latest_turn_events : []);
@@ -1892,9 +2034,8 @@ async function loadTraceEvents(turnId: string): Promise<void> {
         state.tracePage = next;
       },
       isCurrent: (page) =>
-        !workbenchDisposed &&
+        isSessionPollCurrent(expectedSessionEpoch, expectedEpoch) &&
         req === turnEventsRequest &&
-        expectedEpoch === pollScheduler.currentEpoch &&
         state.selectedSwarmId === expectedSwarm &&
         state.selectedWorkerName === detail.worker.name &&
         state.selectedTurnId === turnId &&
@@ -1916,13 +2057,13 @@ async function loadChatEvents(turnId: string): Promise<void> {
   const initialEvents = existingPage ? existingPage.events : getChatEventsForTurn(state, detail, turn);
   const expectedSwarm = state.selectedSwarmId;
   const expectedEpoch = pollScheduler.currentEpoch;
+  const expectedSessionEpoch = workbenchEpoch;
   await executeChatEventsLoad(
     {
       pages: state.chatEventPages,
       cursors: chatEventCursors,
       isCurrent: (page) =>
-        !workbenchDisposed &&
-        expectedEpoch === pollScheduler.currentEpoch &&
+        isSessionPollCurrent(expectedSessionEpoch, expectedEpoch) &&
         state.selectedSwarmId === expectedSwarm &&
         state.chatEventPages.get(turnId) === page &&
         state.selectedWorkerName === detail.worker.name,
@@ -2379,6 +2520,14 @@ function updateDeliverableDraftInput(target: HTMLElement): boolean {
     : null;
   if (value === null) return false;
   const node = target as HTMLInputElement;
+  if (node.dataset.evidenceStep && node.dataset.evidenceField) {
+    const step = node.dataset.evidenceStep, field = node.dataset.evidenceField;
+    if (isReadOnly() || state.historyBrowsingMode || state.deliverableWorkflowBusy ||
+        !state.deliverableWorkflow?.draft.steps.some(s => s.id === step && s.enabled) ||
+        !["files","personalSearch","literal","repo","commit","path","firstLine","text"].includes(field)) return false;
+    state.stepMaterialDrafts[step] = {...state.stepMaterialDrafts[step], [field]:field === "personalSearch" ? node.checked : value};
+    return false;
+  }
   if (node.dataset.dwfField) {
     const key = node.dataset.dwfField;
     if (key === "title" || key === "objective" || key === "audience") {
@@ -2417,7 +2566,13 @@ function updateDeliverableDraftInput(target: HTMLElement): boolean {
   if (node.dataset.dwfStepStaff) {
     mutateDeliverableDraft((draft) => {
       const step = draft.steps.find((entry) => entry.id === node.dataset.dwfStepStaff);
-      if (step) step.staff_id = value || null;
+      if (step && step.staff_id !== (value || null)) {
+        step.staff_id = value || null;
+        if (state.stepMaterialDrafts[step.id]) {
+          delete state.stepMaterialDrafts[step.id];
+          state.deliverableWorkflowError = tr("负责人已更换，请为新席位重新选择私有材料。", "The assignee changed. Select private materials for the new assignee.");
+        }
+      }
     });
     return true;
   }
@@ -2446,7 +2601,7 @@ async function callDeliverableWorkflow(
   return callBackendTool<DeliverableWorkflowData>(
     "poly_deliverable_workflow",
     payload,
-    { method: "POST", url: "/api/deliverable-workflow", body: { ...payload, action_token: snap.ui_action_token } },
+    { method: "POST", url: "/api/deliverable-workflow" },
   );
 }
 
@@ -2460,7 +2615,11 @@ async function loadDeliverableWorkflow(): Promise<void> {
   try {
     const data = await callDeliverableWorkflow("get");
     if (state.snapshot?.swarm?.id !== swarmId || requestGeneration !== deliverableWorkflowRequestGeneration) return;
-    if (!state.deliverableWorkflowDirty) state.deliverableWorkflow = data;
+    if (!state.deliverableWorkflowDirty) {
+      if (state.deliverableWorkflow && (state.deliverableWorkflow.revision !== data.revision ||
+        state.deliverableWorkflow.draft.template_id !== data.draft.template_id)) state.stepMaterialDrafts = {};
+      state.deliverableWorkflow = data;
+    }
     else if (state.deliverableWorkflow) {
       state.deliverableWorkflow = { ...state.deliverableWorkflow, templates: data.templates, run: data.run, seats: data.seats };
     }
@@ -2512,13 +2671,10 @@ async function callDevelopmentPlan(
     ...(op !== "status" && state.developmentPlanReceipt?.run_id ? { run_id: state.developmentPlanReceipt.run_id } : {}),
     ...extra,
   };
-  const body = op === "preview" || op === "status"
-    ? payload
-    : { ...payload, action_token: snap.ui_action_token };
   return callBackendTool<DevelopmentPlanReceipt>(
     "app_development_plan",
-    op === "verify" || op === "confirm" ? body : payload,
-    { method: "POST", url: "/api/development-plan", body },
+    op === "verify" || op === "confirm" ? { ...payload, action_token: snap.ui_action_token } : payload,
+    { method: "POST", url: "/api/development-plan", body: payload },
   );
 }
 
@@ -2575,11 +2731,15 @@ function developmentPlanPayload(draft: DevelopmentPlanDraft): Record<string, unk
       paths: task.paths.map((item) => item.trim()).filter(Boolean),
       depends_on: [...task.depends_on],
       author_staff_id: task.author_staff_id,
+      ...(developmentPlanSeatInputs(`task:${task.id}`,task.materials,task.inputs_json)
+        ? { inputs: developmentPlanSeatInputs(`task:${task.id}`,task.materials,task.inputs_json) } : {}),
       reviews: task.reviews.map((review) => ({
         id: review.id,
         staff_id: review.staff_id,
         ...(review.scope.trim() ? { scope: review.scope.trim() } : {}),
         required: review.required,
+        ...(developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json)
+          ? { inputs: developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json) } : {}),
       })),
     })),
     integration_reviews: draft.integration_reviews.map((review) => ({
@@ -2587,6 +2747,8 @@ function developmentPlanPayload(draft: DevelopmentPlanDraft): Record<string, unk
       staff_id: review.staff_id,
       ...(review.scope.trim() ? { scope: review.scope.trim() } : {}),
       required: review.required,
+      ...(developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json)
+        ? { inputs: developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json) } : {}),
     })),
   };
 }
@@ -2611,8 +2773,9 @@ function updateDevelopmentPlanDraftInput(input: HTMLInputElement | HTMLTextAreaE
     else if (field === "task-objective") task.objective = String(value);
     else if (field === "task-paths") task.paths = String(value).split("\n").map((line) => line.trim()).filter(Boolean);
     else if (field === "task-author") task.author_staff_id = String(value);
+    else if (field === "task-inputs") task.inputs_json = String(value);
     else if (field === "task-deps") task.depends_on = value as string[];
-  } else if (field === "review-staff" || field === "review-scope" || field === "review-required") {
+  } else if (field === "review-staff" || field === "review-scope" || field === "review-required" || field === "review-inputs") {
     const [kind, taskId, reviewId] = (input.dataset.index ?? "").split(":");
     const reviews = kind === "integration"
       ? next.integration_reviews
@@ -2621,7 +2784,34 @@ function updateDevelopmentPlanDraftInput(input: HTMLInputElement | HTMLTextAreaE
     if (!review) return;
     if (field === "review-staff") review.staff_id = String(value);
     else if (field === "review-scope") review.scope = String(value);
+    else if (field === "review-inputs") review.inputs_json = String(value);
     else review.required = Boolean(value);
+  } else return;
+  state.developmentPlanDraft = next;
+  state.developmentPlanDirty = true;
+  state.developmentPlanPreviewId = null;
+  state.developmentPlanReceipt = null;
+  state.developmentPlanRequestId = crypto.randomUUID();
+  state.developmentPlanError = null;
+  render();
+}
+
+function updateDevelopmentPlanMaterialInput(input: HTMLInputElement | HTMLTextAreaElement): void {
+  const draft = state.developmentPlanDraft;
+  const step = input.dataset.devPlanMaterialStep;
+  const field = input.dataset.devPlanMaterialField as keyof StepMaterialDraft | undefined;
+  if (!draft || !step || !field || isReadOnly() || state.historyBrowsingMode || state.developmentPlanBusy) return;
+  const next = structuredClone(draft);
+  const value = input instanceof HTMLInputElement && input.type === "checkbox" ? input.checked : input.value;
+  if (step.startsWith("task:")) {
+    const task = next.tasks.find(entry => entry.id === step.slice("task:".length));
+    if (!task) return;
+    task.materials = {...task.materials, [field]: value};
+  } else if (step.startsWith("review:")) {
+    const id = step.slice("review:".length);
+    const review = [...next.integration_reviews, ...next.tasks.flatMap(task => task.reviews)].find(entry => entry.id === id);
+    if (!review) return;
+    review.materials = {...review.materials, [field]: value};
   } else return;
   state.developmentPlanDraft = next;
   state.developmentPlanDirty = true;
@@ -2766,6 +2956,7 @@ async function mutateDeliverableWorkflow(
     const payload: Record<string, unknown> = {
       expected_revision: data.revision,
       ...(op === "save_draft" ? { draft: data.draft } : {}),
+      ...(op === "start" && Object.keys(state.stepMaterialDrafts).length ? {step_inputs: stepMaterialInputs(state.stepMaterialDrafts, data.draft.steps.filter(s => s.enabled).map(s => s.id))} : {}),
       ...(op === "start" ? { request_id: deliverableStartRequestId(swarmId ?? "", data.revision, force_new_request === true) } : {}),
       ...(op === "reassign" || op === "return" ? { run_revision: data.run?.revision } : {}),
       ...(op === "return" ? { reason: state.deliverableWorkflowReturnReason.trim() } : {}),
@@ -2780,6 +2971,7 @@ async function mutateDeliverableWorkflow(
       state.deliverableWorkflow = { ...result, draft: state.deliverableWorkflow?.draft ?? result.draft };
       state.deliverableWorkflowDirty = true;
     }
+    if (op === "start") state.stepMaterialDrafts = {};
     if (op === "return") state.deliverableWorkflowReturnReason = "";
     state.deliverableWorkflowError = null;
   } catch (err) {
@@ -3120,6 +3312,7 @@ function renderTaskWorkflow(): string {
     readOnly: isReadOnly() || state.historyBrowsingMode,
     error: state.deliverableWorkflowError,
     pendingAssignees: state.deliverableWorkflowAssignees,
+    privateMaterials: state.stepMaterialDrafts,
     pendingReturnReason: state.deliverableWorkflowReturnReason,
     showRerun: Boolean(state.deliverableWorkflow?.run && state.deliverableWorkflow.run.status !== "running"),
     selectedStepId: state.deliverableWorkflowSelectedStep,
@@ -3808,6 +4001,7 @@ function render(boardJumpSeq?: number): void {
     state.deliverableWorkflowDirty = false;
     state.deliverableWorkflowError = null;
     state.deliverableWorkflowAssignees = {};
+    state.stepMaterialDrafts = {};
     state.deliverableWorkflowReturnReason = "";
     state.deliverableWorkflowContextOpen = false;
     state.deliverableWorkflowSelectedStep = null;
@@ -3880,7 +4074,12 @@ function render(boardJumpSeq?: number): void {
     ? vendorSummaryRows.some((r) => (r?.totals.priced_turns ?? 0) > 0)
     : globalUsageRows.some((r) => (r.priced_turns ?? 0) > 0);
   const globalLivePill = `<span class="campus-live-pill"><i class="dot dot-ok" aria-hidden="true"></i><span>${esc(globalOnlineCount)}/${REAL_BACKENDS.length} ${esc(t("online"))} CLI</span><span>·</span><span>${esc(fmtCompactTokens(globalTotalTokens))} tokens</span>${globalPriced ? `<span>·</span><span>$${esc(globalTotalUsd.toFixed(2))}</span>` : ""}</span>`;
-  const canBackToSession = state.surfaceMode !== "global" && state.globalOverride;
+  const canBackToSession = canReturnToSessionFromGlobal(state);
+  const liveWorkbench = global && !canBackToSession
+    ? resolveLiveWorkbenchSwarm(snap, { selectedSwarmId: state.selectedSwarmId })
+    : null;
+  const enterBtn = (id: string, teamId?: string | null, title?: string | null) =>
+    `<button ${buttonAttrs("enter-workbench", "btn btn-sm-pad btn-primary")} data-swarm-id="${esc(id)}"${teamId ? ` data-team-id="${esc(teamId)}"` : ""}${title ? ` title="${esc(title)}"` : ""}><span class="label-wide">${tr("进入实时工作台", "Enter live workbench")}</span><span class="label-narrow">${tr("工作台", "Workbench")}</span></button>`;
 
   const mainNav = global ? "" : nav([["detail","workbench"],["graph","flow"],["board","chat"],["usage","people"]], state.activeTab, "data-tab");
   const view = global
@@ -3946,15 +4145,22 @@ function render(boardJumpSeq?: number): void {
         ${global ? globalPillNav : state.historyBrowsingMode ? `<span class="swarm-current-pill">${esc(snap.team?.name ?? snap.swarm?.title ?? t("projectHistory"))}</span>` : renderTeamSwitcher(snap, state.selectedTeamId, teamBusy)}
         <div class="brand-controls">
           ${global ? globalLivePill : ""}
-          ${state.historyBrowsingMode ? `<button ${buttonAttrs("exit-history-mode")}>${state.historyFromGlobal ? tr("← 返回历史", "← Back to history") : esc(t("backSession"))}</button>`
-            : global ? canBackToSession ? `<button ${buttonAttrs("back-session")}><span class="label-wide">${esc(t("backSession"))}</span><span class="label-narrow">${esc(t("backShort"))}</span></button>` : ""
-            : `<button ${buttonAttrs("go-global-hr")}>${esc(t("globalHr"))}</button>`}
+          ${state.historyBrowsingMode
+            ? `${snap.swarm?.status === "active" ? enterBtn(snap.swarm.id, snap.swarm.team_id) : ""}<button ${buttonAttrs("exit-history-mode")}>${state.historyFromGlobal ? tr("← 返回历史", "← Back to history") : esc(t("backSession"))}</button>`
+            : global
+              ? canBackToSession
+                ? `<button ${buttonAttrs("back-session")}><span class="label-wide">${esc(t("backSession"))}</span><span class="label-narrow">${esc(t("backShort"))}</span></button>`
+                : liveWorkbench ? enterBtn(liveWorkbench.swarmId, liveWorkbench.teamId, liveWorkbench.title) : ""
+              : `<button ${buttonAttrs("go-global-hr")}>${esc(t("globalHr"))}</button>`}
           <button ${buttonAttrs("toggle-language")} aria-label="${esc(t("language"))}">${getLanguage() === "en" ? "EN / 中" : "中 / EN"}</button>
           <button ${buttonAttrs("refresh-now", "btn btn-icon")} title="${esc(t("refresh"))}">↻</button>
         </div>
       </div>${mainNav}
     </header>
-    ${snap.ui_build_id && localBuildId !== "dev" && snap.ui_build_id > localBuildId ? `<div class="update-banner">${tr("插件已更新，请重新打开面板。", "Plugin updated. Reopen this panel.")} ${esc(snap.ui_build_id)}</div>` : ""}
+    ${(() => {
+      const mismatch = formatBuildMismatchBanner(snap.ui_build_id, localBuildId);
+      return mismatch ? `<div class="update-banner" role="status">${esc(mismatch)}</div>` : "";
+    })()}
     ${readonly ? `<div class="readonly-banner">${esc(t("readonly"))}${snap.read_only_reason ? ` · ${esc(snap.read_only_reason)}` : ""}</div>` : ""}
     ${view}${renderTeamDrawer(snap)}${renderCandidateDrawer()}${renderStaffEditorModal({
       draft: state.staffEditorDraft,
@@ -4038,6 +4244,87 @@ async function sendWorkerFollowUp(workerName: string): Promise<void> {
     await refreshDashboard();
   } catch (err) {
     showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function submitRepairRecovery(btn: HTMLButtonElement): Promise<void> {
+  if (isReadOnly()) {
+    showToast(t("readonly"));
+    return;
+  }
+  const swarmId = state.snapshot?.swarm?.id;
+  const form = btn.closest<HTMLElement>("[data-repair-form]");
+  const recipient = (btn.dataset.worker || form?.dataset.worker || "").trim();
+  if (!swarmId || !form || !recipient) return;
+  const readField = (name: string): string =>
+    (form.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`[data-repair-field="${name}"]`)?.value ?? "").trim();
+  const focusField = (name: string): void => {
+    form.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`[data-repair-field="${name}"]`)?.focus();
+  };
+  const findingId = readField("finding_id");
+  const violatedRule = readField("violated_rule");
+  const blockedCounterexample = readField("blocked_counterexample");
+  const preservedPositiveCase = readField("preserved_positive_case");
+  const reverification = readField("reverification");
+  const constraints = readField("constraints");
+  const missing: Array<[string, string]> = [
+    ["finding_id", "Finding-ID"],
+    ["violated_rule", tr("失守规则", "Violated rule")],
+    ["blocked_counterexample", tr("应拦反例", "Blocked counterexample")],
+    ["preserved_positive_case", tr("应保正例", "Preserved positive case")],
+    ["reverification", tr("复验方式", "Re-verification")],
+  ];
+  const values: Record<string, string> = {
+    finding_id: findingId,
+    violated_rule: violatedRule,
+    blocked_counterexample: blockedCounterexample,
+    preserved_positive_case: preservedPositiveCase,
+    reverification: reverification,
+  };
+  const firstMissing = missing.find(([key]) => !values[key]);
+  if (firstMissing) {
+    focusField(firstMissing[0]);
+    showToast(tr(`请填写必填字段：${firstMissing[1]}`, `Fill required field: ${firstMissing[1]}`));
+    return;
+  }
+  const targetSha = (form.dataset.targetSha || "").trim();
+  const verdictSeq = Number(form.dataset.verdictSeq || "0");
+  const channel = (form.dataset.channel || "main").trim() || "main";
+  btn.disabled = true;
+  try {
+    const res = await callBackendTool<{ woken?: string[]; repair_dispatch?: RepairRecoveryDispatchResult[] }>(
+      "app_board_post",
+      {
+        swarm_id: swarmId,
+        text: "",
+        channel,
+        repair_recovery: {
+          recipient,
+          target_sha: targetSha,
+          verdict_seq: verdictSeq,
+          finding_id: findingId,
+          violated_rule: violatedRule,
+          blocked_counterexample: blockedCounterexample,
+          preserved_positive_case: preservedPositiveCase,
+          reverification,
+          ...(constraints ? { constraints } : {}),
+        },
+      },
+      { method: "POST", url: "/api/board" },
+    );
+    const dispatch = res?.repair_dispatch?.find((d) => d.author === recipient);
+    if (dispatch?.status === "scheduled" || res?.woken?.includes(recipient)) {
+      showToast(tr(`已发送定向返修单并唤醒 @${recipient}`, `Dispatched bound repair and woke @${recipient}`));
+    } else if (dispatch) {
+      showToast(tr(`未唤醒 @${recipient}: ${dispatch.reason}`, `Blocked @${recipient}: ${dispatch.reason}`));
+    } else {
+      showToast(tr(`已提交针对 @${recipient} 的返修单`, `Submitted repair brief for @${recipient}`));
+    }
+    await refreshDashboard();
+  } catch (err) {
+    showToast(tr(`定向返修发送失败: ${err instanceof Error ? err.message : String(err)}`, `Repair dispatch failed: ${err instanceof Error ? err.message : String(err)}`));
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -4432,9 +4719,8 @@ async function mutateCompanies(payload: Record<string, unknown>, onSuccess: (com
   ++dashboardRequest;
   render();
   try {
-    const body = { ...payload, action_token: state.snapshot?.ui_action_token };
     const res = await callBackendTool<{ companies: RegisteredCompanyView[]; agy_companies?: AgyCompanyView[] }>(
-      "app_companies", payload, { method: "POST", url: "/api/companies", body },
+      "app_companies", payload, { method: "POST", url: "/api/companies" },
     );
     if (state.snapshot) {
       if (Array.isArray(res.companies)) state.snapshot.companies = res.companies;
@@ -4455,9 +4741,8 @@ async function mutateCustomAgents(payload: Record<string, unknown>, onSuccess: (
   state.customAgentSaving = true;
   render();
   try {
-    const body = { ...payload, action_token: state.snapshot?.ui_action_token };
     const res = await callBackendTool<{ custom_agents: CustomAgentSummary[] }>(
-      "app_custom_agents", payload, { method: "POST", url: "/api/custom-agents", body },
+      "app_custom_agents", payload, { method: "POST", url: "/api/custom-agents" },
     );
     if (state.snapshot && Array.isArray(res.custom_agents)) state.snapshot.custom_agents = res.custom_agents;
     onSuccess(res.custom_agents ?? []);
@@ -4529,11 +4814,10 @@ async function persistTeamFlow(payload: Record<string, unknown>, toastMsg?: stri
       ...payload,
       ...(swarmId ? { swarm_id: swarmId } : repoRoot ? { repo_root: repoRoot } : {}),
     };
-    const body = { ...requestPayload, action_token: state.snapshot.ui_action_token };
     const res = await callBackendTool<{ team_flow: TeamFlowProfile; host_context?: HostContext }>(
       "app_team_flow",
       requestPayload,
-      { method: "POST", url: "/api/team-flow", body },
+      { method: "POST", url: "/api/team-flow" },
     );
     if (state.snapshot && res.team_flow) {
       state.snapshot.team_flow = res.team_flow;
@@ -4731,7 +5015,7 @@ function bindDomEvents(): void {
     input.addEventListener("input", update);
     input.addEventListener("change", update);
   });
-  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-dwf-field], [data-dwf-material-label], [data-dwf-material-content], [data-dwf-acceptance], [data-dwf-step-acceptance], [data-dwf-step-enabled], [data-dwf-step-staff], [data-dwf-run-assignee], [data-dwf-return-reason]").forEach((input) => {
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-evidence-field], [data-dwf-field], [data-dwf-material-label], [data-dwf-material-content], [data-dwf-acceptance], [data-dwf-step-acceptance], [data-dwf-step-enabled], [data-dwf-step-staff], [data-dwf-run-assignee], [data-dwf-return-reason]").forEach((input) => {
     const handle = () => {
       const draftChanged = updateDeliverableDraftInput(input);
       if (input.matches("[data-dwf-return-reason]")) return;
@@ -4750,6 +5034,16 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-dev-plan-field]").forEach((input) => {
     if (input.dataset.devPlanReplacementReview) return;
     const handle = () => updateDevelopmentPlanDraftInput(input);
+    input.addEventListener("input", handle);
+    input.addEventListener("change", handle);
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-dev-plan-material-field]").forEach((input) => {
+    const handle = () => updateDevelopmentPlanMaterialInput(input);
+    input.addEventListener("input", handle);
+    input.addEventListener("change", handle);
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-dev-plan-material-field]").forEach((input) => {
+    const handle = () => updateDevelopmentPlanMaterialInput(input);
     input.addEventListener("input", handle);
     input.addEventListener("change", handle);
   });
@@ -5177,7 +5471,7 @@ function bindDomEvents(): void {
   });
 
   document.querySelectorAll<HTMLButtonElement | SVGGElement>("[data-action]").forEach((btn) => {
-    if (btn instanceof SVGElement && btn.getAttribute("role") === "button") {
+    if (typeof SVGElement !== "undefined" && btn instanceof SVGElement && btn.getAttribute("role") === "button") {
       btn.addEventListener("keydown", (event: KeyboardEvent) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
@@ -5185,7 +5479,8 @@ function bindDomEvents(): void {
         }
       });
     }
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", async (event) => {
+      if (!shouldHandleDialogScrimClick(btn, event.target)) return;
       const action = btn.dataset.action;
       if (action === "copy-first-dispatch-preview") { await copyText(firstDispatchPreviewPrompt()); return; }
       const worker = btn.dataset.worker;
@@ -5354,6 +5649,7 @@ function bindDomEvents(): void {
         if (!confirmed) return;
         deliverableWorkflowRequestGeneration += 1;
         state.deliverableWorkflowDirty = false;
+        state.stepMaterialDrafts = {};
         state.deliverableWorkflowError = null;
         await loadDeliverableWorkflow();
         return;
@@ -5767,6 +6063,11 @@ function bindDomEvents(): void {
           ],
         });
         showToast(tr("已在当前对话插入原会话链接，点击气泡链接即可跳转", "Inserted original session link in chat"));
+        return;
+      }
+      if (action === "enter-workbench") {
+        const sid = btn.dataset.swarmId?.trim() || resolveLiveWorkbenchSwarm(state.snapshot, state)?.swarmId;
+        if (sid) await enterWorkbench(sid, btn.dataset.teamId ?? null);
         return;
       }
       if (action === "back-session" || action === "exit-history-mode" || (action === "open-history-swarm" && btn.dataset.swarmId)) {
@@ -6223,12 +6524,6 @@ function bindDomEvents(): void {
             {
               method: "POST",
               url: "/api/approvals/respond",
-              body: {
-                swarm_id: approvalSwarmId,
-                approval_id: approvalId,
-                decision,
-                action_token: state.snapshot?.ui_action_token,
-              },
             },
           );
           showToast(tr("已响应审批请求。", "Approval response sent."));
@@ -6806,6 +7101,10 @@ function bindDomEvents(): void {
         await postBoardMessage(true);
         return;
       }
+      if (action === "submit-repair-recovery" && btn instanceof HTMLButtonElement) {
+        await submitRepairRecovery(btn);
+        return;
+      }
       if (action === "interrupt-redirect" && worker && swarmId && !isReadOnly()) {
         const triggerSeq = Number(btn.dataset.seq);
         if (!Number.isInteger(triggerSeq) || triggerSeq <= 0) return;
@@ -7168,6 +7467,10 @@ function cleanupGraphObservers(): void {
 
 export function disposeEmbeddedWorkbench(): void {
   workbenchDisposed = true;
+  workbenchEpoch += 1;
+  connected = false;
+  embeddedSwarmId = null;
+  mcpApp = null;
   pollScheduler.dispose();
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
@@ -7186,8 +7489,56 @@ export function disposeEmbeddedWorkbench(): void {
     document.removeEventListener("visibilitychange", visibilityListener);
     visibilityListener = null;
   }
+  if (dashboardKeydownListener) {
+    document.removeEventListener("keydown", dashboardKeydownListener);
+    dashboardKeydownListener = null;
+  }
+  if (dashboardHashchangeListener) {
+    window.removeEventListener("hashchange", dashboardHashchangeListener);
+    dashboardHashchangeListener = null;
+  }
+  if (dashboardScrollListener) {
+    document.removeEventListener("wheel", dashboardScrollListener);
+    document.removeEventListener("touchmove", dashboardScrollListener);
+    document.removeEventListener("scroll", dashboardScrollListener, { capture: true });
+    dashboardScrollListener = null;
+  }
+  if (narrowMediaListener) {
+    narrow.removeEventListener("change", narrowMediaListener);
+    narrowMediaListener = null;
+  }
+  if (wideMediaListener) {
+    wide.removeEventListener("change", wideMediaListener);
+    wideMediaListener = null;
+  }
+  if (colorSchemeMedia && colorSchemeMediaListener) {
+    colorSchemeMedia.removeEventListener("change", colorSchemeMediaListener);
+  }
+  colorSchemeMedia = null;
+  colorSchemeMediaListener = null;
+  if (reducedMotionMediaListener) {
+    reducedMotionMedia.removeEventListener("change", reducedMotionMediaListener);
+    reducedMotionMediaListener = null;
+  }
   dashboardRequest += 1;
   candidateRequest += 1;
+  state.snapshot = null;
+  state.lastRenderDigest = "";
+  state.selectedSwarmId = null;
+  state.selectedTeamId = null;
+  state.historySwarmId = null;
+  state.historyTeamId = null;
+  state.conversationId = null;
+  state.repoRoot = null;
+  state.canSendMessage = false;
+  state.surfaceMode = "workbench";
+  state.globalOverride = false;
+  state.historyBrowsingMode = false;
+  state.historyDrawerOpen = false;
+  state.historyFromGlobal = false;
+  state.globalTab = "hr";
+  state.selectedArchiveConvId = null;
+  resetWorkerSelection();
   resetDetailSyncState();
 }
 
@@ -7208,7 +7559,7 @@ type EmbeddedWorkbench = { app: App; rootId: string; swarmId: string };
 
 export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<void> {
   const firstOpen = embeddedSwarmId === null;
-  if (!firstOpen && embeddedSwarmId !== input.swarmId) {
+  if ((!firstOpen && embeddedSwarmId !== input.swarmId) || (firstOpen && state.selectedSwarmId !== input.swarmId)) {
     pollScheduler.bumpEpoch();
     ++dashboardRequest;
     state.selectedSwarmId = input.swarmId;
@@ -7216,7 +7567,9 @@ export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<v
     state.historyBrowsingMode = state.historyDrawerOpen = state.globalOverride = false;
     state.surfaceMode = "workbench";
     state.snapshot = null;
+    state.lastRenderDigest = "";
     resetWorkerSelection();
+    resetDetailSyncState();
   }
   embeddedSwarmId = input.swarmId;
   workbenchDisposed = false;
@@ -7227,68 +7580,97 @@ export async function openEmbeddedWorkbench(input: EmbeddedWorkbench): Promise<v
   }
 }
 
-export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void> {
+export async function startDashboard(embedded?: EmbeddedWorkbench, injectedMcpApp?: App | null): Promise<void> {
+  const browser = embedded || injectedMcpApp ? null : readBrowserWorkbench();
+  isMcpMode = embedded || injectedMcpApp ? true : (browser?.isMcp ?? true);
+  if (browser && !browser.isMcp) httpActionToken = readHttpActionToken();
+  if (browser && !browser.isMcp && !dashboardHashchangeListener) {
+    dashboardHashchangeListener = () => {
+      httpActionToken = readHttpActionToken();
+    };
+    window.addEventListener("hashchange", dashboardHashchangeListener);
+  }
   if (embedded) dashboardRootId = embedded.rootId;
+  // Dispose any prior scheduler instance and rebuild a fresh active one so re-entry after
+  // disposeEmbeddedWorkbench() restores full refresh + periodic polling.
+  pollScheduler.dispose();
+  pollScheduler = buildPollScheduler();
+  workbenchEpoch += 1;
+  const sessionEpoch = workbenchEpoch;
   workbenchDisposed = false;
   applyPreferences();
   if (!visibilityListener) {
     visibilityListener = () => {
-      if (workbenchDisposed) return;
+      if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
       const hidden = isWorkbenchHidden();
       if (hidden) cleanupGraphObservers();
       pollScheduler.setHidden(hidden);
     };
     document.addEventListener("visibilitychange", visibilityListener);
   }
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !state.blackboardOpen || !(event.target instanceof Element)
-      || !event.target.closest("#coordination-board")) return;
-    event.preventDefault();
-    state.blackboardOpen = false;
-    render();
-    document.querySelector<HTMLElement>(".blackboard-toggle")?.focus({ preventScroll: true });
-  });
-  const noteUserScroll = (event: Event) => {
-    if (isRestoringScroll) return;
-    const t = event.target;
-    if (
-      t === document ||
-      t === window ||
-      (t instanceof Element && (t.matches(ALL_SCROLL_SELECTOR) || Boolean(t.closest(ALL_SCROLL_SELECTOR))))
-    ) {
-      lastUserScrollAt = Date.now();
-    }
-  };
-  document.addEventListener("wheel", noteUserScroll, { passive: true });
-  document.addEventListener("touchmove", noteUserScroll, { passive: true });
-  document.addEventListener("scroll", noteUserScroll, { capture: true, passive: true });
-  state.officeBannerExpanded = !getPreferences().autoCollapseBannerNarrow || !narrow.matches;
-  narrow.addEventListener("change", () => {
-    if (getPreferences().autoCollapseBannerNarrow) {
-      state.officeBannerExpanded = !narrow.matches;
+  if (!dashboardKeydownListener) {
+    dashboardKeydownListener = (event) => {
+      if (event.key !== "Escape" || !state.blackboardOpen || !(event.target instanceof Element)
+        || !event.target.closest("#coordination-board")) return;
+      event.preventDefault();
+      state.blackboardOpen = false;
       render();
-    }
-  });
-  wide.addEventListener("change", () => {
-    if (isWorkbenchHidden()) return;
-    render();
-    void refreshDashboard(false, false).catch((err) => showToast(String(err)));
-  });
-  window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => applyPreferences(hostTheme));
-  reducedMotionMedia.addEventListener("change", () => {
-    if (state.activeTab === "graph" && state.flowSection === "graph") render();
-  });
-  const browser = embedded ? null : readBrowserWorkbench();
-  isMcpMode = browser?.isMcp ?? true;
+      document.querySelector<HTMLElement>(".blackboard-toggle")?.focus({ preventScroll: true });
+    };
+    document.addEventListener("keydown", dashboardKeydownListener);
+  }
+  if (!dashboardScrollListener) {
+    dashboardScrollListener = (event: Event) => {
+      if (isRestoringScroll) return;
+      const t = event.target;
+      if (
+        t === document ||
+        t === window ||
+        (t instanceof Element && (t.matches(ALL_SCROLL_SELECTOR) || Boolean(t.closest(ALL_SCROLL_SELECTOR))))
+      ) {
+        lastUserScrollAt = Date.now();
+      }
+    };
+    document.addEventListener("wheel", dashboardScrollListener, { passive: true });
+    document.addEventListener("touchmove", dashboardScrollListener, { passive: true });
+    document.addEventListener("scroll", dashboardScrollListener, { capture: true, passive: true });
+  }
+  state.officeBannerExpanded = !getPreferences().autoCollapseBannerNarrow || !narrow.matches;
+  if (!narrowMediaListener) {
+    narrowMediaListener = () => {
+      if (getPreferences().autoCollapseBannerNarrow) {
+        state.officeBannerExpanded = !narrow.matches;
+        render();
+      }
+    };
+    narrow.addEventListener("change", narrowMediaListener);
+  }
+  if (!wideMediaListener) {
+    wideMediaListener = () => {
+      if (isWorkbenchHidden()) return;
+      render();
+      void refreshDashboard(false, false).catch((err) => showToast(String(err)));
+    };
+    wide.addEventListener("change", wideMediaListener);
+  }
+  if (!colorSchemeMediaListener) {
+    colorSchemeMedia = window.matchMedia("(prefers-color-scheme: light)");
+    colorSchemeMediaListener = () => applyPreferences(hostTheme);
+    colorSchemeMedia.addEventListener("change", colorSchemeMediaListener);
+  }
+  if (!reducedMotionMediaListener) {
+    reducedMotionMediaListener = () => {
+      if (state.activeTab === "graph" && state.flowSection === "graph") render();
+    };
+    reducedMotionMedia.addEventListener("change", reducedMotionMediaListener);
+  }
   if (browser && !browser.isMcp) {
     const query = new URLSearchParams(window.location.search);
     applySessionHints(Object.fromEntries(query));
     state.selectedSwarmId = browser.swarmId;
     state.selectedTeamId = query.get("team_id")?.trim() || null;
-    if (query.get("surface") === "global") {
-      state.surfaceMode = "global";
-      state.globalOverride = false;
-    }
+    state.surfaceMode = query.get("surface") === "global" ? "global" : "workbench";
+    state.globalOverride = false;
   }
 
   if (embedded) {
@@ -7297,9 +7679,12 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     state.selectedSwarmId = embedded.swarmId;
     state.surfaceMode = "workbench";
   } else if (isMcpMode) {
-    const app = new App({ name: "Poly Swarm", version: "0.6.0" });
+    const app = injectedMcpApp ?? new App({ name: "Poly Swarm", version: "0.6.0" });
     mcpApp = app;
+    const isCurrentMcpSession = (): boolean =>
+      !workbenchDisposed && sessionEpoch === workbenchEpoch && mcpApp === app;
     const consumeResult = (snap: DashboardSnapshot) => {
+      if (!isCurrentMcpSession()) return;
       if (snap.active_conversation_id && state.conversationId && snap.active_conversation_id !== state.conversationId) return;
       if (state.historyBrowsingMode && !snap.swarm) return;
       pollScheduler.bumpEpoch();
@@ -7339,6 +7724,7 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     };
     let pending: DashboardSnapshot | null = null;
     app.ontoolinput = ({ arguments: args }) => {
+      if (!isCurrentMcpSession()) return;
       applySessionHints(args);
       if (!args) return;
       let epochBumped = false;
@@ -7383,22 +7769,27 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
     };
 
     app.ontoolresult = (result) => {
+      if (!isCurrentMcpSession()) return;
       const snap = extractStructured<DashboardSnapshot>(result);
       if (!connected) {
         if (snap && Array.isArray(snap.backends)) pending = snap;
         return;
       }
       if (snap && Array.isArray(snap.backends) && !isWorkbenchHidden()) consumeResult(snap);
-      void pollScheduler.trigger({ fromPoll: false, skipNoopRender: true }).catch((err) => showToast(String(err)));
+      void pollScheduler.trigger({ fromPoll: false, skipNoopRender: true }).catch((err) => {
+        if (isCurrentMcpSession()) showToast(String(err));
+      });
     };
 
     app.ontoolcancelled = () => {
+      if (!isCurrentMcpSession()) return;
       if (connected && !isWorkbenchHidden()) {
         pollScheduler.scheduleNext();
       }
     };
 
     app.onhostcontextchanged = (ctx) => {
+      if (!isCurrentMcpSession()) return;
       const previous = state.conversationId;
       const previousRepo = state.repoRoot;
       applySessionHints(ctx);
@@ -7406,16 +7797,20 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
       applyPreferences(hostTheme);
       if (connected && (previous !== state.conversationId || previousRepo !== state.repoRoot)) {
-        void refreshDashboard(false, true).catch((err) => showToast(String(err)));
+        void refreshDashboard(false, true).catch((err) => {
+          if (isCurrentMcpSession()) showToast(String(err));
+        });
       }
     };
 
     app.onteardown = async () => {
+      if (!isCurrentMcpSession()) return {};
       disposeEmbeddedWorkbench();
       return {};
     };
 
     await app.connect();
+    if (!isCurrentMcpSession()) return;
     const ctx = app.getHostContext();
     applySessionHints(ctx);
     hostTheme = ctx?.theme ?? hostTheme;
@@ -7432,18 +7827,22 @@ export async function startDashboard(embedded?: EmbeddedWorkbench): Promise<void
           : "global";
     if (pendingSnap) consumeResult(pendingSnap);
   }
+  if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
   connected = true;
   if (!isWorkbenchHidden()) {
     try {
       const result = await callBackendTool<{ ui_preferences: UiPreferencesRecord }>(
         "app_preferences", { op: "get" }, { method: "GET", url: "/api/preferences" },
       );
+      if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
       applyServerPreferences(result.ui_preferences);
     } catch (err) {
       console.error("[poly-swarm ui] preferences:", err);
     }
   }
+  if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
   await refreshDashboard(false, true).catch((err) => showToast(String(err)));
+  if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
   pollScheduler.scheduleNext();
 }
 

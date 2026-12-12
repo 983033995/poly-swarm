@@ -21,6 +21,7 @@ import {
 
 export class GrokAdapter extends BaseCliAdapter {
   readonly id = "grok" as const;
+  protected override readonly guardReadonlyExtraArgs = true;
   readonly capabilities: AdapterCapabilities = {
     supportsAcp: false,
     cliSupportsAcp: true,

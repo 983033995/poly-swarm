@@ -17,6 +17,7 @@ import type {
 } from "../../shared/types.js";
 import { buildAugmentedPath, type BackendOverrideConfig } from "../config.js";
 import { agyProfileCommand, type AgyLaunchProfile } from "../agy_accounts.js";
+import { isAgyAccountVerificationRequired } from "../agy_account_verification.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -451,6 +452,7 @@ export function classifyError(params: {
   if (/agent turn stopped after repeated resume attempts made no progress|^\s*(?:error:\s*)?\[unavailable\]\s*$/m.test(combined)) {
     return "connection_error";
   }
+  if (params.backend === "agy" && isAgyAccountVerificationRequired(combined)) return "auth_error";
   if (
     /\b401\b|\b403\b|unauthorized|not logged in|login required|authentication required|please use \/login|please run \/login|invalid api key|auth_unavailable|not authenticated|workspace trust required|do you trust the contents of this directory|no trae auth token|headless codebase git authentication failed/.test(
       combined,
@@ -515,7 +517,7 @@ export async function probeBinaryVersion(
   try {
     const { stdout, stderr } = await execFileAsync(binaryPath, versionArgs, {
       timeout: 3000,
-      env: { ...process.env, PATH: buildAugmentedPath() },
+      env: workerProcessEnv(),
     });
     const text = (stdout || stderr || "").trim();
     return text.split(/\r?\n/)[0]?.slice(0, 120) || null;
@@ -539,6 +541,22 @@ export interface IdleTimeoutControl {
   resumeIdle(): void;
 }
 
+const CLI_KILL_GRACE_MS = 3_000;
+const CLI_KILL_DRAIN_MS = 300;
+
+/** A worker is a new seat, not a continuation of its host conversation. Only
+ * an explicitly supplied per-seat profile directory survives this filter. */
+export function workerProcessEnv(overrides: Record<string, string> = {}, replace = false): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...(replace ? {} : process.env), PATH: buildAugmentedPath(), ...overrides };
+  for (const key of Object.keys(env)) {
+    if (/^(?:POLY_SWARM_|ANTIGRAVITY_|CODEX_THREAD_ID$)/i.test(key) &&
+        !(key === "POLY_SWARM_PROFILE_DIR" && Object.hasOwn(overrides, key))) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
 export function spawnStreamingCli(params: {
   command: string;
   args: string[];
@@ -559,11 +577,7 @@ export function spawnStreamingCli(params: {
   return new Promise((resolve, reject) => {
     const child = spawn(params.command, params.args, {
       cwd: params.cwd,
-      env: {
-        ...(params.replaceEnv ? {} : process.env),
-        PATH: buildAugmentedPath(),
-        ...params.env,
-      },
+      env: workerProcessEnv(params.env, params.replaceEnv),
       detached: true,
       stdio: [useStdinPipe ? "pipe" : "ignore", "pipe", "pipe"],
     });
@@ -579,8 +593,10 @@ export function spawnStreamingCli(params: {
     let timeoutReason: "hard" | "idle" | null = null;
     let cancelled = false;
     let closed = false;
+    let closeCode: number | null | undefined;
     let pauseCount = 0;
     let killEscalation: NodeJS.Timeout | null = null;
+    let killDrainTimer: NodeJS.Timeout | null = null;
     let hardTimer: NodeJS.Timeout | null = null;
     let idleTimer: NodeJS.Timeout | null = null;
     const stdoutChunks: string[] = [];
@@ -597,6 +613,27 @@ export function spawnStreamingCli(params: {
       }
     };
 
+    const signalGroup = (signal: NodeJS.Signals) => {
+      if (!child.pid) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill(signal);
+        }
+      }
+    };
+
+    const processGroupExists = () => {
+      if (!child.pid || process.platform === "win32") return false;
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+
     const terminateGroup = (reason: "hard" | "idle" | null, markCancel: boolean) => {
       clearTimers();
       if (reason) {
@@ -604,32 +641,22 @@ export function spawnStreamingCli(params: {
         if (!timeoutReason) timeoutReason = reason;
       }
       if (markCancel) cancelled = true;
-      if (!child.pid) return;
-      try {
-        process.kill(-child.pid, "SIGTERM");
-      } catch {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
+      if (!child.pid || killEscalation || killDrainTimer) return;
+      signalGroup("SIGTERM");
+      // Keep the timer referenced: the leader may leave no other active handles.
+      killEscalation = setTimeout(() => {
+        killEscalation = null;
+        signalGroup("SIGKILL");
+        if (closeCode !== undefined) {
+          finish(closeCode);
+          return;
         }
-      }
-      if (!killEscalation) {
-        killEscalation = setTimeout(() => {
-          if (child.pid) {
-            try {
-              process.kill(-child.pid, "SIGKILL");
-            } catch {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                // ignore
-              }
-            }
-          }
-        }, 3000);
-        killEscalation.unref();
-      }
+        killDrainTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode);
+        }, CLI_KILL_DRAIN_MS);
+      }, CLI_KILL_GRACE_MS);
     };
 
     const idleMs = params.idleTimeoutMs ?? 0;
@@ -709,19 +736,17 @@ export function spawnStreamingCli(params: {
     bindReader(child.stdout, "stdout", stdoutChunks);
     bindReader(child.stderr, "stderr", stderrChunks);
 
-    child.on("error", (err) => {
+    const cleanup = () => {
       closed = true;
       clearTimers();
       if (killEscalation) clearTimeout(killEscalation);
+      if (killDrainTimer) clearTimeout(killDrainTimer);
       params.signal?.removeEventListener("abort", onAbort);
-      reject(err);
-    });
+    };
 
-    child.on("close", (code) => {
-      closed = true;
-      clearTimers();
-      if (killEscalation) clearTimeout(killEscalation);
-      params.signal?.removeEventListener("abort", onAbort);
+    const finish = (code: number | null) => {
+      if (closed) return;
+      cleanup();
       resolve({
         exitCode: code,
         stdout: stdoutChunks.join(""),
@@ -731,6 +756,21 @@ export function spawnStreamingCli(params: {
         cancelled,
         durationMs: Date.now() - started,
       });
+    };
+
+    child.on("error", (err) => {
+      if (closed) return;
+      cleanup();
+      reject(err);
+    });
+
+    child.on("close", (code) => {
+      if (closed) return;
+      closeCode = code;
+      params.signal?.removeEventListener("abort", onAbort);
+      // Closing the leader's pipes says nothing about descendants with their own stdio.
+      if (killEscalation && processGroupExists()) return;
+      finish(code);
     });
   });
 }
@@ -770,9 +810,28 @@ export function createTurnTracker(): StreamTurnTracker {
   };
 }
 
+// These options can replace the adapter's readonly policy. Compare option
+// names only, covering both separated and inline values and camelCase aliases.
+const READONLY_RESERVED_OPTIONS = new Set([
+  "yolo", "force", "bypasspermissions", "dangerouslyskippermissions", "allowdangerouslyskippermissions",
+  "mode", "permissionmode", "approvalmode", "sandbox", "sandboxmode", "subagents",
+  "tools", "allowedtools", "disallowedtools", "allowtools", "disallowtools", "denytools", "allow", "deny",
+  "acp", "config", "settings", "settingsources", "mcpconfig", "strictmcpconfig", "adddir",
+]);
+
+function conflictsWithReadonlyExtraArg(raw: string): boolean {
+  const [flag = ""] = raw.trim().split("=", 1);
+  if (flag === "--" || flag === "bypassPermissions" || /^-[pv]*[yf]/i.test(flag)) return true;
+  if (!flag.startsWith("--")) return false;
+  const name = flag.slice(2).replace(/[-_]/g, "").toLowerCase();
+  return READONLY_RESERVED_OPTIONS.has(name) ||
+    (name.startsWith("no") && READONLY_RESERVED_OPTIONS.has(name.slice(2)));
+}
+
 export abstract class BaseCliAdapter implements WorkerAdapter {
   abstract readonly id: BackendId;
   abstract readonly capabilities: AdapterCapabilities;
+  protected readonly guardReadonlyExtraArgs: boolean = false;
 
   abstract buildCommand(input: AdapterRunInput, binaryPath: string): {
     args: string[];
@@ -835,7 +894,22 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
     };
   }
 
+  protected rejectReadonlyExtraArgs(input: AdapterRunInput): AdapterRunResult | null {
+    if (input.mode !== "readonly" || !input.override?.extraArgs?.some(conflictsWithReadonlyExtraArg)) return null;
+    const message = "Refusing readonly run: override extraArgs contains a permission, sandbox or tool policy option.";
+    input.onEvent({ kind: "error", title: "Readonly Escalation Rejected", content: message });
+    return {
+      ok: false, outputText: "", sessionId: input.sessionId ?? null, actualModel: null,
+      errorKind: "config_error", errorMessage: message, usage: buildEstimatedUsage(input.prompt, ""),
+      durationMs: 0, toolCallsCount: 0, exitCode: null,
+    };
+  }
+
   async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+    if (this.guardReadonlyExtraArgs) {
+      const rejected = this.rejectReadonlyExtraArgs(input);
+      if (rejected) return rejected;
+    }
     const binaryPath = findBinaryInPath(
       this.capabilities.defaultBinaryCandidates,
       input.override?.command,
@@ -904,21 +978,41 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
       meta: { backend: this.id, model: input.model ?? null, session_id: input.sessionId ?? null },
     });
 
-    const spawnRes = await spawnStreamingCli({
-      ...launch,
-      cwd: input.cwd,
-      stdinText,
-      timeoutMs: input.timeoutMs,
-      idleTimeoutMs: input.idleTimeoutMs,
-      signal: input.signal,
-      onLine: (stream, line) => {
-        if (stream === "stderr") {
-          input.onEvent({ kind: "raw", title: "stderr", content: line });
-          return;
-        }
-        this.handleStdoutLine(line, tracker, input.onEvent);
-      },
-    });
+    const spawnStarted = Date.now();
+    let spawnRes: SpawnStreamingResult;
+    try {
+      spawnRes = await spawnStreamingCli({
+        ...launch,
+        cwd: input.cwd,
+        stdinText,
+        timeoutMs: input.timeoutMs,
+        idleTimeoutMs: input.idleTimeoutMs,
+        signal: input.signal,
+        onLine: (stream, line) => {
+          if (stream === "stderr") {
+            input.onEvent({ kind: "raw", title: "stderr", content: line });
+            return;
+          }
+          this.handleStdoutLine(line, tracker, input.onEvent);
+        },
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      const errorKind: ErrorKind = code === "ENOENT" ? "binary_missing"
+        : code === "E2BIG" || code === "EACCES" || code === "EPERM" ? "config_error"
+        : "unknown";
+      const reason = code === "E2BIG" ? "arguments or environment exceed the OS limit (E2BIG)"
+        : code === "ENOENT" ? "executable, interpreter or working directory not found (ENOENT)"
+        : code && /^[A-Z][A-Z0-9_]*$/.test(code) ? `spawn failed (${code})`
+        : "spawn failed";
+      const message = `Unable to start ${this.id} CLI: ${reason}.`;
+      input.onEvent({ kind: "error", title: "CLI Spawn Failed", content: message });
+      return {
+        ok: false, outputText: "", sessionId: input.sessionId ?? null, actualModel: null,
+        errorKind, errorMessage: message, usage: buildEstimatedUsage(input.prompt, ""),
+        durationMs: Date.now() - spawnStarted, toolCallsCount: 0, exitCode: null,
+      };
+    }
 
     const outputText = (tracker.lastResultText ?? tracker.textParts.join("")).trim();
     const errorKind = classifyError({

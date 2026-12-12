@@ -117,6 +117,36 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
 }
 
 describe("business deliverable workflow", () => {
+  it("keeps step-specific sources private and stops the original business run for missing personal evidence", async () => {
+    const repo=await tempRepo(), data=fs.mkdtempSync(path.join(os.tmpdir(),"poly-business-proof-"));
+    const db=new PolySwarmDB(data), registry=new WorkflowFixtureRegistry();
+    const engine=new PolySwarmEngine({db,registry,config:loadPolySwarmConfig("/no-business-evidence-config")});
+    try {
+      for (const [id,backend,model,vendor] of [["reader","codex","gpt-6.2-sol","openai"],["other","grok","grok-4.7","xai"]] as const) {
+        db.upsertCompany({id:id+"-co",backend,name:id,vendor_family:vendor,default_model:model});
+        engine.upsertStaffMember({id,name:id,backend,model,role:"researcher",capability:"research",company_id:id+"-co"});
+      }
+      const swarm=await engine.createSwarm({title:"Scoped inputs",repo_root:repo});
+      const draft=createBuiltinWorkflowDraft("analysis_research","Compare historical evidence");
+      draft.objective="Find the supplied contract.";draft.acceptance=["Keep scope and sourcing clear."];
+      draft.steps.find(step=>step.id==="evidence_scan")!.staff_id="reader";
+      const source={repo:"other",path:"api.ts",commit:"a".repeat(40),first_line:1,text:"private-sentinel"};
+      const inputs={evidence_scan:{sources:[source],requires:["text_search" as const]}};
+      db.setAppKv(`deliverable_draft:${swarm.id}`,{draft,revision:0});
+      const started=startBusinessRun(engine,swarm.id,draft,"case-1",0,inputs);
+      await waitUntil(()=>getBusinessRun(engine,swarm.id)?.status!=="running");
+      const end=getBusinessRun(engine,swarm.id)!;
+      assert.equal(end.id,started.id);assert.equal(end.status,"blocked",JSON.stringify(end));
+      const scan=end.steps.find(step=>step.id==="evidence_scan")!;
+      assert.equal(scan.status,"blocked");
+      assert.equal(scan.output,null);assert.equal(scan.staff_id,"reader");
+      assert.equal(registry.calls.filter(c=>c.prompt.includes("private-sentinel")).length,1);
+      assert.ok(!registry.calls.filter(c=>c.prompt.includes("(research_scope)")).some(c=>c.prompt.includes("private-sentinel")));
+      assert.doesNotMatch(JSON.stringify(end),/private-sentinel/);
+      assert.throws(()=>reassignBusinessStep(engine,swarm.id,end.id,"evidence_scan","other",end.revision),/private evidence/);
+      assert.throws(()=>startBusinessRun(engine,swarm.id,draft,"case-1",0,{}),/different workflow draft/);
+    } finally {await engine.shutdown();db.close();fs.rmSync(repo,{recursive:true,force:true});fs.rmSync(data,{recursive:true,force:true});}
+  });
   it("preflights general research with one read-only seat and reassigns the report when optional review is skipped", async () => {
     const repo = await tempRepo();
     const data = fs.mkdtempSync(path.join(os.tmpdir(), "poly-analysis-research-"));

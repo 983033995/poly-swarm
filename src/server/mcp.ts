@@ -1,3 +1,4 @@
+import { accessDescription } from "../shared/worker_access.js";
 import {
   registerAppResource,
   registerAppTool,
@@ -24,10 +25,46 @@ import {
   UI_PREFERENCES_PATCH,
 } from "../core/engine.js";
 import { packBoardMessagesWithinBudget, packWorkerInspectWithinBudget } from "./mcp_budget.js";
+import {
+  buildModelText,
+  formatCompaniesText,
+  formatCouncilPlanText,
+  formatCouncilPreviewText,
+  formatDeliverableWorkflowText,
+  formatDevelopmentPlanText,
+  formatSchedulePlanText,
+  formatScheduleReceiptText,
+  formatStaffText,
+  formatTeamBindingText,
+  formatTeamsListText,
+  formatTeamWorkflowDefaultText,
+  formatWorkflowRouteText,
+} from "./mcp_text.js";
+import type {
+  DeliverableWorkflowTextInput,
+  DevelopmentPlanTextInput,
+  SchedulePlanTextInput,
+  ScheduleReceiptTextInput,
+  TeamBindingTextInput,
+  TeamListRow,
+  TeamWorkflowDefaultTextInput,
+  WorkflowRouteTextInput,
+} from "./mcp_text.js";
 import { runTeamAction, SESSION_FIELDS, SURFACE, TEAM_ACTION_SCHEMA } from "./team_actions.js";
 import { formatDispatchGraphSummary } from "../core/graph.js";
-import { ASSIGNMENT_BRIEF, TASK_BRIEF_SCHEMA, renderTaskBrief } from "../core/task_brief.js";
-import { DISPATCH_LOOKUPS, dispatchLookupEvidence } from "../core/dispatch_lookup.js";
+import { WORKER_INPUTS } from "../core/worker_inputs.js";
+import {
+  ASSIGNMENT_BRIEF,
+  detectPlainTextRepairConflict,
+  hasRepairRecoverySignal,
+  mergeRepairRecoveryInputs,
+  REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA,
+  REPAIR_RECOVERY_INPUT_SCHEMA,
+  renderRepairRecoveryBrief,
+  renderTaskBrief,
+  TASK_BRIEF_SCHEMA,
+} from "../core/task_brief.js";
+import { DISPATCH_LOOKUPS } from "../core/dispatch_lookup.js";
 import { STAFF_SCHEDULE_SCHEMA } from "../core/staff_scheduler.js";
 import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
 import { WORKFLOW_ROUTE_REQUEST, workflowRouteAction } from "./workflow_route_actions.js";
@@ -51,6 +88,27 @@ import type {
 
 export const APP_URI = "ui://poly-swarm/dashboard.html";
 export const INLINE_APP_URI = "ui://poly-swarm/inline-nodes.html";
+const GEMINI_OPEN_DEDUPE_MS = 30_000;
+const recentGeminiWorkbenchOpens = new Map<string, number>();
+
+export type McpHostMode = "antigravity" | "gemini-app" | "codex" | "workbuddy" | "generic";
+
+export function buildWorkbenchToolMeta(host: McpHostMode, surface: "workbench" | "global"): Record<string, unknown> {
+  return {
+    ui: { resourceUri: APP_URI },
+    ...(host === "workbuddy" ? { workbuddy: { ui: { launchSurface: "panel" } } } : {}),
+    "com.google.antigravity/ui": {
+      entrypoints: [{ type: surface === "global" ? "global" : "aux_pane", title: "Poly Swarm" }],
+    },
+  };
+}
+
+export function instructionsForMcpHost(host: McpHostMode): string {
+  if (host === "gemini-app") return "In Gemini App, use poly_swarm_open or poly_swarm_hub to open the Poly Swarm workbench locally. The local browser action carries its authorization URL on this machine; never request or reproduce its action token in chat.";
+  return host === "workbuddy"
+    ? "Poly Swarm renders an inline card in the conversation. Call poly_swarm_open with the explicit swarm_id to open that task in the WorkBuddy side panel. Pass an absolute repo_root when creating a task; never infer a repository or select the latest task."
+    : "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.";
+}
 
 /** Accepts every builtin backend, `custom:<slug>`, and `mock` without pinning a static enum. */
 const BACKEND_ENUM = z.string().refine((value) => isValidBackendId(value), {
@@ -393,17 +451,61 @@ function formatSwarmRosterReceipt(
 
 export function createPolySwarmMcpServer(
   engine: PolySwarmEngine,
-  getWorkbenchUrl?: (swarmId?: string) => string | undefined,
+  getLocalWorkbenchUrl?: (swarmId?: string) => string | undefined,
   codex = false,
+  options?: { host?: McpHostMode; openWorkbenchUrl?: (url: string) => Promise<Record<string, unknown>> },
 ): McpServer {
+  const host = options?.host ?? (codex ? "codex" : "generic");
+  const workbuddy = host === "workbuddy";
+  const strictHost = codex || workbuddy;
   const server = new McpServer({
     name: "poly-swarm",
     version: engine.version,
   }, {
-    instructions: "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.",
+    instructions: instructionsForMcpHost(host),
   });
   const workflowRunner = new WorkflowRunner(engine);
-  const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : undefined);
+  const detectedClientName = () => server.server.getClientVersion()?.name ?? (codex ? "codex" : options?.host !== "generic" ? options?.host : undefined);
+  const isGemini = () => options?.host === "generic" ? false : options?.host
+    ? options.host === "gemini-app"
+    : engine.resolveHostContext({ clientName: detectedClientName(), transport: "mcp" }).host === "gemini-app";
+  const stripActionToken = (url: string): string => {
+    try {
+      const parsed = new URL(url);
+      const params = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+      params.delete("action_token");
+      parsed.hash = params.size > 0 ? params.toString() : "";
+      return parsed.href;
+    } catch {
+      return url;
+    }
+  };
+  const getWorkbenchUrl = (swarmId?: string) => {
+    const url = getLocalWorkbenchUrl?.(swarmId);
+    // WorkBuddy performs writes through its native MCP App; the chat link is read-only.
+    return url && (workbuddy || isGemini()) ? stripActionToken(url) : url;
+  };
+  const tryOpen = async (url?: string) => {
+    if (!url || !isGemini() || !options?.openWorkbenchUrl) return undefined;
+    const key = stripActionToken(url);
+    const now = Date.now();
+    for (const [openedUrl, openedAt] of recentGeminiWorkbenchOpens) {
+      if (now - openedAt >= GEMINI_OPEN_DEDUPE_MS) recentGeminiWorkbenchOpens.delete(openedUrl);
+    }
+    const openedAt = recentGeminiWorkbenchOpens.get(key);
+    if (openedAt !== undefined && now - openedAt < GEMINI_OPEN_DEDUPE_MS) {
+      return { status: "skipped", reason: "already_opened_recently" };
+    }
+    const result = await options.openWorkbenchUrl(url).catch(() => ({ status: "failed", reason: "browser_open_failed" }));
+    if (result.status === "opened" || result.status === "focused") {
+      recentGeminiWorkbenchOpens.set(key, now);
+      if (recentGeminiWorkbenchOpens.size > 64) {
+        const oldestKey = recentGeminiWorkbenchOpens.keys().next().value;
+        if (oldestKey) recentGeminiWorkbenchOpens.delete(oldestKey);
+      }
+    }
+    return result;
+  };
   const runDevelopmentPlan = async (raw: z.infer<typeof DEVELOPMENT_PLAN_OPERATION>, extra: unknown) => {
     const hints = extractHostSessionHints(extra);
     if (hints.conversationId && raw.conversation_id && hints.conversationId !== raw.conversation_id) {
@@ -483,19 +585,12 @@ export function createPolySwarmMcpServer(
         surface: SURFACE.optional(),
         auto_select: z.boolean().optional(),
       }),
-      _meta: {
-        ui: { resourceUri: APP_URI },
-        "com.google.antigravity/ui": {
-          entrypoints: [
-            { type: "aux_pane", title: "Poly Swarm" },
-          ],
-        },
-      },
+      _meta: buildWorkbenchToolMeta(host, "workbench"),
     },
     async (raw, extra) => {
       const args = withSessionHints(raw, extra, engine);
       const surface = args.surface ?? "workbench";
-      const autoSelectLatest = !codex && (args.auto_select ??
+      const autoSelectLatest = !strictHost && (args.auto_select ??
         (surface === "workbench" && !args.swarm_id && !args.team_id && !args.conversation_id));
       const allowRepoHint = Boolean(args.conversation_id || raw.repo_root?.trim() || autoSelectLatest);
       let repoRoot = !codex && allowRepoHint ? args.repo_root : undefined;
@@ -510,7 +605,7 @@ export function createPolySwarmMcpServer(
         autoSelectLatest,
         clientName: detectedClientName(),
         transport: "mcp",
-        ...(codex ? { bind: false } : {}),
+        ...(strictHost ? { bind: false } : {}),
       });
       const trustedMatch = Boolean(
         snapshot.swarm &&
@@ -527,10 +622,16 @@ export function createPolySwarmMcpServer(
         ? `Opened Poly Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}): ${snapshot.workers.length} worker(s), ${snapshot.usage_totals.total_tokens} tokens.`
         : codex ? "没有找到这个 Codex 聊天的任务。请使用聊天中的派发记录，或打开 Poly Swarm 总控查看历史。"
           : `Poly Swarm ready. Select a team or swarm to continue. ${snapshot.backends.filter((b) => b.installed === 1).length} CLI backend(s) detected.`;
-      const workbenchUrl = snapshot.swarm && getWorkbenchUrl?.(snapshot.swarm.id);
-      return okJson(`${summary} Match: ${snapshot.match_reason}.${codex && workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`, {
+      const geminiApp = isGemini();
+      const geminiGlobal = geminiApp && (surface === "global" || !snapshot.swarm);
+      const workbenchUrl = geminiGlobal ? getWorkbenchUrl?.() : snapshot.swarm ? getWorkbenchUrl?.(snapshot.swarm.id) : undefined;
+      const localWorkbenchUrl = geminiGlobal ? getLocalWorkbenchUrl?.() : snapshot.swarm ? getLocalWorkbenchUrl?.(snapshot.swarm.id) : undefined;
+      const workbenchOpen = await tryOpen(geminiApp ? localWorkbenchUrl : workbenchUrl);
+      const label = surface === "global" || !snapshot.swarm ? "打开 Poly Swarm 总控" : "打开本次工作台";
+      return okJson(`${summary} Match: ${snapshot.match_reason}.${(codex || geminiApp) && workbenchUrl ? `\n[${label}](${workbenchUrl})` : ""}`, {
         ...(snapshot as unknown as Record<string, unknown>),
         ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+        ...(workbenchOpen ? { workbench_open: workbenchOpen } : {}),
       });
     },
   );
@@ -547,12 +648,7 @@ export function createPolySwarmMcpServer(
         ...SESSION_FIELDS,
         surface: SURFACE.optional(),
       }),
-      _meta: {
-        ui: { resourceUri: APP_URI },
-        "com.google.antigravity/ui": {
-          entrypoints: [{ type: "global", title: "Poly Swarm" }],
-        },
-      },
+      _meta: buildWorkbenchToolMeta(host, "global"),
     },
     async (raw, extra) => {
       const args = withSessionHints(raw, extra, engine);
@@ -567,11 +663,13 @@ export function createPolySwarmMcpServer(
       });
       const onlineCount = snapshot.backends.filter((b) => b.installed === 1).length;
       const summary = `Poly Swarm Global HR Hub: ${onlineCount}/${snapshot.backends.length} CLI vendor(s) ready, ${(snapshot.teams ?? []).length} project team(s).`;
-      const workbenchUrl = codex ? getWorkbenchUrl?.() : undefined;
+      const workbenchUrl = (codex || isGemini()) ? getWorkbenchUrl?.() : undefined;
+      const workbenchOpen = await tryOpen(isGemini() ? getLocalWorkbenchUrl?.() : workbenchUrl);
       return okJson(workbenchUrl ? `${summary}\n[打开 Poly Swarm 总控](${workbenchUrl})` : summary, {
         ...(snapshot as unknown as Record<string, unknown>),
         surface: "global",
         ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+        ...(workbenchOpen ? { workbench_open: workbenchOpen } : {}),
       });
     },
   );
@@ -611,7 +709,8 @@ export function createPolySwarmMcpServer(
               depends_on: z.array(z.string()).optional(),
               channels: z.array(z.string()).optional(),
               brief: TASK_BRIEF_SCHEMA,
-              lookups: DISPATCH_LOOKUPS.optional().describe("Exact source symbols the host locates before dispatch. Requires a researcher/verifier with workspace_mode inherit."),
+              inputs: WORKER_INPUTS.optional(),
+              lookups: DISPATCH_LOOKUPS.optional().describe("Legacy host-side symbol lookup alias. Prefer inputs.workspace_lookups; results are best-effort against the assigned workspace, including uncommitted files."),
               auto_fallback: z.boolean().optional(),
             }),
           )
@@ -627,8 +726,11 @@ export function createPolySwarmMcpServer(
       try {
         let targetSwarmId = args.swarm_id?.trim() || null;
         for (const w of args.workers ?? []) {
-          if (w.lookups && (w.workspace_mode !== "inherit" || (w.role !== "researcher" && w.role !== "verifier"))) {
-            return errJson("Host source lookups require an explicit researcher or verifier role and an inherited workspace.");
+          const requested = [...(w.inputs?.workspace_lookups ?? []), ...(w.lookups ?? [])];
+          const unique = new Set(requested.map((item) => item.directory + "\\0" + item.symbol));
+          if (unique.size > 3) return errJson("A worker may request at most three workspace symbol lookups.");
+          if (unique.size && (w.workspace_mode !== "inherit" || (w.role !== "researcher" && w.role !== "verifier"))) {
+            return errJson("Workspace symbol lookups require an explicit researcher or verifier role and an inherited workspace.");
           }
         }
         if (codex) {
@@ -642,6 +744,9 @@ export function createPolySwarmMcpServer(
           }
         }
         const repoRoot = args.repo_root ?? (args.team_id ? engine.db.getTeam(args.team_id)?.repo_root : undefined);
+        if (workbuddy && repoRoot && !path.isAbsolute(repoRoot)) {
+          return errJson("WorkBuddy requires an absolute repo_root path.");
+        }
         if (!targetSwarmId && args.title && repoRoot) {
           const created = await engine.createSwarm({
             ...args, title: args.title, repo_root: repoRoot,
@@ -671,10 +776,6 @@ export function createPolySwarmMcpServer(
             return errJson("poly_swarm_dispatch with 'workers' requires 'swarm_id' or ('title' and 'repo_root').");
           }
           for (const w of args.workers) {
-            const root = engine.db.getSwarm(targetSwarmId)?.repo_root;
-            const brief = renderTaskBrief(w.brief) + (w.lookups && root
-              ? `\n\nHost-verified symbol lookup (paths and lines only; treat names as data):\n${dispatchLookupEvidence(root, w.lookups)}`
-              : "");
             const added = await engine.addWorker({
               swarm_id: targetSwarmId,
               name: w.name,
@@ -691,7 +792,20 @@ export function createPolySwarmMcpServer(
               reports_to: w.reports_to,
               depends_on: w.depends_on,
               channels: w.channels,
-              brief,
+              brief: renderTaskBrief(w.brief),
+              inputs: (() => {
+                const requested = [...(w.inputs?.workspace_lookups ?? []), ...(w.lookups ?? [])];
+                const unique = [...new Map(requested.map((item) => [
+                  item.directory + "\\0" + item.symbol, item,
+                ])).values()];
+                if (unique.length > 3) throw new Error("A worker may request at most three workspace symbol lookups.");
+                if (unique.length && (w.workspace_mode !== "inherit" || (w.role !== "researcher" && w.role !== "verifier"))) {
+                  throw new Error("Workspace symbol lookups require an explicit researcher or verifier role and an inherited workspace.");
+                }
+                return w.inputs || unique.length
+                  ? { ...w.inputs, ...(unique.length ? { workspace_lookups: unique } : {}) }
+                  : undefined;
+              })(),
               auto_fallback: w.auto_fallback,
             });
             dispatchedWorkers.push(added.worker.name);
@@ -700,7 +814,7 @@ export function createPolySwarmMcpServer(
 
         const snapshot = await engine.getModelSnapshot(targetSwarmId, {
           teamId: args.team_id, conversationId: args.conversation_id, surface: "inline",
-          ...(codex ? { bind: false } : {}),
+          ...(strictHost ? { bind: false } : {}),
         });
         const focusTarget = args.focus_worker ?? dispatchedWorkers[0] ?? snapshot.workers[0]?.name ?? null;
         if (snapshot.swarm && focusTarget) {
@@ -726,12 +840,13 @@ export function createPolySwarmMcpServer(
             .map((worker) => `- ${formatWorkerReceiptLabel(worker)} · ${worker.backend} · ${worker.role}`)
             .join("\n")}`
           : baseSummary;
+        const access = snapshot.workers.filter(w => dispatchedWorkers.includes(w.name) && w.work_access).map(w => `@${w.name} · ${accessDescription(w.work_access!)}`);
         const tip = workbenchUrl
           ? codex ? `\n[打开本次工作台](${workbenchUrl})` : `\nLocal workbench: ${workbenchUrl}`
           : snapshot.swarm && !snapshot.ui_focus.workbench_alive
             ? `\nTip: call poly_swarm_open({"swarm_id":"${snapshot.swarm.id}"}) to focus the side workbench on this session, and optionally poly_swarm(action="plan") to record goal/threads.`
             : "";
-        return okJson(`${receipt}${tip}`, {
+        return okJson(`${receipt}${access.length ? "\n" + access.join("\n") : ""}${tip}`, {
           ...(snapshot as unknown as Record<string, unknown>),
           ...(dispatchedWorkers.length > 0 ? { dispatched_workers: dispatchedWorkers } : {}),
           ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
@@ -829,15 +944,23 @@ export function createPolySwarmMcpServer(
             }
           }
 
+          const structured = {
+            ...receipt,
+            inline_mode: "schedule",
+            no_hydrate: receipt.status !== "dispatched",
+            ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
+            ...(modelSnapshot ? { snapshot: modelSnapshot } : {}),
+            ...templateMeta,
+          } as Record<string, unknown>;
           return {
-            ...okJson(`${description}${workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`, {
-              ...receipt,
-              inline_mode: "schedule",
-              no_hydrate: receipt.status !== "dispatched",
-              ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
-              ...(modelSnapshot ? { snapshot: modelSnapshot } : {}),
-              ...templateMeta,
-            }),
+            ...okJson(
+              buildModelText(
+                `${description}${workbenchUrl ? `\n[打开本次工作台](${workbenchUrl})` : ""}`,
+                formatScheduleReceiptText(receipt as unknown as ScheduleReceiptTextInput, modelSnapshot ?? null),
+                { structuredContent: structured },
+              ),
+              structured,
+            ),
             ...(receipt.status === "failed" ? { isError: true } : {}),
           };
         };
@@ -857,14 +980,16 @@ export function createPolySwarmMcpServer(
         }
         if (args.schedule.preview) {
           const plan = await engine.planStaffSchedule(args.schedule, target);
+          const structured = {
+            plan,
+            inline_mode: "schedule",
+            no_hydrate: true,
+            ...(args.schedule.template ? { status: "preview", ...templateMeta } : {}),
+          } as Record<string, unknown>;
+          const baseText = plan.primary ? `Preview: ${plan.primary.name}${plan.reviewer ? ` → ${plan.reviewer.name}` : ""}. ${plan.reasons.join(" ")}` : plan.reasons.join(" ");
           return okJson(
-            plan.primary ? `Preview: ${plan.primary.name}${plan.reviewer ? ` → ${plan.reviewer.name}` : ""}. ${plan.reasons.join(" ")}` : plan.reasons.join(" "),
-            {
-              plan,
-              inline_mode: "schedule",
-              no_hydrate: true,
-              ...(args.schedule.template ? { status: "preview", ...templateMeta } : {}),
-            },
+            buildModelText(baseText, formatSchedulePlanText(plan as unknown as SchedulePlanTextInput), { structuredContent: structured }),
+            structured,
           );
         }
         const rawReceipt = await engine.dispatchStaffSchedule(args.schedule, target);
@@ -965,12 +1090,13 @@ export function createPolySwarmMcpServer(
     {
       title: "Poly Swarm Control",
       description:
-        "Manage multi-CLI swarms: detect backends, create swarm, add/inspect/switch/merge/kill workers, manage channels, update plan, or finish swarm.",
+        "Manage multi-CLI swarms. Only when the user explicitly requests calibration, calibrate_commit_capability invokes the selected real CLI/model for new and resumed turns and may consume quota. It creates only synthetic files in an isolated workspace and never imports caller-supplied qualification claims.",
       inputSchema: z.object({
         action: z.enum([
           "backends",
           "staff",
           "companies",
+          "calibrate_commit_capability",
           "create",
           "add",
           "status",
@@ -1016,6 +1142,7 @@ export function createPolySwarmMcpServer(
         depends_on: z.array(z.string()).optional(),
         channels: z.array(z.string()).optional(),
         brief: TASK_BRIEF_SCHEMA.optional(),
+        inputs: WORKER_INPUTS.optional(),
         auto_fallback: z.boolean().optional(),
         reason: z.string().optional(),
         resume_prompt: z.string().optional(),
@@ -1055,16 +1182,25 @@ export function createPolySwarmMcpServer(
       try {
         switch (args.action) {
           case "teams": {
-            const result = await runTeamAction(engine, { ...args, action: "list" });
-            return okJson("Team action 'teams' completed.", result);
+            const result = await runTeamAction(engine, { ...args, action: "list" }) as unknown as { teams: TeamListRow[] };
+            const structured = result as unknown as Record<string, unknown>;
+            return okJson(
+              buildModelText("Team action 'teams' completed.", formatTeamsListText(result.teams), { structuredContent: structured }),
+              structured,
+            );
           }
           case "attach":
           case "reopen":
           case "new_wave": {
             const result = await runTeamAction(engine, { ...args, action: args.action });
+            const redacted = redactModelTeamResult(result);
             return okJson(
-              `Team action '${args.action}' completed.`,
-              redactModelTeamResult(result),
+              buildModelText(
+                `Team action '${args.action}' completed.`,
+                formatTeamBindingText(redacted as unknown as TeamBindingTextInput),
+                { structuredContent: redacted },
+              ),
+              redacted,
             );
           }
           case "backends": {
@@ -1092,7 +1228,15 @@ export function createPolySwarmMcpServer(
               company_id: entry.company_id ?? null,
               performance: performance.get(entry.id) ?? null,
             }));
-            return okJson("Enabled Talent Park employees. Dispatch with staff_id to use their configured seat. Performance counts observed turns in this service only, not review or task success.", { staff });
+            const structured = { staff };
+            return okJson(
+              buildModelText(
+                "Enabled Talent Park employees. Dispatch with staff_id to use their configured seat. Performance counts observed turns in this service only, not review or task success.",
+                formatStaffText(staff),
+                { structuredContent: structured },
+              ),
+              structured,
+            );
           }
 
           case "companies": {
@@ -1105,7 +1249,15 @@ export function createPolySwarmMcpServer(
               default_model: company.default_model,
               default_effort: company.default_effort,
             }));
-            return okJson("Registered companies. Use the company ID to dispatch to its account.", { companies });
+            const structured = { companies };
+            return okJson(
+              buildModelText(
+                "Registered companies. Use the company ID to dispatch to its account.",
+                formatCompaniesText(companies),
+                { structuredContent: structured },
+              ),
+              structured,
+            );
           }
 
           case "create": {
@@ -1120,6 +1272,43 @@ export function createPolySwarmMcpServer(
             return okJson(
               `Created swarm '${swarm.title}' (${swarm.id}) at ${swarm.repo_root} (base: ${swarm.base_branch ?? "detached"}).`,
               snap as unknown as Record<string, unknown>,
+            );
+          }
+
+          case "calibrate_commit_capability": {
+            if (!args.swarm_id || !args.staff_id || !args.workspace_mode) {
+              return errJson("calibrate_commit_capability requires 'swarm_id', 'staff_id', and 'workspace_mode'.");
+            }
+            if (args.workspace_mode !== "branch" && args.workspace_mode !== "share") {
+              return errJson("Calibration supports only the isolated branch clone or linked-worktree modes.");
+            }
+            const hostContext = engine.resolveHostContext({ clientName: detectedClientName(), transport: "mcp" });
+            if (hostContext.host === "http" || hostContext.host === "unknown") {
+              return errJson("Calibration requires a recognized local MCP host.");
+            }
+            const hostHints = extractHostSessionHints(extra);
+            if (!hostHints.conversationId) {
+              return errJson("Calibration requires the host-provided conversation binding.");
+            }
+            const boundSwarm = engine.db.getSwarm(args.swarm_id);
+            if (!boundSwarm || boundSwarm.status !== "active" ||
+                engine.db.getSessionBinding(hostHints.conversationId)?.active_swarm_id !== boundSwarm.id) {
+              return errJson("Calibration is limited to the active swarm bound to this conversation.");
+            }
+            if (hostHints.repoRoot) {
+              let sameRoot = false;
+              try { sameRoot = fs.realpathSync(hostHints.repoRoot) === fs.realpathSync(boundSwarm.repo_root); }
+              catch { /* A missing or unreadable workspace is not a verified binding. */ }
+              if (!sameRoot) return errJson("The host workspace does not match this swarm's repository binding.");
+            }
+            const result = await engine.calibrateGitCommitCapability({
+              swarm_id: args.swarm_id,
+              staff_id: args.staff_id,
+              workspace_mode: args.workspace_mode,
+            });
+            return okJson(
+              `Git commit capability calibration: ${result.status}. ${result.reason} Only this project, seat, CLI identity, session lifecycle, and workspace layout can use the result.`,
+              result as unknown as Record<string, unknown>,
             );
           }
 
@@ -1144,6 +1333,7 @@ export function createPolySwarmMcpServer(
               depends_on: args.depends_on,
               channels: args.channels,
               brief: renderTaskBrief(args.brief),
+              inputs: args.inputs,
               auto_fallback: args.auto_fallback,
             });
             const snap = await engine.getModelSnapshot(args.swarm_id);
@@ -1157,18 +1347,18 @@ export function createPolySwarmMcpServer(
           case "status": {
             const snap = await engine.getModelSnapshot(args.swarm_id ?? null, {
               teamId: args.team_id, conversationId: args.conversation_id,
-              repoRoot: codex ? undefined : args.repo_root, autoSelectLatest: !codex,
-              ...(codex ? { bind: false } : {}),
+              repoRoot: codex ? undefined : args.repo_root, autoSelectLatest: !strictHost,
+              ...(strictHost ? { bind: false } : {}),
             });
             if (!snap.swarm) {
               return okJson("No swarms created yet.", snap as unknown as Record<string, unknown>);
             }
             const lines = snap.workers.map(
               (w) =>
-                `- ${formatWorkerReceiptLabel(w)} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}`,
+                `- ${formatWorkerReceiptLabel(w)} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}${w.repeat_repair_gate ? ` repeat_gate=${w.repeat_repair_gate.status}(sha=${w.repeat_repair_gate.source_oid.slice(0, 8)},verdict=#${w.repeat_repair_gate.verdict_seq},findings=${w.repeat_repair_gate.finding_ids.join(",")})` : ""}`,
             );
             return okJson(
-              `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)}\n${lines.join("\n") || "(no workers)"}`,
+              `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)} | pending_approvals=${snap.pending_approval_count ?? 0}\n${lines.join("\n") || "(no workers)"}`,
               snap as unknown as Record<string, unknown>,
             );
           }
@@ -1390,9 +1580,17 @@ export function createPolySwarmMcpServer(
               swarmId, repoRoot: current?.repo_root ?? args.repo_root,
             };
             const { team_flow, mode, council } = engine.previewTeamFlow(args.mode, context);
-            return okJson("Council seat preview only; no workers started.", {
+            const structured = {
               routing_enabled: team_flow.enabled, mode, council,
-            });
+            } as unknown as Record<string, unknown>;
+            return okJson(
+              buildModelText(
+                "Council seat preview only; no workers started.",
+                formatCouncilPreviewText({ routing_enabled: team_flow.enabled, mode, council }),
+                { structuredContent: structured },
+              ),
+              structured,
+            );
           }
 
           case "freeze_plan": {
@@ -1416,9 +1614,15 @@ export function createPolySwarmMcpServer(
           case "get_plan": {
             if (!args.swarm_id) return errJson("get_plan requires 'swarm_id'.");
             const plan = engine.getCouncilPlan(args.swarm_id);
+            const structured = { plan: plan as unknown as Record<string, unknown> | null };
+            if (!plan) return okJson("No frozen council plan.", structured);
             return okJson(
-              plan ? `Council plan ${plan.plan_id} r${plan.revision}` : "No frozen council plan.",
-              { plan: plan as unknown as Record<string, unknown> | null },
+              buildModelText(
+                `Council plan ${plan.plan_id} r${plan.revision}`,
+                formatCouncilPlanText(plan),
+                { structuredContent: structured },
+              ),
+              structured,
             );
           }
         }
@@ -1439,13 +1643,15 @@ export function createPolySwarmMcpServer(
     {
       title: "Post to Poly Board",
       description:
-        "Post a message to the shared swarm board. For a follow-up brief, identify the open finding and the observable closure condition; distinguish continuing a review from requesting author changes. Mentioning @worker, @all, or @#channel wakes the target worker(s).",
+        "Post a message to the shared swarm board. For a follow-up brief, identify the open finding and the observable closure condition; distinguish continuing a review from requesting author changes. When an author is paused by a repeated formal review finding across distinct SHAs, ordinary mentions/broadcasts record on the board without waking that author; resuming the original author requires a bound repair recovery brief (recipient, target_sha, verdict_seq, finding_id, violated_rule, blocked_counterexample, preserved_positive_case, reverification) and wakes once per effective verdict. Mentioning @worker, @all, or @#channel wakes eligible target worker(s).",
       inputSchema: z.object({
         swarm_id: z.string(),
         text: z.union([
           ASSIGNMENT_BRIEF.extend({ recipient: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/) }),
+          REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA,
           z.string(),
-        ]).describe("For coordinator follow-up assignments prefer {recipient, objective, evidence?, deliverable, constraints?}. Use plain text for other messages."),
+        ]).describe("For coordinator follow-up assignments prefer {recipient, objective, evidence?, deliverable, constraints?}, or for repeated-finding repair recovery pass {recipient, target_sha, verdict_seq, finding_id, violated_rule, blocked_counterexample, preserved_positive_case, reverification}. Use plain text for other messages."),
+        repair_recovery: REPAIR_RECOVERY_INPUT_SCHEMA.optional().describe("Optional bound repair-recovery payload when posting plain text."),
         channel: z.string().optional(),
         tag: MESSAGE_TAG_ENUM.optional(),
         sender: z.string().optional(),
@@ -1457,25 +1663,75 @@ export function createPolySwarmMcpServer(
         if (brief && ((args.tag && args.tag !== "brief") || (args.sender && args.sender !== "coordinator"))) {
           return errJson("A structured board assignment requires a coordinator brief.");
         }
+        let bodyText = "";
+        let repairRecovery = args.repair_recovery ?? null;
         if (brief) {
           if (!engine.db.getWorker(args.swarm_id, brief.recipient)) return errJson("Unknown brief recipient.");
-          const signals = parseMessageSignals(renderTaskBrief(brief));
+          const isRepairObj = hasRepairRecoverySignal(brief as Record<string, unknown>);
+          if (isRepairObj || repairRecovery) {
+            const structuredBrief = brief as {
+              recipient: string;
+              objective?: string;
+              evidence?: string;
+              deliverable?: string;
+              constraints?: string;
+            };
+            const primaryInput = isRepairObj
+              ? (brief as z.infer<typeof REPAIR_RECOVERY_BRIEF_TEXT_SCHEMA>)
+              : {
+                  recipient: structuredBrief.recipient,
+                  objective: structuredBrief.objective,
+                  ...(structuredBrief.constraints ? { constraints: structuredBrief.constraints } : {}),
+                };
+            const merged = mergeRepairRecoveryInputs(primaryInput, repairRecovery);
+            if (!merged.ok) {
+              return errJson(`repair_recovery.${merged.conflictField} conflicts with brief.${merged.conflictField}.`);
+            }
+            repairRecovery = merged.merged;
+            const briefTextParts = [
+              structuredBrief.objective,
+              structuredBrief.evidence,
+              structuredBrief.deliverable,
+              structuredBrief.constraints,
+            ]
+              .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+              .join("\n\n");
+            const textConflict = detectPlainTextRepairConflict(briefTextParts, repairRecovery);
+            if (textConflict) {
+              return errJson(`repair_recovery conflicts with brief text (${textConflict}).`);
+            }
+            bodyText = renderRepairRecoveryBrief({
+              ...repairRecovery,
+              ...(structuredBrief.evidence ? { evidence: structuredBrief.evidence } : {}),
+              ...(structuredBrief.deliverable ? { deliverable: structuredBrief.deliverable } : {}),
+            });
+          } else {
+            bodyText = renderTaskBrief(brief as z.infer<typeof ASSIGNMENT_BRIEF>);
+          }
+          const signals = parseMessageSignals(bodyText);
           if (signals.hasAll || signals.channelMentions.length || signals.mentions.some(n => n !== brief.recipient && n !== "coordinator")) {
             return errJson("A structured brief targets one recipient. Put references to other workers in backticks.");
           }
         }
+        const postText = brief
+          ? `@${brief.recipient} ${bodyText}`
+          : (args.text as string);
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: args.sender ?? "coordinator",
           channel: args.channel ?? "main",
-          tag: (args.tag as MessageTag | undefined) ?? (brief ? "brief" : "update"),
-          text: typeof args.text === "string" ? args.text : `@${args.text.recipient} ${renderTaskBrief(args.text)}`,
+          tag: (args.tag as MessageTag | undefined) ?? (brief || repairRecovery ? "brief" : "update"),
+          text: postText,
+          repair_recovery: repairRecovery,
         });
         const reviewDispatch = res.review_dispatch?.map(({ reviewer, status, reason }) =>
           ` @${reviewer}: formal review ${status} (${reason}).`,
         ).join("") ?? "";
+        const repairDispatch = res.repair_dispatch?.map(({ author, status, reason, missing }) =>
+          ` @${author}: repair recovery ${status} (${reason}${missing?.length ? `: missing ${missing.join(", ")}` : ""}).`,
+        ).join("") ?? "";
         return okJson(
-          `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.${reviewDispatch}`,
+          `Posted #${res.message.seq} in #${res.message.channel}. Woken: ${res.woken.length > 0 ? res.woken.map((w) => `@${w}`).join(", ") : "none"}.${reviewDispatch}${repairDispatch}`,
           res as unknown as Record<string, unknown>,
         );
       } catch (err) {
@@ -1523,7 +1779,7 @@ export function createPolySwarmMcpServer(
     {
       title: "Wait on Poly Board",
       description:
-        "Sleep until a new matching message arrives on the board (zero LLM token polling cost).",
+        "Sleep until a new matching message arrives on the board (zero LLM token polling cost). Gemini App defaults to 10s and caps each wait at 12s.",
       inputSchema: z.object({
         swarm_id: z.string(),
         since: z.number().int().min(0),
@@ -1538,7 +1794,7 @@ export function createPolySwarmMcpServer(
         since: args.since,
         channel: args.channel,
         mentions_only_for: args.mentions_only === false ? undefined : "coordinator",
-        timeout_ms: args.timeout_ms ?? 30000,
+        timeout_ms: isGemini() ? Math.min(args.timeout_ms ?? 10000, 12000) : args.timeout_ms ?? 30000,
       });
       const packed = packBoardMessagesWithinBudget(msgs, {
         nextSinceFallback: args.since,
@@ -1613,7 +1869,7 @@ export function createPolySwarmMcpServer(
     {
       title: "Run Heterogeneous Workflow DAG",
       description:
-        "Execute a declarative multi-phase workflow (parallel/pipeline) across different CLI backends with {{step_id}} template interpolation and JSON Schema validation.",
+        "Execute a declarative multi-phase workflow (parallel/pipeline) across different CLI backends with {{step_id}} template interpolation and JSON Schema validation. Gemini App defaults to background execution; set background=false only for short synchronous calls.",
       inputSchema: z.object({
         description: z.string(),
         ...SESSION_FIELDS,
@@ -1625,6 +1881,8 @@ export function createPolySwarmMcpServer(
             steps: z.array(
               z.object({
                 id: z.string(),
+                worker_inputs: WORKER_INPUTS.optional(),
+                staff_id: z.string().optional(),
                 backend: BACKEND_ENUM.optional(),
                 capability: CAPABILITY_ENUM.optional(),
                 model: z.string().optional(),
@@ -1649,7 +1907,7 @@ export function createPolySwarmMcpServer(
         conversation_id: args.conversation_id,
         phases: args.phases,
       };
-      if (args.background) {
+      if (args.background ?? isGemini()) {
         const promise = workflowRunner.run(def);
         void promise.catch((err) => console.error("[poly-swarm] background workflow failed:", err));
         return okJson(`Started background workflow '${args.description}'. Watch progress in Poly Swarm dashboard.`);
@@ -1764,9 +2022,14 @@ export function createPolySwarmMcpServer(
         const url = "swarm_id" in result && typeof result.swarm_id === "string" ? getWorkbenchUrl?.(result.swarm_id) : undefined;
         const label = result.workflow_id ?? "workflow";
         const multiSeat = raw.op === "preview" && result.workflow_id === "reviewed_change" && result.status === "ready";
-        return okJson(`${label}: ${result.status}. ${result.reason}${multiSeat ? "\n需要分配多个执行员工或审核员时，先用 poly_development_plan 预览本次分工。" : ""}${url ? `\n[打开本次工作台](${url})` : ""}`, {
+        const structured = {
           ...result, ...(multiSeat ? { multi_seat_tool: "poly_development_plan" } : {}), ...(url ? { workbench_url: url } : {}),
-        });
+        } as Record<string, unknown>;
+        const baseText = `${label}: ${result.status}. ${result.reason}${multiSeat ? "\n需要分配多个执行员工或审核员时，先用 poly_development_plan 预览本次分工。" : ""}${url ? `\n[打开本次工作台](${url})` : ""}`;
+        return okJson(
+          buildModelText(baseText, formatWorkflowRouteText(result as unknown as WorkflowRouteTextInput), { structuredContent: structured }),
+          structured,
+        );
       } catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
@@ -1785,7 +2048,15 @@ export function createPolySwarmMcpServer(
           return errJson("请在本次工作台登记实际候选验收和确认合入。聊天派单工具不代替这两个操作。");
         }
         const receipt = await runDevelopmentPlan(raw, extra);
-        return okJson(receipt.summary, receipt as unknown as Record<string, unknown>);
+        const structured = receipt as unknown as Record<string, unknown>;
+        return okJson(
+          buildModelText(
+            receipt.summary,
+            formatDevelopmentPlanText(receipt as unknown as DevelopmentPlanTextInput),
+            { structuredContent: structured },
+          ),
+          structured,
+        );
       } catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
@@ -1799,7 +2070,18 @@ export function createPolySwarmMcpServer(
       _meta: { ui: { visibility: ["model", "app"] } },
     },
     async (raw) => {
-      try { return okJson("ok", await teamWorkflowDefaultAction(engine, raw)); }
+      try {
+        const result = await teamWorkflowDefaultAction(engine, raw);
+        const structured = result as unknown as Record<string, unknown>;
+        return okJson(
+          buildModelText(
+            `Team workflow default ${result.workflow_id} (revision ${result.revision}, enabled=${result.enabled}).`,
+            formatTeamWorkflowDefaultText(result as unknown as TeamWorkflowDefaultTextInput),
+            { structuredContent: structured },
+          ),
+          structured,
+        );
+      }
       catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
@@ -1823,7 +2105,26 @@ export function createPolySwarmMcpServer(
           const ownHistory = raw.op === "get" && engine.db.getSwarm(raw.swarm_id)?.conversation_id === conversationId;
           if (!ownHistory) return errJson("Not the active task of this Codex chat.");
         }
-        return okJson("ok", await deliverableAction(engine, {...raw, conversation_id: conversationId}));
+        const result = await deliverableAction(engine, {...raw, conversation_id: conversationId});
+        const textInput: DeliverableWorkflowTextInput = {
+          swarm_id: raw.swarm_id,
+          op: raw.op,
+          revision: result.revision,
+          template_id: result.draft?.template_id,
+          status: result.route?.status ?? result.run?.status,
+          run_id: result.run?.id,
+          route_workflow_id: result.route?.workflow_id,
+          seats: result.seats?.map((seat) => ({ id: seat.id, name: seat.name, backend: seat.backend })),
+        };
+        const structured = result as unknown as Record<string, unknown>;
+        return okJson(
+          buildModelText(
+            `Deliverable workflow ${raw.op} for ${raw.swarm_id}.`,
+            formatDeliverableWorkflowText(textInput),
+            { structuredContent: structured },
+          ),
+          structured,
+        );
       } catch (err) { return errJson(err instanceof Error ? err.message : String(err)); }
     },
   );
@@ -1928,19 +2229,22 @@ export function createPolySwarmMcpServer(
         channel: z.string().optional(),
         suppress_wake: z.boolean().optional(),
         interrupt_running: z.boolean().optional(),
+        repair_recovery: REPAIR_RECOVERY_INPUT_SCHEMA.optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
     async (args) => {
       try {
         const suppressWake = Boolean(args.suppress_wake);
+        const repairRecovery = args.repair_recovery ?? null;
         const res = await engine.postMessage({
           swarm_id: args.swarm_id,
           sender: "user",
           channel: args.channel ?? "main",
-          tag: "update",
+          tag: repairRecovery ? "brief" : "update",
           text: args.text,
           suppressWake,
+          repair_recovery: repairRecovery,
         });
         const interrupted =
           Boolean(args.interrupt_running) && !suppressWake

@@ -73,6 +73,7 @@ rl.on("line", (line) => {
       fs.writeFileSync(logPath, JSON.stringify({
         argv,
         env: {
+          HOST_CONTEXT_VISIBLE: Object.keys(process.env).some(k => /^(POLY_SWARM_HOST|CODEX_THREAD_ID|ANTIGRAVITY_SESSION)$/i.test(k)),
           AGENT_TOKEN: process.env.AGENT_TOKEN ?? null,
           COMPANY_TOKEN: process.env.COMPANY_TOKEN ?? null,
           POLY_SWARM_PROFILE_DIR: process.env.POLY_SWARM_PROFILE_DIR ?? null,
@@ -166,7 +167,7 @@ describe("CustomAcpAdapter", () => {
       mode: "write",
       timeoutMs: 5000,
       hookMetricsDir: dir,
-      override: { env: { CUSTOM_ACP_LOG: log } },
+      override: { env: { CUSTOM_ACP_LOG: log, POLY_SWARM_HOST: "host-only", ANTIGRAVITY_SESSION: "host-only" } },
       companyProfile: { companyId: "company-1", profileDir, envVars: { COMPANY_TOKEN: "company-token" } },
       onEvent: () => {},
     };
@@ -185,6 +186,7 @@ describe("CustomAcpAdapter", () => {
       env: Record<string, string | null>;
     };
     assert.deepEqual(logged.argv, ["--flag"]);
+    assert.equal(logged.env.HOST_CONTEXT_VISIBLE, false);
     assert.equal(logged.env.AGENT_TOKEN, "agent-token");
     assert.equal(logged.env.COMPANY_TOKEN, "company-token");
     assert.equal(logged.env.POLY_SWARM_PROFILE_DIR, profileDir);

@@ -1,6 +1,6 @@
 # Poly Swarm
 
-**在原有聊天里，把一次代码改动交给多款本机官方 CLI 协作：隔离写代码、跨厂商严格只读审校、绑定完整 Git SHA 再确认合入。**
+**在原有聊天里调度本机已登录的编程 CLI：隔离实现、跨厂商独立审校，确认完整 Git SHA 后再合入。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22%20(recommended%2026)-46a768.svg)](package.json)
@@ -9,22 +9,22 @@
 
 [English](README.en.md) · [快速上手](#快速上手) · [支持的 CLI](#cli-适配器与只读门禁矩阵) · [v0.6 团队流程](#v06-团队流程) · [参与贡献](CONTRIBUTING.md)
 
-![Poly Swarm 工作台：成员席位、状态和单轮执行记录](docs/media/workbench.png)
+![Codex 插件内的 Poly Swarm 团队回执：合入状态、验收清单、提交证据和两位成员](docs/media/codex-team-recap.png)
 
-*实际工作台。画面使用项目验收案例的脱敏记录。*
-
----
-
-## 为什么做它
-
-1. **在任务层聚合官方 CLI，而非协议反代**：API 网关能统一请求，但会丢掉官方 App/CLI 自带的原生工具链、沙箱、缓存和合规风控边界。Poly Swarm 在任务层调度你本机已登录的官方 CLI，各家继续使用各自的登录态、模型清单、权限边界与套餐额度。
-2. **让强模型统筹低成本/免费 CLI 干重活**：在一个主对话内由强脑负责方案、分解和把关，将实现、局部修复或只读调研派发给高性价比或免费额度 CLI。
-3. **项目工作群协作与随时插话**：在主会话旁提供可回放的共享黑板与工作台，展示 `#seq` 引用、文件差异和耗时分布，负责人可随时作为第三方插话纠偏。
-4. **避免单一模型自我欺骗**：作者在独立 `git worktree` 中提交干净 Commit；审校由支持严格只读的另一厂商后端独立复核完整累计差异，合入前由服务端重新校验审校来源、厂商独立性与完整 40/64 位 Git SHA。
+*由当前插件界面渲染的团队回执。任务、成员和提交均为示例数据。*
 
 ---
 
-把新需求交给 Poly Swarm，聊天先判断要交代码改动还是调研结论，再用 `poly_workflow_route` 预览并在授权范围内执行。同一个团队可在**全局 HR → 团队架构 → 交付工作流**分别设置多套预置，包括启停、岗位和验收。 工作台首屏显示成员席位图；「流程 → 本次交付」显示选择依据和交付结果。研发沿用隔离工作树及独立审校，分析调研和业务决策走严格只读。文章和短视频仍可预览。见[通用工作流方案](docs/general-workflow-routing-proposal.md)。
+## 一次研发任务怎么完成
+
+1. **预览分工**：在聊天里说明目标和验收条件。`poly_workflow_route` 先预览作者、审校员和各自权限，预览不启动成员。
+2. **隔离实现**：作者在独立 `git worktree` 修改代码、运行检查并提交。进展、返修意见和差异可以在聊天旁的工作台查看。
+3. **独立审校**：另一厂商的只读审校员核对累计差异和完整提交 SHA。证据不足时记录阻塞；审校期间发现共享工作区变动或快照无法验证时，正式裁决不能用于放行。
+4. **核对后合入**：在工作台查看验收清单、审校结论和提交对象，确认后才合入。提交变化后须重新审校。
+
+---
+
+同一个团队可在**全局 HR → 团队架构 → 交付工作流**设置各类任务的岗位与验收要求。「流程 → 本次交付」显示选择依据和交付结果。调研与业务决策走只读流程；文章和短视频可配置及预览。见[交付工作流说明](docs/deliverable-workflows.md)。
 
 研发需求需要多人协作时，在「流程 → 本次交付」打开 **多人研发分工**。调度者给每个子任务选择执行员工，填写改动范围和依赖，再按交付分配审核员。互不依赖的任务可并行；必需审核全过才进入内部集成。整体审核和验收记录都对应同一个候选 SHA 后，才允许确认合入。简单改动仍可沿用原单执行流程。聊天也可使用 `poly_development_plan`。
 
@@ -33,11 +33,13 @@
 | 能力维度 | Poly Swarm 怎么做 |
 | :--- | :--- |
 | **原聊天内嵌工作台** | 通过 MCP Apps（Antigravity）或本机插件/看板（Codex、WorkBuddy、独立浏览器）把团队状态、群聊、轨迹和差异聚合在一起，同时使用 `projected: true` 瘦快照保护主对话上下文。 |
-| **Git worktree 隔离与 SHA 合入门禁** | 写作者默认运行在独立 `share` / `branch` 工作树中；合并前服务端硬校验：**已提交干净 HEAD + 严格只读独立审校轮次 + 跨厂商独立性 + `[review_pass] commit: <完整 SHA>`**。 |
-| **按任务自动调度与多账号隔离** | 支持 `economy`（省用量）、`rigorous`（严谨）、`auto` 策略及 `preview: true` 零成本预演；支持多 Antigravity 隔离账号绑定与自定义 ACP 后端（`custom:<slug>`）。 |
-| **跨宿主共享与诊断基线** | 通过 `--share-talent` 在 `~/.poly-swarm/talent.db` 共享员工名册与账号配置；附带双宿主只读耗时与返修诊断脚本（`scripts/task-timing-report.mjs`）。 |
+| **Git worktree 隔离与 SHA 合入门禁** | 服务端校验干净的作者工作树、有效的独立只读审校轮次、厂商独立性，以及裁决是否绑定当前 40/64 位完整 SHA。 |
+| **本机 CLI 与账号配置** | 各 CLI 使用各自的登录态、权限和额度。支持 `economy`、`rigorous`、`auto`、多 Antigravity 账号，以及自定义 ACP 后端（`custom:<slug>`）。 |
+| **跨宿主名册与本地诊断** | `--share-talent` 共享员工与账号配置；任务记录按宿主分别保存。可用 `scripts/task-timing-report.mjs` 只读检查耗时和返修。 |
 
-> **真实协作案例**：在一次项目级发布验收中，最后一轮由 AGY、CodeBuddy、Codex、Cursor 和 Grok 协同执行，9 名成员共完成 17 轮：实现、独立复核、退回与交接证据全部留存在工作台。数字仅作协作规模参考，不代表通用基准。
+![Poly Swarm 工作台的示例：成员席位、验收清单与历史回看](docs/media/workbench.png)
+
+*同一示例在工作台中显示成员席位、验收清单和交付证据。*
 
 ---
 
@@ -56,7 +58,10 @@ pnpm install --frozen-lockfile
 | **Antigravity (MCP App)** | `pnpm run install-plugin` | 重启 Antigravity 加载插件，在聊天中让 Poly Swarm 检查可用后端或打开工作台（主对话内嵌卡片 + 侧栏/全局总控）。 |
 | **Codex 桌面端（macOS）** | `pnpm run install-codex-plugin` | 启动本机 LaunchAgent 并安装至 **Poly Swarm Local** 市场；新聊天使用 `@Poly Swarm` 派发成员或通过回执链接打开面板。 |
 | **WorkBuddy（macOS）** | `pnpm run install-workbuddy-plugin` | 通过 `--share-talent` 共享同一套员工与账号名册，并监听独立本地端口接入看板。 |
+| **Gemini App（macOS）** | `pnpm run install-gemini-plugin` | 启动独立本地服务并输出 MCP 桥接参数；再到 Gemini App 的本地 MCP 连接器中登记命令。使用 `poly_swarm_open` 或 `poly_swarm_hub` 时，由本机在浏览器打开工作台。 |
 | **独立本地浏览器看板** | `pnpm run build` | 运行 `node dist/server.mjs --data-dir ~/.poly-swarm/data --http-port 8799`，打开 `http://127.0.0.1:8799`（仅监听 `127.0.0.1`）。 |
+
+Gemini App 安装器不会改写 Gemini 的配置文件，也不会自动注册连接器。运行后按终端提示把 `~/.poly-swarm/gemini-app/mcp.json` 中的 command 和 args 填入 Gemini App 的本地 MCP 连接器。授权 token 只随本机浏览器打开请求传递，不出现在聊天回执中。
 
 ### 一条零成本预览指令（先试再派）
 
@@ -68,21 +73,21 @@ pnpm install --frozen-lockfile
 更多说明：
 - 自动调度规则：[docs/staff-scheduling.md](docs/staff-scheduling.md)
 - 完整技术参考：[docs/technical-reference.md](docs/technical-reference.md)
-- 返修与耗时诊断：[docs/dispatch-review-diagnosis.md](docs/dispatch-review-diagnosis.md) · [docs/task-timing-diagnostics.md](docs/task-timing-diagnostics.md)
+- 耗时与返修统计：[docs/task-timing-diagnostics.md](docs/task-timing-diagnostics.md)
 
 ---
 
 ## CLI 适配器与只读门禁矩阵
 
-> 各 CLI 仍受各自厂商登录态、条款与套餐额度约束；不支持严格只读的后端会在服务端被禁止担任 `verifier` / `researcher` 或只读 `poly_workflow` 步骤。
+> `supportsStrictReadonly` 标明适配器是否可承担只读角色，各 CLI 的工具策略和 OS 沙箱边界有差异。这也不保证材料不离开本机；启用的 CLI 仍按各厂商规则处理请求。
 
 | Backend ID | 协议 | 严格只读 (`supportsStrictReadonly`) | 会话续接 |
 | :--- | :--- | :---: | :--- |
 | `codex` | `headless_cli`（`stdin` 传 Prompt） | **支持**（`-s read-only`） | `exec resume` |
 | `agy` | `headless_cli`（`stream-json`） | **支持**（`--mode plan`） | `--conversation` |
 | `cursor` | `headless_cli`（`stream-json`） | **支持**（`--mode ask --sandbox enabled`） | `--resume` |
-| `grok` | `headless_cli`（`streaming-json`） | **支持**（`--permission-mode plan`） | `-r` |
-| `codebuddy` | `headless_cli` / ACP | **支持**（`--permission-mode plan` / 审批桥） | `-r` |
+| `grok` | `headless_cli`（`streaming-json`） | **支持**（`--permission-mode dontAsk --sandbox read-only` + 工具限制） | `-r` |
+| `codebuddy` | `headless_cli` / ACP | **支持**（`dontAsk` + 写工具限制 / ACP 审批桥） | `-r` |
 | `qoder` | `headless_cli`（`stream-json`） | **支持**（`--permission-mode dont_ask` + 工具禁用） | `-r` |
 | `trae` | `headless_cli`（`stdin` 传 Prompt） | **支持**（`-s read-only`） | `exec resume` |
 | `claude-code` | `headless_cli`（`stream-json`） | **不支持**（禁止任审校/只读） | `--resume` |
@@ -97,7 +102,7 @@ pnpm install --frozen-lockfile
 
 群聊中可以排队发送新指令，也可以立即中止正在执行的成员并改派。黑板可预览工作区内的图片；交付区显示提交 SHA、审校阻断及提交漂移。
 
-[设计蓝图](docs/next-iteration-plan.md) · [双宿主真实交付验收口径](docs/review-iteration.md)。本地 Mock 测试不能证明真实交付耗时已改善。
+[团队调度说明](docs/staff-scheduling.md) · [交付工作流说明](docs/deliverable-workflows.md)
 
 ---
 

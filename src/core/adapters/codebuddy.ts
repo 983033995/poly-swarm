@@ -113,6 +113,7 @@ export function extractCodeBuddyTurnCredits(
 
 export class CodeBuddyAdapter extends BaseCliAdapter {
   readonly id = "codebuddy" as const;
+  protected override readonly guardReadonlyExtraArgs = true;
   readonly capabilities: AdapterCapabilities = {
     supportsAcp: false,
     cliSupportsAcp: true,
@@ -146,6 +147,8 @@ export class CodeBuddyAdapter extends BaseCliAdapter {
 
   override async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
     if (input.override?.protocol !== "acp") return super.runTurn(input);
+    const rejected = this.rejectReadonlyExtraArgs(input);
+    if (rejected) return rejected;
     const binaryPath = findBinaryInPath(
       this.capabilities.defaultBinaryCandidates,
       input.override?.command,

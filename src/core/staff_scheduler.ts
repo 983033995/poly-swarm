@@ -22,16 +22,23 @@ import type {
   FormalReviewBlockRecord,
 } from "./review_scheduling.js";
 import { resolveReferencePriceRate } from "./pricing.js";
+import { WORKER_INPUTS } from "./worker_inputs.js";
 
 export const STAFF_SCHEDULE_SCHEMA = z.strictObject({
   brief: TASK_BRIEF_SCHEMA.transform(renderTaskBrief).pipe(z.string().trim().min(1).max(8000)),
   task: z.enum(["read", "write"]),
   strategy: z.enum(["economy", "rigorous", "auto"]).default("auto"),
   risk: z.enum(["low", "normal", "high"]).default("normal"),
+  workspace_mode: z.enum(["share", "branch"]).optional(),
   preview: z.boolean().default(false),
   request_id: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).optional(),
   template: z.literal("reviewed_change").optional(),
   acceptance: z.array(z.string().trim().min(1).max(240)).min(1).max(3).optional(),
+  staff: z.strictObject({ author: z.string().trim().min(1).max(128).optional(), reviewer: z.string().trim().min(1).max(128).optional() }).optional(),
+  worker_inputs: z.strictObject({
+    author: WORKER_INPUTS.optional(),
+    reviewer: WORKER_INPUTS.optional(),
+  }).optional(),
 }).superRefine((data, ctx) => {
   if (!data.preview && !data.request_id) {
     ctx.addIssue({
@@ -39,12 +46,18 @@ export const STAFF_SCHEDULE_SCHEMA = z.strictObject({
       message: "Automatic dispatch requires a stable request_id; use the same ID when retrying the same request.",
     });
   }
+  if ((data.staff !== undefined || data.worker_inputs !== undefined) && data.template !== "reviewed_change") {
+    ctx.addIssue({ code: "custom", path: ["staff"], message: "Named author/reviewer seats and private worker inputs require template='reviewed_change'." });
+  }
   if (data.acceptance !== undefined && data.template !== "reviewed_change") {
     ctx.addIssue({
       code: "custom",
       path: ["acceptance"],
       message: "acceptance requires template='reviewed_change'.",
     });
+  }
+  if (data.workspace_mode !== undefined && data.template !== "reviewed_change") {
+    ctx.addIssue({ code: "custom", path: ["workspace_mode"], message: "workspace_mode requires template='reviewed_change'." });
   }
   if (data.template === "reviewed_change") {
     if (data.task !== "write") {
@@ -153,6 +166,8 @@ export interface TeamTaskProjectionFacts {
   unresolvedWriteRecovery: TeamTaskRecoveryRecord | null;
   authorLatestTurnTriggerSeq: number | null;
   authorClaimedDoneOrCompletedWithoutCommit: boolean;
+  authorEvidenceMissing?: boolean;
+  reviewEvidenceMissing?: boolean;
   latestAuthorNoCommitSeq: number | null;
   latestAuthorIssueSeq: number | null;
   authorGit: TeamTaskGitState;
@@ -181,19 +196,15 @@ export function staffScheduleKey(repoRoot: string, requestId: string): string {
 }
 
 export function staffScheduleFingerprint(
-  request: Pick<StaffScheduleRequest, "task" | "strategy" | "risk" | "brief" | "template" | "acceptance">,
+  request: Pick<StaffScheduleRequest, "task" | "strategy" | "risk" | "brief" | "template" | "acceptance" | "staff" | "worker_inputs">,
 ): string {
+  const hasExtendedInputs = Boolean(request.staff || request.worker_inputs);
   if (!request.template) {
-    return staffScheduleDigest([request.task, request.strategy, request.risk, request.brief]);
+    const legacy = [request.task, request.strategy, request.risk, request.brief];
+    return staffScheduleDigest(hasExtendedInputs ? [...legacy, request.staff ?? null, request.worker_inputs ?? null] : legacy);
   }
-  return staffScheduleDigest([
-    request.task,
-    request.strategy,
-    request.risk,
-    request.brief,
-    request.template,
-    request.acceptance ?? [],
-  ]);
+  const legacy = [request.task, request.strategy, request.risk, request.brief, request.template, request.acceptance ?? []];
+  return staffScheduleDigest(hasExtendedInputs ? [...legacy, request.staff ?? null, request.worker_inputs ?? null] : legacy);
 }
 
 export function swarmSchedulePointerKey(swarmId: string): string {
@@ -350,7 +361,7 @@ export function deriveTeamTaskProjection(facts: TeamTaskProjectionFacts): TeamTa
   }
 
   if (facts.repeatedFindingPause) {
-    return make("needs_attention", "user", "repeated_finding", {
+    return make("needs_attention", "coordinator", "repeated_finding", {
       worker_name: facts.authorName,
       seq: facts.repeatedFindingPause.seq,
       sha: facts.repeatedFindingPause.sha,
@@ -390,6 +401,7 @@ export function deriveTeamTaskProjection(facts: TeamTaskProjectionFacts): TeamTa
     !hasAlignedLiveReview &&
     !facts.hasNewerAppliedVerdictAfterBlock
   ) {
+    if (facts.reviewEvidenceMissing) return make("needs_attention","coordinator","task_evidence_missing",{worker_name:block.reviewer_name,seq:block.board_seq,sha:block.source_oid});
     const isSameShaRereview = block.had_effective_pass || Boolean(facts.effectivePass);
     return make(
       "needs_attention",
@@ -402,6 +414,9 @@ export function deriveTeamTaskProjection(facts: TeamTaskProjectionFacts): TeamTa
       },
     );
   }
+
+  if (facts.swarmStatus === "active" && facts.authorEvidenceMissing && !facts.authorRunning && !facts.authorQueued && !hasAlignedLiveReview)
+    return make("needs_attention","coordinator","task_evidence_missing",{worker_name:facts.authorName,seq:facts.authorLatestTurnTriggerSeq});
 
   if (facts.swarmStatus === "active" && (!facts.authorSeatAvailable || !facts.reviewerSeatAvailable)) {
     return make("needs_attention", "user", "seat_unavailable", {

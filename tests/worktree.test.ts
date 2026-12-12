@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import {
   assertIgnoredFileOnDisk,
   runGit,
   WorkspaceManager,
+  WorkspaceSnapshot,
 } from "../src/core/worktree.js";
 
 const tmpDirs: string[] = [];
@@ -46,7 +48,7 @@ afterEach(() => {
 });
 
 describe("WorkspaceManager (git worktree & readonly guard)", () => {
-  it("creates isolated share worktree, excludes .poly-swarm, collects diff, and merges", async () => {
+  it("creates isolated share worktree, excludes managed artifacts, collects diff, and merges", async () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
 
@@ -54,7 +56,7 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     assert.ok(prep.worktreeBranch);
     assert.ok(fs.existsSync(prep.workspacePath));
 
-    // Main repo status stays clean because .poly-swarm/ is added to .git/info/exclude
+    // Main repo status stays clean because the managed worktree is excluded.
     const mainStatus = await runGit(repo, ["status", "--porcelain"]);
     assert.equal(mainStatus.stdout.trim(), "");
 
@@ -68,6 +70,229 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
 
     await wm.cleanupWorkspace(repo, prep.workspacePath, "share", prep.worktreeBranch);
     assert.equal(fs.existsSync(prep.workspacePath), false);
+  });
+
+  it("upgrades legacy excludes and keeps the project config visible to Git", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const exclude = path.join(repo, ".git", "info", "exclude");
+    fs.writeFileSync(exclude, "# keep\n/notes/\n.poly-swarm/\n/.poly-swarm\n/.poly-swarm/worktrees/\n.poly-swarm/worktrees/\n");
+
+    await wm.prepareWorkspace(repo, "sw-exclude", "shared", "share");
+    const afterFirst = fs.readFileSync(exclude, "utf8");
+    await wm.prepareWorkspace(repo, "sw-exclude", "clone", "branch");
+    assert.equal(fs.readFileSync(exclude, "utf8"), afterFirst);
+    assert.deepEqual(afterFirst.trimEnd().split("\n"), [
+      "# keep", "/notes/", ".poly-swarm/worktrees/", ".poly-swarm/clones/",
+    ]);
+    fs.writeFileSync(path.join(repo, ".poly-swarm", "config.json"), "{}\n");
+    const status = await runGit(repo, ["status", "--porcelain", "-uall"]);
+    assert.equal(status.stdout.trim(), "?? .poly-swarm/config.json");
+  });
+
+  for (const mode of ["share", "branch"] as const) {
+    it(`refuses ${mode} workspace preparation through a redirected parent`, async () => {
+      const repo = await initTempRepo();
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), "poly-wt-outside-"));
+      tmpDirs.push(outside);
+      const seat = path.join(outside, "seat");
+      fs.mkdirSync(seat);
+      const marker = path.join(seat, "keep.txt");
+      fs.writeFileSync(marker, "outside\n");
+      const parent = path.join(repo, ".poly-swarm", mode === "share" ? "worktrees" : "clones");
+      fs.mkdirSync(parent, { recursive: true });
+      fs.symlinkSync(outside, path.join(parent, "sw-redirected"), "dir");
+
+      await assert.rejects(new WorkspaceManager().prepareWorkspace(repo, "sw-redirected", "seat", mode), /symbolic link/);
+      assert.equal(fs.readFileSync(marker, "utf8"), "outside\n");
+    });
+
+    it(`rechecks the ${mode} boundary after the asynchronous Git probe`, async () => {
+      const repo = await initTempRepo();
+      const parent = path.join(repo, ".poly-swarm", mode === "share" ? "worktrees" : "clones", "sw-prepare-race");
+      const seat = path.join(parent, "seat");
+      fs.mkdirSync(seat, { recursive: true });
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), "poly-wt-outside-"));
+      tmpDirs.push(outside);
+      fs.mkdirSync(path.join(outside, "seat"));
+      const marker = path.join(outside, "seat", "keep.txt");
+      fs.writeFileSync(marker, "outside\n");
+      class SwappedWorkspaceManager extends WorkspaceManager {
+        override async isGitRepo(dir: string): Promise<boolean> {
+          if (dir !== seat) return super.isGitRepo(dir);
+          fs.renameSync(parent, `${parent}-original`);
+          fs.symlinkSync(outside, parent, "dir");
+          return false;
+        }
+      }
+
+      await assert.rejects(new SwappedWorkspaceManager().prepareWorkspace(repo, "sw-prepare-race", "seat", mode), /symbolic link/);
+      assert.equal(fs.readFileSync(marker, "utf8"), "outside\n");
+    });
+  }
+
+  it("keeps the source commit object independent of the write seat's local clone", async () => {
+    const repo = await initTempRepo();
+    const sourceOid = await headOid(repo);
+    const manager = new WorkspaceManager();
+    const { workspacePath } = await manager.prepareWorkspace(repo, "sw-independent-clone", "author", "branch");
+    assert.equal(manager.verifiedManagedClone(repo, "sw-independent-clone", "author", workspacePath), fs.realpathSync(workspacePath));
+    assert.throws(() => manager.verifiedManagedClone(repo, "sw-independent-clone", "second-author", workspacePath));
+    // A transfer may repack loose source objects. Neither form should share storage.
+    const objectIds = (root: string) => {
+      const objects = path.join(root, ".git", "objects");
+      return fs.readdirSync(objects, { recursive: true, encoding: "utf8" }).flatMap(file => {
+        const stat = fs.statSync(path.join(objects, file), { bigint: true });
+        return stat.isFile() ? [String(stat.dev) + ":" + String(stat.ino)] : [];
+      });
+    };
+    const source = new Set(objectIds(repo));
+    const copies = objectIds(workspacePath);
+    assert.ok(copies.length && copies.every(id => !source.has(id)));
+    assert.equal(await headOid(workspacePath), sourceOid);
+  });
+
+  it("refreshes a clone branch that already exists in the destination repository", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const prep = await wm.prepareWorkspace(repo, "sw-clone-refresh", "seat", "branch");
+    await configureFixtureAuthor(prep.workspacePath);
+    const branch = prep.worktreeBranch!;
+    for (const file of ["first.txt", "second.txt"]) {
+      fs.writeFileSync(path.join(prep.workspacePath, file), `${file}\n`);
+      await wm.commitAllIfDirty(prep.workspacePath, `add ${file}`);
+      const source = await headOid(prep.workspacePath);
+      const result = await wm.mergeWorkerBranch(repo, branch, prep.workspacePath);
+      assert.equal(result.ok, true, result.message);
+      assert.equal(result.parent2_oid, source);
+      assert.equal(fs.readFileSync(path.join(repo, file), "utf8"), `${file}\n`);
+    }
+  });
+
+  it("blocks both merge paths through a linked checkout while another process owns the Git common lock", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const worker = await wm.prepareWorkspace(repo, "sw-lock-source", "seat", "share");
+    const target = await wm.prepareWorkspace(repo, "sw-lock-target", "seat", "share");
+    const branch = worker.worktreeBranch!;
+    const targetHead = await headOid(target.workspacePath);
+    const lock = path.join(repo, ".git", "poly-swarm-merge.lock");
+    fs.writeFileSync(path.join(worker.workspacePath, "new.txt"), "change\n");
+    await wm.commitAllIfDirty(worker.workspacePath, "source change");
+    const source = await headOid(worker.workspacePath);
+
+    const holder = spawn(process.execPath, ["-e", `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const lock = process.argv[1];
+      fs.mkdirSync(lock);
+      fs.writeFileSync(path.join(lock, 'owner-70e61d12-9a0a-4bee-bb88-067a62e17811.json'), JSON.stringify({
+        pid: process.pid, hostname: require('node:os').hostname(), createdAt: Date.now() - 86_400_000,
+      }));
+      process.stdout.write('ready');
+      process.stdin.resume();
+    `, lock], { stdio: ["pipe", "pipe", "inherit"] });
+    const exited = once(holder, "exit");
+    try {
+      await Promise.race([
+        once(holder.stdout, "data"),
+        exited.then(() => { throw new Error("Lock fixture exited before acquiring the lock"); }),
+      ]);
+      for (const expectedSha of [undefined, source]) {
+        const result = await wm.mergeWorkerBranch(target.workspacePath, branch, worker.workspacePath, { expectedSha });
+        assert.equal(result.ok, false, result.message);
+        assert.match(result.message, /merge lock.*in progress/i);
+        assert.equal(await headOid(target.workspacePath), targetHead);
+      }
+      assert.ok(fs.existsSync(lock));
+    } finally {
+      holder.stdin.end();
+      assert.deepEqual(await exited, [0, null]);
+    }
+
+    const result = await wm.mergeWorkerBranch(target.workspacePath, branch, worker.workspacePath, { expectedSha: source });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.parent2_oid, source);
+    assert.equal(fs.existsSync(lock), false);
+  });
+
+  it("recovers an expired empty lock and releases it when final authorization throws", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const worker = await wm.prepareWorkspace(repo, "sw-lock-expired", "seat", "share");
+    const branch = worker.worktreeBranch!;
+    fs.writeFileSync(path.join(worker.workspacePath, "new.txt"), "change\n");
+    await wm.commitAllIfDirty(worker.workspacePath, "source change");
+    const lock = path.join(repo, ".git", "poly-swarm-merge.lock");
+    fs.mkdirSync(lock);
+    const old = new Date(Date.now() - 86_400_000);
+    fs.utimesSync(lock, old, old);
+    const head = await headOid(repo);
+
+    await assert.rejects(wm.mergeWorkerBranch(repo, branch, worker.workspacePath, {
+      beforeMerge: () => {
+        const owner = fs.readdirSync(lock).find((file) => file.endsWith(".json"));
+        assert.ok(owner);
+        const metadata = JSON.parse(fs.readFileSync(path.join(lock, owner), "utf8"));
+        assert.equal(metadata.pid, process.pid);
+        assert.ok(metadata.createdAt > old.getTime());
+        throw new Error("review changed");
+      },
+    }), /review changed/);
+    assert.equal(await headOid(repo), head);
+    assert.equal(fs.existsSync(lock), false);
+  });
+
+  it("serializes real merge processes and preserves an interrupted write lock for inspection", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const first = await wm.prepareWorkspace(repo, "sw-lock-wave-1", "first", "share");
+    const second = await wm.prepareWorkspace(repo, "sw-lock-wave-2", "second", "branch");
+    await configureFixtureAuthor(second.workspacePath);
+    fs.writeFileSync(path.join(first.workspacePath, "first.txt"), "first\n");
+    await wm.commitAllIfDirty(first.workspacePath, "first change");
+    fs.writeFileSync(path.join(second.workspacePath, "second.txt"), "second\n");
+    const lock = path.join(repo, ".git", "poly-swarm-merge.lock");
+    const secondHead = await headOid(second.workspacePath);
+    const mergeSecond = (interrupt = false) => JSON.parse(execFileSync(process.execPath, [
+      "--experimental-strip-types", "--input-type=module", "-e", `
+        import { WorkspaceManager } from ${JSON.stringify(new URL("../src/core/worktree.ts", import.meta.url).href)};
+        const [repo, branch, workspace, interrupt] = process.argv.slice(1);
+        const result = await new WorkspaceManager().mergeWorkerBranch(repo, branch, workspace, {
+          beforeMerge: () => { if (interrupt === 'true') process.exit(42); },
+        });
+        process.stdout.write(JSON.stringify(result));
+      `, repo, second.worktreeBranch!, second.workspacePath, String(interrupt),
+    ], { encoding: "utf8", timeout: 10_000 }));
+
+    const firstResult = await wm.mergeWorkerBranch(repo, first.worktreeBranch!, first.workspacePath, {
+      beforeMerge: () => {
+        const blocked = mergeSecond();
+        assert.equal(blocked.ok, false, blocked.message);
+        assert.match(blocked.message, /merge lock.*in progress/i);
+      },
+    });
+    assert.equal(firstResult.ok, true, firstResult.message);
+    assert.equal(await headOid(second.workspacePath), secondHead, "a blocked clone must not auto-commit");
+    assert.equal(fs.existsSync(lock), false);
+
+    assert.throws(() => mergeSecond(true), { status: 42 });
+    const blockedAfterExit = mergeSecond();
+    assert.equal(blockedAfterExit.ok, false, blockedAfterExit.message);
+    assert.equal(await headOid(repo), firstResult.merge_oid);
+    const files = fs.readdirSync(lock);
+    const marker = files.find((file) => file.endsWith(".in-progress"));
+    assert.ok(marker);
+    assert.ok(files.includes(marker.slice(0, -".in-progress".length)));
+    // This fixture exited synchronously before spawning Git; it is safe to
+    // acknowledge the interruption and allow the dead owner to be reaped.
+    fs.unlinkSync(path.join(lock, marker));
+
+    const secondResult = mergeSecond();
+    assert.equal(secondResult.ok, true, secondResult.message);
+    assert.equal(secondResult.parent1_oid, firstResult.merge_oid);
+    assert.equal(secondResult.parent2_oid, await headOid(second.workspacePath));
+    assert.equal(fs.existsSync(lock), false);
   });
 
   it("detects and rolls back unauthorized writes by readonly verifiers", async () => {
@@ -1195,6 +1420,7 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     // Repo must not stay in mid-merge state
     const status = await runGit(repo, ["status", "--porcelain"]);
     assert.equal(status.stdout.trim(), "");
+    assert.equal(fs.existsSync(path.join(repo, ".git", "poly-swarm-merge.lock")), false);
   });
 
   it("rejects isolated workspace creation with a clear message on unborn repository without commits", async () => {
@@ -1233,6 +1459,10 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const before = await wm.snapshotStatus(repo);
+    assert.equal(before.isGitRepo, true);
+    assert.equal(before.branchVerified, true);
+    assert.equal(before.branch, "main");
+    assert.ok(before.headSha);
 
     fs.writeFileSync(path.join(repo, "README.md"), "concurrent human edit\n", "utf8");
     fs.writeFileSync(path.join(repo, "scratch.tmp"), "keep me\n", "utf8");
@@ -1245,6 +1475,174 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     assert.ok(report.observedChanges?.includes("scratch.tmp"));
     assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "concurrent human edit\n");
     assert.equal(fs.readFileSync(path.join(repo, "scratch.tmp"), "utf8"), "keep me\n");
+  });
+
+  it("reports head_changed on same-SHA branch drift and fails closed when a Git workspace stops being readable", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const before = await wm.snapshotStatus(repo);
+    assert.equal(before.isGitRepo, true);
+    assert.equal(before.branch, "main");
+    assert.equal(before.branchVerified, true);
+
+    // Same-SHA branch switch must still be treated as head_changed without reverting edits.
+    await runGit(repo, ["checkout", "-b", "other-branch"]);
+    fs.writeFileSync(path.join(repo, "user-note.txt"), "keep user note\n", "utf8");
+    const branchReport = await wm.detectAndRollbackUnauthorizedWrites(repo, before, { dryRun: true });
+    assert.equal(branchReport.skippedReason, "head_changed");
+    assert.equal(branchReport.beforeHeadSha, branchReport.afterHeadSha);
+    assert.deepEqual(branchReport.reverted, []);
+    assert.equal(fs.readFileSync(path.join(repo, "user-note.txt"), "utf8"), "keep user note\n");
+
+    // Non-Git directories keep returning an empty report.
+    const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), "poly-wt-nongit-"));
+    tmpDirs.push(nonGit);
+    const nonGitBefore = await wm.snapshotStatus(nonGit);
+    assert.equal(nonGitBefore.isGitRepo, false);
+    assert.equal(nonGitBefore.branchVerified, false);
+    const nonGitReport = await wm.detectAndRollbackUnauthorizedWrites(nonGit, nonGitBefore, { dryRun: true });
+    assert.deepEqual(nonGitReport, { reverted: [], unreverted: [] });
+
+    // If a Git workspace loses its .git metadata mid-turn, audit fails closed instead of silently passing.
+    const brokenRepo = await initTempRepo();
+    const gitBefore = await wm.snapshotStatus(brokenRepo);
+    assert.equal(gitBefore.isGitRepo, true);
+    fs.rmSync(path.join(brokenRepo, ".git"), { recursive: true, force: true });
+    await assert.rejects(
+      () => wm.detectAndRollbackUnauthorizedWrites(brokenRepo, gitBefore, { dryRun: true }),
+      /no longer a readable Git repository/i,
+    );
+  });
+
+  it("distinguishes expected deleted paths from unreadable dirty files during readonly audit", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+
+    // 1. Legitimate deleted paths (unstaged ' D' and staged 'D ') must NOT be flagged as unreadable.
+    fs.unlinkSync(path.join(repo, "shared.txt"));
+    const unstagedDelSnap = await wm.snapshotStatus(repo);
+    assert.equal(unstagedDelSnap.get("shared.txt")?.xy, " D");
+    assert.equal(unstagedDelSnap.get("shared.txt")?.state, "deleted");
+    assert.deepEqual(unstagedDelSnap.unreadablePaths, []);
+    const unstagedDelReport = await wm.detectAndRollbackUnauthorizedWrites(repo, unstagedDelSnap, { dryRun: true });
+    assert.deepEqual(unstagedDelReport, { reverted: [], unreverted: [] });
+
+    await runGit(repo, ["add", "-u", "shared.txt"]);
+    const stagedDelSnap = await wm.snapshotStatus(repo);
+    assert.equal(stagedDelSnap.get("shared.txt")?.xy, "D ");
+    assert.equal(stagedDelSnap.get("shared.txt")?.state, "deleted");
+    assert.deepEqual(stagedDelSnap.unreadablePaths, []);
+    const stagedDelReport = await wm.detectAndRollbackUnauthorizedWrites(repo, stagedDelSnap, { dryRun: true });
+    assert.deepEqual(stagedDelReport, { reverted: [], unreverted: [] });
+
+    // Restore shared.txt for unreadable dirty-file checks.
+    await runGit(repo, ["reset", "HEAD", "--", "shared.txt"]);
+    await runGit(repo, ["checkout", "--", "shared.txt"]);
+
+    // 2. Direct readSnapshotEntry behavior across deleted vs missing vs directory entries.
+    const missingDeleted = wm.readSnapshotEntry(path.join(repo, "nonexistent-del.txt"), " D", 1024);
+    assert.equal(missingDeleted.state, "deleted");
+    const missingStagedDeleted = wm.readSnapshotEntry(path.join(repo, "nonexistent-del.txt"), "D ", 1024);
+    assert.equal(missingStagedDeleted.state, "deleted");
+    const missingModified = wm.readSnapshotEntry(path.join(repo, "nonexistent-mod.txt"), " M", 1024);
+    assert.equal(missingModified.state, "unreadable");
+    assert.equal(missingModified.unreadableReason, "ENOENT");
+    const missingUntracked = wm.readSnapshotEntry(path.join(repo, "nonexistent-new.txt"), "??", 1024);
+    assert.equal(missingUntracked.state, "unreadable");
+    fs.mkdirSync(path.join(repo, "dirty-dir"), { recursive: true });
+    const dirEntry = wm.readSnapshotEntry(path.join(repo, "dirty-dir"), "??", 1024);
+    assert.equal(dirEntry.state, "unreadable");
+    assert.equal(dirEntry.unreadableReason, "directory_entry");
+    fs.rmSync(path.join(repo, "dirty-dir"), { recursive: true, force: true });
+
+    // 3. Injected unreadable '??' and ' M' dirty files in both before & after snapshots must NOT match null === null.
+    fs.writeFileSync(path.join(repo, "unreadable-untracked.txt"), "user secret\n", "utf8");
+    fs.writeFileSync(path.join(repo, "shared.txt"), "user modified\n", "utf8");
+    const origReadEntry = wm.readSnapshotEntry.bind(wm);
+    wm.readSnapshotEntry = (absPath, xy, remainingBudget) => {
+      const base = path.basename(absPath);
+      if (base === "unreadable-untracked.txt" || base === "shared.txt") {
+        return { state: "unreadable", sha256: null, unreadableReason: "EACCES", bytesUsed: 0 };
+      }
+      return origReadEntry(absPath, xy, remainingBudget);
+    };
+    try {
+      const before = await wm.snapshotStatus(repo);
+      assert.deepEqual([...before.unreadablePaths].sort(), ["shared.txt", "unreadable-untracked.txt"]);
+      assert.equal(before.get("unreadable-untracked.txt")?.state, "unreadable");
+      assert.equal(before.get("shared.txt")?.state, "unreadable");
+
+      const report = await wm.detectAndRollbackUnauthorizedWrites(repo, before, { dryRun: true });
+      assert.deepEqual([...(report.unverifiablePaths ?? [])].sort(), ["shared.txt", "unreadable-untracked.txt"]);
+      assert.equal(fs.readFileSync(path.join(repo, "unreadable-untracked.txt"), "utf8"), "user secret\n");
+      assert.equal(fs.readFileSync(path.join(repo, "shared.txt"), "utf8"), "user modified\n");
+
+      const nonDryReport = await wm.detectAndRollbackUnauthorizedWrites(repo, before, { dryRun: false });
+      assert.deepEqual([...(nonDryReport.unverifiablePaths ?? [])].sort(), ["shared.txt", "unreadable-untracked.txt"]);
+      assert.deepEqual(nonDryReport.reverted, []);
+      assert.equal(fs.readFileSync(path.join(repo, "unreadable-untracked.txt"), "utf8"), "user secret\n");
+    } finally {
+      wm.readSnapshotEntry = origReadEntry;
+    }
+
+    // 4. Legacy manually-constructed snapshots with sha256: null (without explicit state) still fail closed.
+    const legacyBefore = new WorkspaceSnapshot();
+    legacyBefore.isGitRepo = true;
+    legacyBefore.headSha = (await runGit(repo, ["rev-parse", "HEAD"])).stdout.trim();
+    legacyBefore.branch = "main";
+    legacyBefore.branchVerified = true;
+    legacyBefore.set("unreadable-untracked.txt", { xy: "??", sha256: null });
+    legacyBefore.set("shared.txt", { xy: " M", sha256: null });
+    const legacyOrigRead = wm.readSnapshotEntry.bind(wm);
+    wm.readSnapshotEntry = (absPath, xy, remainingBudget) => {
+      const base = path.basename(absPath);
+      if (base === "unreadable-untracked.txt" || base === "shared.txt") {
+        return { state: "unreadable", sha256: null, unreadableReason: "EACCES", bytesUsed: 0 };
+      }
+      return legacyOrigRead(absPath, xy, remainingBudget);
+    };
+    try {
+      const legacyReport = await wm.detectAndRollbackUnauthorizedWrites(repo, legacyBefore, { dryRun: true });
+      assert.deepEqual([...(legacyReport.unverifiablePaths ?? [])].sort(), ["shared.txt", "unreadable-untracked.txt"]);
+    } finally {
+      wm.readSnapshotEntry = legacyOrigRead;
+    }
+
+    // 5. AUDIT-SYMLINK-TARGET-CONTENT: untracked symlink to gitignored target is treated as unverifiable without following it.
+    fs.unlinkSync(path.join(repo, "unreadable-untracked.txt"));
+    await runGit(repo, ["checkout", "--", "shared.txt"]);
+    await commitGitignore(repo, ["ignored-target.txt"]);
+    const ignoredTargetPath = path.join(repo, "ignored-target.txt");
+    const ignoredLinkPath = path.join(repo, "ignored-link.txt");
+    fs.writeFileSync(ignoredTargetPath, "target v1\n", "utf8");
+    fs.symlinkSync("ignored-target.txt", ignoredLinkPath);
+    try {
+      const symlinkBefore = await wm.snapshotStatus(repo);
+      assert.equal(symlinkBefore.get("ignored-link.txt")?.xy, "??");
+      assert.equal(symlinkBefore.get("ignored-link.txt")?.state, "unreadable");
+      assert.equal(symlinkBefore.get("ignored-link.txt")?.sha256, null);
+      assert.equal(symlinkBefore.get("ignored-link.txt")?.unreadableReason, "symlink_unverified");
+      assert.deepEqual(symlinkBefore.unreadablePaths, ["ignored-link.txt"]);
+
+      // Mutate only the ignored target while keeping the symlink and git status unchanged.
+      fs.writeFileSync(ignoredTargetPath, "target v2\n", "utf8");
+      const drySymlinkReport = await wm.detectAndRollbackUnauthorizedWrites(repo, symlinkBefore, { dryRun: true });
+      assert.deepEqual(drySymlinkReport.unverifiablePaths, ["ignored-link.txt"]);
+      assert.deepEqual(drySymlinkReport.reverted, []);
+      assert.equal(fs.lstatSync(ignoredLinkPath).isSymbolicLink(), true);
+      assert.equal(fs.readlinkSync(ignoredLinkPath), "ignored-target.txt");
+      assert.equal(fs.readFileSync(ignoredTargetPath, "utf8"), "target v2\n");
+
+      const nonDrySymlinkReport = await wm.detectAndRollbackUnauthorizedWrites(repo, symlinkBefore, { dryRun: false });
+      assert.deepEqual(nonDrySymlinkReport.unverifiablePaths, ["ignored-link.txt"]);
+      assert.deepEqual(nonDrySymlinkReport.reverted, []);
+      assert.equal(fs.lstatSync(ignoredLinkPath).isSymbolicLink(), true);
+      assert.equal(fs.readlinkSync(ignoredLinkPath), "ignored-target.txt");
+      assert.equal(fs.readFileSync(ignoredTargetPath, "utf8"), "target v2\n");
+    } finally {
+      if (fs.existsSync(ignoredLinkPath)) fs.unlinkSync(ignoredLinkPath);
+      if (fs.existsSync(ignoredTargetPath)) fs.unlinkSync(ignoredTargetPath);
+    }
   });
 
   it("cleans real pnpm store files, package dotfiles, jose generate_secret assets, and shared repo node_modules symlinks while keeping outside symlinks and JSON secrets protected", async () => {

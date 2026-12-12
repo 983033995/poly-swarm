@@ -1,17 +1,23 @@
 import crypto from "node:crypto";
 import type {
   BackendId,
+  BoardMessage,
   DeliverableState,
+  MessageTag,
+  RepeatedFindingGateSummary,
+  RepairRecoveryInput,
   SwarmRecord,
   WorkerAssignmentRecord,
   WorkerDeliverableRecord,
   WorkerRecord,
   WorkerSeatLifecycleRecord,
 } from "../shared/types.js";
-import type { PolySwarmDB } from "./db.js";
+import type { ParsedMessageSignals, PolySwarmDB } from "./db.js";
 import type { StaffScheduleReceipt } from "./staff_scheduler.js";
+import { extractTopLevelFindingIds } from "./task_brief.js";
 
 export const FULL_HEX_OID_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+export const STABLE_FINDING_ID_RE = /^[A-Za-z][A-Za-z0-9._/-]{2,63}$/;
 
 export type ReviewIntentStatus = "queued" | "running";
 export type ReviewDispatchMode = "auto" | "explicit";
@@ -190,6 +196,512 @@ export function clearFormalReviewBlock(db: PolySwarmDB, swarmId: string, authorN
   db.deleteAppKv(formalReviewBlockKey(swarmId, authorName));
 }
 
+export interface RepeatedFindingRepairGateRecord {
+  version: 1;
+  swarm_id: string;
+  author_id: string;
+  author_name: string;
+  deliverable_id: string;
+  source_oid: string;
+  review_epoch: number;
+  verdict_seq: number;
+  verdict_review_id: string | null;
+  previous_oid: string;
+  previous_seq: number;
+  finding_ids: string[];
+  stall_seq: number | null;
+  status: "paused" | "scheduled";
+  scheduled_seq: number | null;
+  scheduled_request_id: string | null;
+  scheduled_at: number | null;
+  consumed_at?: number | null;
+  triggered_at: number;
+  updated_at: number;
+}
+
+export interface RepeatedFindingGateClearedRecord {
+  version: 1;
+  cleared_up_to_seq: number;
+  cleared_at: number;
+}
+
+export interface RepeatedFindingChainResetRecord {
+  version: 1;
+  reset_up_to_seq: number;
+  reset_at: number;
+}
+
+export function repeatedFindingChainResetKey(swarmId: string): string {
+  return `repeat_repair_chain_reset:${swarmId}`;
+}
+
+export function getRepeatedFindingChainResetSeq(db: PolySwarmDB, swarmId: string): number {
+  return db.getAppKv<RepeatedFindingChainResetRecord>(repeatedFindingChainResetKey(swarmId))?.reset_up_to_seq ?? 0;
+}
+
+export function setRepeatedFindingChainResetSeq(db: PolySwarmDB, swarmId: string, seq: number): void {
+  if (!Number.isInteger(seq) || seq <= 0) return;
+  const prev = getRepeatedFindingChainResetSeq(db, swarmId);
+  db.setAppKv<RepeatedFindingChainResetRecord>(repeatedFindingChainResetKey(swarmId), {
+    version: 1,
+    reset_up_to_seq: Math.max(prev, seq),
+    reset_at: Date.now(),
+  });
+}
+
+export function repeatedFindingGateKey(swarmId: string, authorName: string): string {
+  return `repeat_repair_gate:${swarmId}:${authorName}`;
+}
+
+export function repeatedFindingGateClearedKey(swarmId: string, authorName: string): string {
+  return `repeat_repair_gate_cleared:${swarmId}:${authorName}`;
+}
+
+export function getRepeatedFindingRepairGate(
+  db: PolySwarmDB,
+  swarmId: string,
+  authorName: string,
+): RepeatedFindingRepairGateRecord | null {
+  return db.getAppKv<RepeatedFindingRepairGateRecord>(repeatedFindingGateKey(swarmId, authorName));
+}
+
+export function setRepeatedFindingRepairGate(
+  db: PolySwarmDB,
+  gate: RepeatedFindingRepairGateRecord,
+): void {
+  db.setAppKv(repeatedFindingGateKey(gate.swarm_id, gate.author_name), gate);
+}
+
+export function clearRepeatedFindingRepairGate(
+  db: PolySwarmDB,
+  swarmId: string,
+  authorName: string,
+): void {
+  const existing = getRepeatedFindingRepairGate(db, swarmId, authorName);
+  const tail = db.readBoardTail(swarmId, 1);
+  const tailSeq = tail[tail.length - 1]?.seq ?? 0;
+  const prevCleared = db.getAppKv<RepeatedFindingGateClearedRecord>(
+    repeatedFindingGateClearedKey(swarmId, authorName),
+  );
+  const clearedUpToSeq = Math.max(
+    prevCleared?.cleared_up_to_seq ?? 0,
+    existing?.stall_seq ?? 0,
+    existing?.verdict_seq ?? 0,
+    tailSeq,
+  );
+  db.deleteAppKv(repeatedFindingGateKey(swarmId, authorName));
+  if (clearedUpToSeq > 0) {
+    db.setAppKv<RepeatedFindingGateClearedRecord>(
+      repeatedFindingGateClearedKey(swarmId, authorName),
+      {
+        version: 1,
+        cleared_up_to_seq: clearedUpToSeq,
+        cleared_at: Date.now(),
+      },
+    );
+  }
+}
+
+export function toRepeatedFindingGateSummary(
+  gate: RepeatedFindingRepairGateRecord,
+): RepeatedFindingGateSummary {
+  return {
+    status: gate.status,
+    source_oid: gate.source_oid,
+    verdict_seq: gate.verdict_seq,
+    finding_ids: [...gate.finding_ids],
+    previous_oid: gate.previous_oid,
+    previous_seq: gate.previous_seq,
+    stall_seq: gate.stall_seq,
+    scheduled_seq: gate.scheduled_seq,
+  };
+}
+
+export function isRepeatedFindingGateMatchingDeliverable(
+  gate: RepeatedFindingRepairGateRecord | null | undefined,
+  openDeliverable: Pick<WorkerDeliverableRecord, "id" | "state" | "source_oid"> | null | undefined,
+): gate is RepeatedFindingRepairGateRecord {
+  if (!gate || !openDeliverable || !isFullHexOid(openDeliverable.source_oid)) return false;
+  if (openDeliverable.state !== "submitted" && openDeliverable.state !== "changes_requested") {
+    return false;
+  }
+  return gate.deliverable_id === openDeliverable.id && sameOid(gate.source_oid, openDeliverable.source_oid);
+}
+
+function findLegacyRepeatedFindingGate(
+  db: PolySwarmDB,
+  swarmId: string,
+  author: Pick<WorkerRecord, "id" | "name" | "role">,
+  openDeliverable: WorkerDeliverableRecord | null | undefined,
+): RepeatedFindingRepairGateRecord | null {
+  if (!openDeliverable || (openDeliverable.state !== "submitted" && openDeliverable.state !== "changes_requested")) {
+    return null;
+  }
+  if (!isFullHexOid(openDeliverable.source_oid)) return null;
+  const chainResetSeq = getRepeatedFindingChainResetSeq(db, swarmId);
+  const stallMessages = db.listBoardMessagesByFilter(swarmId, {
+    sender: "coordinator",
+    tags: ["stall"],
+    sinceSeq: chainResetSeq,
+  });
+  const escapedName = author.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const repeatedFindingRe = new RegExp(
+    `Finding ([A-Za-z][A-Za-z0-9._/-]{2,63}) was reported again for @${escapedName} after a different revision: #([0-9]+) ([a-f0-9]{40}|[a-f0-9]{64}) -> #([0-9]+) ([a-f0-9]{40}|[a-f0-9]{64})\\.`,
+    "i",
+  );
+  const candidate = [...stallMessages].reverse().find((message) => repeatedFindingRe.test(message.text));
+  if (!candidate) return null;
+  const match = repeatedFindingRe.exec(candidate.text);
+  if (!match) return null;
+  const findingId = match[1]!.toUpperCase();
+  const previousSeq = Number(match[2]);
+  const previousOid = match[3]!.toLowerCase();
+  const verdictSeqFromStall = Number(match[4]);
+  const stalledSha = match[5]!.toLowerCase();
+  if (!sameOid(stalledSha, openDeliverable.source_oid)) return null;
+
+  const cleared = db.getAppKv<RepeatedFindingGateClearedRecord>(
+    repeatedFindingGateClearedKey(swarmId, author.name),
+  );
+  if (cleared && candidate.seq <= cleared.cleared_up_to_seq) {
+    return null;
+  }
+
+  if (db.getSwarm(swarmId)?.status !== "active") return null;
+  const seat = db.getSeatLifecycle(author.id);
+  if (seat && (seat.seat_state === "retired" || seat.seat_state === "superseded")) {
+    return null;
+  }
+  const deliverables = db.listWorkerDeliverables(author.id);
+  if (
+    deliverables.some(
+      (d) =>
+        d.revision_no > openDeliverable.revision_no &&
+        (d.state === "merged" || d.state === "discarded"),
+    )
+  ) {
+    return null;
+  }
+  const switchedBackendSinceStall = db.listWorkerSwitchEdges(swarmId, 200).some((edge) => {
+    if (edge.from_node !== author.name || (edge.seq ?? 0) <= candidate.seq) return false;
+    if (!edge.meta_json) return false;
+    try {
+      const meta = JSON.parse(edge.meta_json) as { from_backend?: string; to_backend?: string };
+      return Boolean(meta.from_backend && meta.to_backend && meta.from_backend !== meta.to_backend);
+    } catch {
+      return false;
+    }
+  });
+  if (switchedBackendSinceStall) return null;
+
+  const reviews = db
+    .listDeliverableReviews(openDeliverable.id)
+    .filter((review) => hasEffectiveReviewEvidence(db, review) && sameOid(review.reviewed_oid, openDeliverable.source_oid));
+  const passedSinceStall = reviews.some(
+    (review) => review.board_seq != null && review.board_seq > candidate.seq && review.decision === "pass",
+  );
+  if (passedSinceStall) return null;
+  const latestFail = [...reviews]
+    .filter((review) => review.decision === "fail" && review.board_seq != null)
+    .sort((a, b) => (b.board_seq ?? 0) - (a.board_seq ?? 0) || b.created_at - a.created_at)[0];
+  const latestFailMsg =
+    latestFail?.board_seq != null ? db.getMessagesBySeqs(swarmId, [latestFail.board_seq])[0] : undefined;
+  const latestFailIds = latestFailMsg ? [...extractStableReviewFindingIds(latestFailMsg.text)] : null;
+  const legacyFindingIds =
+    latestFail?.board_seq != null && latestFail.board_seq > candidate.seq
+      ? (latestFailIds ?? [])
+      : (latestFailIds && latestFailIds.length > 0 ? latestFailIds : [findingId]);
+
+  return {
+    version: 1,
+    swarm_id: swarmId,
+    author_id: author.id,
+    author_name: author.name,
+    deliverable_id: openDeliverable.id,
+    source_oid: openDeliverable.source_oid.toLowerCase(),
+    review_epoch: openDeliverable.review_epoch,
+    verdict_seq: latestFail?.board_seq ?? verdictSeqFromStall,
+    verdict_review_id: latestFail?.id ?? null,
+    previous_oid: previousOid,
+    previous_seq: previousSeq,
+    finding_ids: legacyFindingIds,
+    stall_seq: candidate.seq,
+    status: "paused",
+    scheduled_seq: null,
+    scheduled_request_id: null,
+    scheduled_at: null,
+    consumed_at: null,
+    triggered_at: candidate.created_at,
+    updated_at: candidate.created_at,
+  };
+}
+
+export function getActiveRepeatedFindingGate(
+  db: PolySwarmDB,
+  swarmId: string,
+  author: Pick<WorkerRecord, "id" | "name" | "role">,
+  openDeliverable?: WorkerDeliverableRecord | null,
+): RepeatedFindingRepairGateRecord | null {
+  if (author.role !== "author" && author.role !== "worker") return null;
+  const open = openDeliverable !== undefined ? openDeliverable : db.getOpenDeliverable(author.id);
+  const stored = getRepeatedFindingRepairGate(db, swarmId, author.name);
+  if (stored) {
+    return isRepeatedFindingGateMatchingDeliverable(stored, open) ? stored : null;
+  }
+  return findLegacyRepeatedFindingGate(db, swarmId, author, open);
+}
+
+export function hasRepeatedFindingScheduledTriggerConsumed(
+  db: PolySwarmDB,
+  swarmId: string,
+  authorName: string,
+  gate: Pick<RepeatedFindingRepairGateRecord, "scheduled_seq" | "consumed_at">,
+): boolean {
+  if (gate.consumed_at != null) return true;
+  if (gate.scheduled_seq == null) return false;
+  return db.hasStartedWorkerTriggerTurn(swarmId, authorName, gate.scheduled_seq);
+}
+
+export function validateClaimedRepeatedFindingGateForPendingDispatch(
+  db: PolySwarmDB,
+  swarmId: string,
+  worker: Pick<WorkerRecord, "id" | "name" | "role">,
+  triggerSeq: number,
+  options?: { allowSameClaimRetry?: boolean },
+): { allowed: boolean; gate: RepeatedFindingRepairGateRecord | null } {
+  const gate = getActiveRepeatedFindingGate(db, swarmId, worker);
+  if (!gate) return { allowed: true, gate: null };
+  if (gate.status !== "scheduled" || gate.scheduled_seq !== triggerSeq) {
+    return { allowed: false, gate };
+  }
+  if (
+    !options?.allowSameClaimRetry &&
+    hasRepeatedFindingScheduledTriggerConsumed(db, swarmId, worker.name, gate)
+  ) {
+    return { allowed: false, gate };
+  }
+  return { allowed: true, gate };
+}
+
+export function consumeRepeatedFindingGateOnTurnStartInTx(
+  db: PolySwarmDB,
+  swarmId: string,
+  worker: Pick<WorkerRecord, "id" | "name" | "role">,
+  triggerSeq: number,
+  ownerInstanceId: string,
+  allowSameClaimRetry = false,
+): { allowed: boolean } {
+  const check = validateClaimedRepeatedFindingGateForPendingDispatch(db, swarmId, worker, triggerSeq, {
+    allowSameClaimRetry,
+  });
+  if (!check.allowed || !check.gate) return { allowed: check.allowed };
+  const pending = db.getPendingDispatch(swarmId, worker.name);
+  if (
+    !pending ||
+    pending.status !== "claimed" ||
+    pending.trigger_seq !== triggerSeq ||
+    pending.owner_instance_id !== ownerInstanceId
+  ) {
+    return { allowed: false };
+  }
+  if (check.gate.consumed_at == null) {
+    const now = Date.now();
+    setRepeatedFindingRepairGate(db, {
+      ...check.gate,
+      consumed_at: now,
+      updated_at: now,
+    });
+  }
+  return { allowed: true };
+}
+
+export function releaseScheduledRepeatedFindingGateBeforeStartInTx(
+  db: PolySwarmDB,
+  swarmId: string,
+  worker: Pick<WorkerRecord, "id" | "name" | "role">,
+  expectedTriggerSeq?: number,
+): boolean {
+  const gate = getActiveRepeatedFindingGate(db, swarmId, worker);
+  if (!gate || gate.status !== "scheduled") return false;
+  if (expectedTriggerSeq !== undefined && gate.scheduled_seq !== expectedTriggerSeq) {
+    return false;
+  }
+  if (hasRepeatedFindingScheduledTriggerConsumed(db, swarmId, worker.name, gate)) {
+    return false;
+  }
+  setRepeatedFindingRepairGate(db, {
+    ...gate,
+    status: "paused",
+    scheduled_seq: null,
+    scheduled_request_id: null,
+    scheduled_at: null,
+    consumed_at: null,
+    updated_at: Date.now(),
+  });
+  return true;
+}
+
+export function isTriggerBlockedByRepeatedFindingGate(
+  db: PolySwarmDB,
+  swarmId: string,
+  worker: Pick<WorkerRecord, "id" | "name" | "role">,
+  triggerSeq: number,
+  options?: { activeClaimInstanceId?: string },
+): boolean {
+  const gate = getActiveRepeatedFindingGate(db, swarmId, worker);
+  if (!gate) return false;
+  if (gate.status !== "scheduled" || gate.scheduled_seq !== triggerSeq) return true;
+  if (!hasRepeatedFindingScheduledTriggerConsumed(db, swarmId, worker.name, gate)) {
+    return false;
+  }
+  if (options?.activeClaimInstanceId) {
+    const pending = db.getPendingDispatch(swarmId, worker.name);
+    if (
+      pending &&
+      pending.status === "claimed" &&
+      pending.trigger_seq === triggerSeq &&
+      pending.owner_instance_id === options.activeClaimInstanceId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function validateRepairRecoveryAttempt(params: {
+  db: PolySwarmDB;
+  swarmId: string;
+  author: Pick<WorkerRecord, "id" | "name" | "role">;
+  sender: string;
+  tag: MessageTag;
+  suppressWake: boolean;
+  signals: ParsedMessageSignals;
+  repairInput: RepairRecoveryInput;
+  plainTextConflict?: string | null;
+  openDeliverable: WorkerDeliverableRecord | null;
+  gate: RepeatedFindingRepairGateRecord | null;
+}):
+  | { ok: true; gate: RepeatedFindingRepairGateRecord | null }
+  | { ok: false; reason: string; missing?: string[] } {
+  const {
+    db,
+    swarmId,
+    author,
+    sender,
+    tag,
+    suppressWake,
+    signals,
+    repairInput,
+    plainTextConflict,
+    openDeliverable,
+    gate,
+  } = params;
+
+  if (sender !== "coordinator" && sender !== "user") {
+    return { ok: false, reason: "repair_recovery_requires_coordinator_or_user" };
+  }
+  if (suppressWake || tag !== "brief") {
+    return { ok: false, reason: "repair_recovery_requires_waking_brief" };
+  }
+  if (repairInput.recipient !== undefined) {
+    const normalizedRecipient = repairInput.recipient.trim().toLowerCase().replace(/^@/, "");
+    if (!normalizedRecipient || normalizedRecipient !== author.name) {
+      return { ok: false, reason: "mismatched_recipient" };
+    }
+  }
+  if (
+    signals.hasAll ||
+    signals.channelMentions.length > 0 ||
+    !signals.mentions.includes(author.name) ||
+    signals.mentions.some((m) => m !== author.name && m !== "coordinator")
+  ) {
+    return { ok: false, reason: "ambiguous_target" };
+  }
+  if (plainTextConflict) {
+    return { ok: false, reason: plainTextConflict };
+  }
+
+  const missing: string[] = [];
+  const targetSha = typeof repairInput.target_sha === "string" ? repairInput.target_sha.trim() : "";
+  if (!isFullHexOid(targetSha)) missing.push("target_sha");
+  const verdictSeq = repairInput.verdict_seq;
+  if (typeof verdictSeq !== "number" || !Number.isInteger(verdictSeq) || verdictSeq <= 0) {
+    missing.push("verdict_seq");
+  }
+  const rawFinding = typeof repairInput.finding_id === "string" ? repairInput.finding_id.trim() : "";
+  if (!STABLE_FINDING_ID_RE.test(rawFinding)) missing.push("finding_id");
+  const violatedRule = typeof repairInput.violated_rule === "string" ? repairInput.violated_rule.trim() : "";
+  if (!violatedRule) missing.push("violated_rule");
+  const blockedCounterexample =
+    typeof repairInput.blocked_counterexample === "string" ? repairInput.blocked_counterexample.trim() : "";
+  if (!blockedCounterexample) missing.push("blocked_counterexample");
+  const preservedPositiveCase =
+    typeof repairInput.preserved_positive_case === "string" ? repairInput.preserved_positive_case.trim() : "";
+  if (!preservedPositiveCase) missing.push("preserved_positive_case");
+  const reverification = typeof repairInput.reverification === "string" ? repairInput.reverification.trim() : "";
+  if (!reverification) missing.push("reverification");
+
+  if (missing.length > 0) {
+    return { ok: false, reason: "incomplete_repair_recovery", missing };
+  }
+
+  if (
+    !openDeliverable ||
+    openDeliverable.state === "draft" ||
+    openDeliverable.state === "approved" ||
+    !isFullHexOid(openDeliverable.source_oid)
+  ) {
+    return { ok: false, reason: "expired_or_mismatched_sha" };
+  }
+  if (!sameOid(targetSha, openDeliverable.source_oid)) {
+    return { ok: false, reason: "expired_or_mismatched_sha" };
+  }
+
+  const normalizedFinding = rawFinding.toUpperCase();
+  if (gate) {
+    if (gate.status === "scheduled") {
+      return { ok: false, reason: "already_scheduled_for_verdict" };
+    }
+    if (verdictSeq !== gate.verdict_seq) {
+      return { ok: false, reason: "expired_or_mismatched_verdict" };
+    }
+    if (!gate.finding_ids.includes(normalizedFinding)) {
+      return { ok: false, reason: "mismatched_finding_id" };
+    }
+    const gateVerdictMsg = db.getMessagesBySeqs(swarmId, [gate.verdict_seq])[0];
+    if (gateVerdictMsg && !extractStableReviewFindingIds(gateVerdictMsg.text).has(normalizedFinding)) {
+      return { ok: false, reason: "mismatched_finding_id" };
+    }
+    return { ok: true, gate };
+  }
+
+  if (openDeliverable.state !== "changes_requested") {
+    return { ok: false, reason: "expired_or_mismatched_verdict" };
+  }
+  const appliedFails = db
+    .listDeliverableReviews(openDeliverable.id)
+    .filter(
+      (r) =>
+        r.decision === "fail" &&
+        r.review_epoch === openDeliverable.review_epoch &&
+        sameOid(r.reviewed_oid, openDeliverable.source_oid) &&
+        r.board_seq != null &&
+        hasEffectiveReviewEvidence(db, r),
+    )
+    .sort((a, b) => (b.board_seq ?? 0) - (a.board_seq ?? 0) || b.created_at - a.created_at);
+  const latestFail = appliedFails[0];
+  if (!latestFail || latestFail.board_seq !== verdictSeq) {
+    return { ok: false, reason: "expired_or_mismatched_verdict" };
+  }
+  const verdictMsg: BoardMessage | undefined =
+    latestFail.board_seq != null ? db.getMessagesBySeqs(swarmId, [latestFail.board_seq])[0] : undefined;
+  const verdictFindings = verdictMsg ? extractStableReviewFindingIds(verdictMsg.text) : new Set<string>();
+  if (verdictFindings.size > 0 && !verdictFindings.has(normalizedFinding)) {
+    return { ok: false, reason: "mismatched_finding_id" };
+  }
+  return { ok: true, gate: null };
+}
+
 function recordPendingTargetReviewBlockInTx(
   host: ReviewSchedulingHost,
   params: {
@@ -204,7 +716,7 @@ function recordPendingTargetReviewBlockInTx(
 ): void {
   const { swarmId, author, open, pendingTarget, fallbackReviewerName, reason, now } = params;
   if (
-    !host.isReviewedChangeTask?.(swarmId) ||
+    !isIsolatedWriteSeat(author) ||
     !open ||
     open.state === "draft" ||
     !isFullHexOid(open.source_oid) ||
@@ -580,36 +1092,7 @@ export function buildVerifierReviewProtocol(options?: {
 
 /** Extract only explicit top-level finding declarations, never IDs copied from quoted or code examples. */
 export function extractStableReviewFindingIds(text: string): Set<string> {
-  const ids = new Set<string>();
-  let fenced = false;
-  let fenceMarker = "";
-  let fenceLength = 0;
-  for (const line of text.split(/\r?\n/)) {
-    const fenceOpen = /^\s*(`{3,}|~{3,})(?:[^`~].*)?$/.exec(line);
-    if (!fenced && fenceOpen) {
-      fenced = true;
-      fenceMarker = fenceOpen[1]![0]!;
-      fenceLength = fenceOpen[1]!.length;
-      continue;
-    }
-    if (fenced) {
-      const fenceClose = /^\s*(`+|~+)\s*$/.exec(line);
-      if (
-        fenceClose &&
-        fenceClose[1]![0] === fenceMarker &&
-        fenceClose[1]!.length >= fenceLength
-      ) {
-        fenced = false;
-        fenceMarker = "";
-        fenceLength = 0;
-      }
-      continue;
-    }
-    if (line.startsWith(">") || line.trim() !== line) continue;
-    const match = /^Finding-ID:\s*([A-Za-z][A-Za-z0-9._/-]{2,63})\s*$/i.exec(line);
-    if (match) ids.add(match[1]!.toUpperCase());
-  }
-  return ids;
+  return extractTopLevelFindingIds(text);
 }
 
 export function isIsolatedWriteSeat(worker: Pick<WorkerRecord, "workspace_mode">): boolean {

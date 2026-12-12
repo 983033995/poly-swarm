@@ -33,6 +33,7 @@ function main() {
   fs.mkdirSync(TARGET_DIR, { recursive: true });
   copyRecursive(PLUGIN_SRC, TARGET_DIR);
 
+  fs.copyFileSync(path.join(ROOT, "scripts", "worker-source.mjs"), path.join(TARGET_DIR, "scripts", "worker-source.mjs"));
   const hookWrapper = path.join(TARGET_DIR, "scripts", "post-invocation-hook.sh");
   if (fs.existsSync(hookWrapper)) {
     fs.chmodSync(hookWrapper, 0o755);

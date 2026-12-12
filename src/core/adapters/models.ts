@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { BackendId, BackendModelOption } from "../../shared/types.js";
-import { buildAugmentedPath, type BackendOverrideConfig } from "../config.js";
+import type { BackendOverrideConfig } from "../config.js";
+
+import { workerProcessEnv } from "./base.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -87,6 +89,8 @@ function stripAnsi(str: string): string {
   return str.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
 }
 
+export const MODEL_CATALOG_TIMEOUT_MS = 5_000;
+
 export async function runCliListCmd(
   binaryPath: string,
   args: string[],
@@ -95,9 +99,10 @@ export async function runCliListCmd(
 ): Promise<string | null> {
   try {
     const { stdout, stderr } = await execFileAsync(binaryPath, args, {
-      timeout: timeoutMs,
+      timeout: Math.min(timeoutMs, MODEL_CATALOG_TIMEOUT_MS),
+      killSignal: "SIGKILL",
       maxBuffer: 2 * 1024 * 1024,
-      env: { ...process.env, PATH: buildAugmentedPath(), ...opts?.env },
+      env: workerProcessEnv(opts?.env),
     });
     return stripAnsi(opts?.stdoutOnly ? stdout : `${stdout || ""}\n${stderr || ""}`);
   } catch {

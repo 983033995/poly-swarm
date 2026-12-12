@@ -432,10 +432,10 @@ describe("personal team task", () => {
     const stages = {
       assigned: 1, implementing: 1, reviewing: 1, revising: 1, needs_attention: 1, reviewed: 1, merged: 1,
     } satisfies Record<TeamTaskStage, 1>;
-    const actors = { author: 1, reviewer: 1, user: 1 } satisfies Record<Exclude<TeamTaskNextActor, null>, 1>;
+    const actors = { author: 1, reviewer: 1, coordinator: 1, user: 1 } satisfies Record<Exclude<TeamTaskNextActor, null>, 1>;
     const reasons = {
       preparing: 1, preparation_failed: 1, preparation_interrupted: 1, write_outcome_unknown: 1,
-      review_retry_limit: 1, repeated_finding: 1, review_blocked: 1, same_sha_rereview_blocked: 1, seat_unavailable: 1,
+      review_retry_limit: 1, repeated_finding: 1, task_evidence_missing: 1, review_blocked: 1, same_sha_rereview_blocked: 1, seat_unavailable: 1,
       git_unverified: 1, dirty_worktree: 1, wrong_branch: 1, stale_submission: 1, no_submitted_commit: 1,
       review_queued: 1, review_running: 1, review_passed: 1, changes_requested: 1, author_running: 1,
       author_queued: 1, review_not_scheduled: 1, author_retry_required: 1, closed_without_delivery: 1,
@@ -776,7 +776,8 @@ describe("Poly Swarm UI view models", () => {
         account_available: true, cooldown_until: null,
       });
       const a = company("a".repeat(24), "主号公司", "model-a");
-      const b = company("b".repeat(24), "副号公司", "model-b");
+      const cooldownUntil = Date.now() + 60_000;
+      const b = { ...company("b".repeat(24), "副号公司", "model-b"), cooldown_until: cooldownUntil };
       const reg = (id: string, name: string, backend: RegisteredCompanyView["backend"], default_model: string | null): RegisteredCompanyView => ({
         id, backend, name, account_id: null, account_email: null, account_label: null,
         profile_hint: null, has_profile_dir: false, has_env_file: false,
@@ -787,7 +788,7 @@ describe("Poly Swarm UI view models", () => {
       const codexCo = reg("codex-co1", "Codex Co", "codex", "gpt-6.2");
       const snap = makeSnapshot({
         agy_companies: [a, b],
-        companies: [reg(a.id, a.name, "agy", a.default_model), reg(b.id, b.name, "agy", b.default_model), regularAgy, codexCo],
+        companies: [reg(a.id, a.name, "agy", a.default_model), { ...reg(b.id, b.name, "agy", b.default_model), cooldown_until: cooldownUntil }, regularAgy, codexCo],
         agy_company_usage: [{ ...makeWorker({ name: "fixture" }).usage, key: b.id, turns: 3, total_tokens: 456 }],
       });
       const viewState = {
@@ -807,6 +808,7 @@ describe("Poly Swarm UI view models", () => {
       assert.ok(html.includes(`data-action="select-agy-company" data-company="${a.id}" aria-pressed="false"`));
       assert.ok(html.includes(`data-action="select-agy-company" data-company="${b.id}" aria-pressed="true"`));
       assert.ok(html.includes(`class="company-registry-card is-selected" data-company-id="${b.id}"`));
+      assert.ok(html.includes(`data-action="clear-company-cooldown" data-company="${b.id}"`));
       assert.equal(html.includes(`data-action="select-agy-company" data-company="${regularAgy.id}"`), false, "ordinary AGY company must not get account details button");
       assert.equal(html.includes(`data-action="select-agy-company" data-company="${codexCo.id}"`), false);
       assert.ok(html.includes(`data-action="edit-company" data-company="${regularAgy.id}"`));
@@ -2026,6 +2028,26 @@ describe("Poly Swarm UI view models", () => {
     assert.ok(html.includes("已退回"));
     assert.ok(html.includes("调研中"));
     assert.equal(html.includes("待验收"), false, "the generic acceptance badge must be gone");
+  });
+
+  it("shows a waiting writer's dirty, unsubmitted draft as a distinct lifecycle badge", () => {
+    const worker = makeWorker({ name: "author-unsubmitted", state: "waiting", deliverable_state: "draft" });
+    const snap = makeSnapshot({
+      workers: [worker],
+      deliverables: {
+        [worker.name]: {
+          worker_name: worker.name, branch: "sw/main", target_branch: "main", head_sha: "abc1234",
+          dirty: true, dirty_files: ["src/a.ts"], latest_review: null, reviewed_sha: null,
+          needs_independent_reviewer: false, sha_matches: true, stale: false, lifecycle_state: "draft",
+        },
+      },
+    });
+    assert.deepEqual(workerLifecycleBadge(worker, snap), { key: "unsubmitted_draft", count: null });
+    const html = renderCompanyOverview(snap, {
+      filter: "all", officeExpanded: false, showOffice: false, animated: false,
+      selectedName: null, studioPeekWorker: null, readOnly: false,
+    });
+    assert.ok(html.includes("未提交草稿"));
   });
 
   it("switches finished swarms to read-only review tabs and keeps killed early seats visible", () => {
@@ -5814,6 +5836,7 @@ describe("Poly Swarm UI view models", () => {
       flushMicrotasks: () => Promise<void>;
       getMarkup: () => string;
     }) => Promise<void>,
+    injectedMcpApp?: Parameters<typeof bootInlineUiForTest>[0],
   ): Promise<void> {
     const g = globalThis as Record<string, unknown>;
     const saved = {
@@ -5872,7 +5895,7 @@ describe("Poly Swarm UI view models", () => {
     const docListeners = new Map<string, Set<() => void>>();
 
     const mockWindow: Record<string, unknown> = {
-      location: { origin: "http://127.0.0.1:4100", search },
+      location: { origin: injectedMcpApp ? "null" : "http://127.0.0.1:4100", search },
       frameElement: null,
       setInterval: () => nextIntervalId++,
       clearInterval: () => {},
@@ -5886,6 +5909,7 @@ describe("Poly Swarm UI view models", () => {
       documentElement: {
         dataset: {} as Record<string, string>,
         lang: "",
+        style: { setProperty: () => {}, removeProperty: () => {} },
         classList: { toggle: () => {} },
         toggleAttribute: () => {},
       },
@@ -5927,7 +5951,7 @@ describe("Poly Swarm UI view models", () => {
         };
       };
 
-      await bootInlineUiForTest();
+      await bootInlineUiForTest(injectedMcpApp);
       await flushMicrotasks();
 
       const clickAction = (action: string, worker?: string) => {
@@ -5972,6 +5996,61 @@ describe("Poly Swarm UI view models", () => {
       g.HTMLInputElement = saved.HTMLInputElement;
     }
   }
+
+  it("opens the WorkBuddy panel directly from the inline card and approval badge", async () => {
+    const swarmId = "sw-7f6f49cd";
+    const author = makeWorker({ name: "author" });
+    const reviewer = makeWorker({ name: "reviewer", role: "verifier", review_of: "author", pending_approval_count: 1 });
+    const snap = makeSnapshot({
+      swarm: { ...makeSnapshot().swarm!, id: swarmId },
+      workers: [author, reviewer],
+      ui_focus: {
+        swarm_id: swarmId, worker_name: null, tab: "detail", seq: 1,
+        updated_at: Date.now(), workbench_alive: false,
+      },
+    });
+    const calls: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
+    const mcpApp: {
+      ontoolinput?: (params: { arguments?: Record<string, unknown> }) => void;
+      ontoolresult?: (result: { structuredContent?: Record<string, unknown> }) => void;
+      ontoolcancelled?: () => void;
+      onhostcontextchanged?: (ctx: Record<string, unknown>) => void;
+      onteardown?: () => Promise<Record<string, unknown>>;
+      connect: () => Promise<void>;
+      getHostContext: () => Record<string, unknown>;
+      getHostCapabilities: () => Record<string, unknown>;
+      getHostVersion: () => { name: string; version: string };
+      callServerTool: (req: { name: string; arguments?: Record<string, unknown> }) => Promise<{ structuredContent: unknown }>;
+    } = {
+      connect: async () => {},
+      getHostContext: () => ({ workbuddy: true, containerDimensions: { maxHeight: 180 } }),
+      getHostCapabilities: () => ({}),
+      getHostVersion: () => ({ name: "WorkBuddy", version: "1" }),
+      callServerTool: async (request) => {
+        calls.push(request);
+        assert.equal(request.name, "poly_swarm_open");
+        return { structuredContent: { ui_focus: { ...snap.ui_focus, worker_name: request.arguments?.worker_name ?? null, seq: calls.length + 1, workbench_alive: true } } };
+      },
+    };
+
+    await withInlineTestHarness("", async () => ({ ok: true, body: {} }), async (ctx) => {
+      mcpApp.ontoolresult?.({ structuredContent: snap as unknown as Record<string, unknown> });
+      assert.match(ctx.getMarkup(), /data-action="open-workbuddy-sidebar"/);
+      ctx.clickAction("open-workbuddy-sidebar");
+      await ctx.flushMicrotasks();
+      assert.deepEqual(calls[0], {
+        name: "poly_swarm_open",
+        arguments: { swarm_id: swarmId, worker_name: "author", tab: "detail", auto_select: false },
+      });
+
+      ctx.clickAction("approval-focus", "reviewer");
+      await ctx.flushMicrotasks();
+      assert.deepEqual(calls[1], {
+        name: "poly_swarm_open",
+        arguments: { swarm_id: swarmId, worker_name: "reviewer", tab: "detail", auto_select: false },
+      });
+    }, mcpApp as unknown as Parameters<typeof bootInlineUiForTest>[0]);
+  });
 
   it("coalesces in-flight retry loadDetail across 6 collapse/re-expand cycles, applies valid response to 620, and stops polling", async () => {
     const mkEv = (id: number, turnId = "turn-coalesce"): WorkerEvent => ({
@@ -7283,6 +7362,135 @@ describe("Poly Swarm UI view models", () => {
     assert.ok(html.includes("已合入") || html.includes("Merged"));
   });
 
+  it("shows a safe, current-turn blocked draft receipt without offering a retry", () => {
+    const turn = {
+      id: "turn-current",
+      swarm_id: "sw-test",
+      worker_name: "analyst",
+      backend: "codex",
+      model: null,
+      mode: "write",
+      trigger_seq: 12,
+      prompt_preview: "",
+      status: "completed",
+      error_kind: "permission_denied",
+      error_message: "EPERM: operation not permitted, open '/Users/private/project/.git/index.lock'",
+      output_text: null,
+      structured_json: null,
+      session_id_used: null,
+      session_id_returned: null,
+      duration_ms: 10,
+      tool_calls_count: 2,
+      started_at: 1_700_000_000_000,
+      ended_at: 1_700_000_000_010,
+    } satisfies TurnRecord;
+    const worker = makeWorker({ name: "analyst", state: "error", latest_turn: turn, last_error: turn.error_message });
+    const blocked = { ...boardMessage(13, "blocked", worker.name), turn_id: turn.id, text: "[blocked] commit failed at /Users/private/project/.git/index.lock token=secret-123" };
+    const oldReview = { ...boardMessage(8, "review_fail", "reviewer"), text: "[review_fail] old revision finding" };
+    const oldReviewer = makeWorker({
+      name: "reviewer",
+      role: "verifier",
+      review_of: worker.name,
+      state: "waiting",
+      latest_turn: { ...turn, id: "turn-old-review", worker_name: "reviewer", trigger_seq: 7, error_kind: "none", error_message: null, started_at: 1_000, ended_at: 1_005 },
+    });
+    const snap = makeSnapshot({
+      workers: [worker, oldReviewer],
+      board_tail: [oldReview, blocked],
+      deliverables: {
+        analyst: {
+          worker_name: worker.name,
+          branch: "poly-swarm/sw-test/analyst",
+          target_branch: "main",
+          head_sha: "a".repeat(40),
+          head_oid: "a".repeat(40),
+          dirty: true,
+          dirty_verified: true,
+          dirty_files: ["src/fix.ts", "/Users/private/project/.git/index.lock", "../outside.txt"],
+          latest_review: oldReview,
+          reviewed_sha: "b".repeat(40),
+          needs_independent_reviewer: true,
+          sha_matches: false,
+          stale: false,
+          deliverable_id: "draft-1",
+          lifecycle_state: "draft",
+        },
+      },
+    });
+
+    const html = renderDeliverablesPanel(snap, false);
+    assert.match(html, /交付仍是草稿/);
+    assert.match(html, /src\/fix\.ts/);
+    assert.match(html, /报告显示 Git 无法写入 index\.lock/);
+    assert.match(html, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
+    assert.match(html, /下一步负责人：协调者.*export-draft\.mjs.*新 SHA/);
+    assert.match(html, /不会因这次拒绝自动重试/);
+    assert.doesNotMatch(html, /old revision finding|审校未通过 FAIL|review_fail/);
+    assert.doesNotMatch(html, /待独立只读审校 PENDING|Strict readonly review PENDING|交付提交 SHA[^<]*a{7}/);
+    assert.doesNotMatch(html, /Users\/private|outside\.txt|secret-123|data-action="review-candidates"/);
+
+    const historicalInFlightReviewer = makeWorker({
+      ...oldReviewer,
+      state: "working",
+      latest_turn: { ...oldReviewer.latest_turn!, id: "turn-review-old-running", status: "running", ended_at: null },
+    });
+    const historicalReviewHtml = renderDeliverablesPanel({ ...snap, workers: [worker, historicalInFlightReviewer] }, false);
+    assert.match(historicalReviewHtml, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
+
+    const currentInFlightReviewer = makeWorker({
+      ...oldReviewer,
+      state: "working",
+      latest_turn: {
+        ...oldReviewer.latest_turn!,
+        id: "turn-review-current",
+        trigger_seq: blocked.seq + 1,
+        status: "running",
+        started_at: blocked.created_at + 1,
+        ended_at: null,
+      },
+    });
+    const reviewInFlightHtml = renderDeliverablesPanel({ ...snap, workers: [worker, currentInFlightReviewer] }, false);
+    assert.doesNotMatch(reviewInFlightHtml, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
+
+    const historicalPendingReviewer = makeWorker({ ...oldReviewer, pending_dispatch_seq: blocked.seq - 1 });
+    const historicalPendingHtml = renderDeliverablesPanel({ ...snap, workers: [worker, historicalPendingReviewer] }, false);
+    assert.match(historicalPendingHtml, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
+
+    const currentPendingReviewer = makeWorker({ ...oldReviewer, pending_dispatch_seq: blocked.seq + 1 });
+    const currentPendingHtml = renderDeliverablesPanel({ ...snap, workers: [worker, currentPendingReviewer] }, false);
+    assert.doesNotMatch(currentPendingHtml, /这份草稿未生成提交 SHA，因此尚未触发正式审校/);
+  });
+
+  it("does not project an old blocked message onto a newer author turn", () => {
+    const turn = {
+      id: "turn-new",
+      swarm_id: "sw-test",
+      worker_name: "analyst",
+      backend: "codex",
+      model: null,
+      mode: "write",
+      trigger_seq: 20,
+      prompt_preview: "",
+      status: "completed",
+      error_kind: "none",
+      error_message: null,
+      output_text: null,
+      structured_json: null,
+      session_id_used: null,
+      session_id_returned: null,
+      duration_ms: 10,
+      tool_calls_count: 1,
+      started_at: 1_700_000_000_000,
+      ended_at: 1_700_000_000_010,
+    } satisfies TurnRecord;
+    const worker = makeWorker({ name: "analyst", state: "waiting", latest_turn: turn });
+    const oldBlock = { ...boardMessage(10, "blocked", worker.name), turn_id: "turn-old", text: "[blocked] old failure" };
+    const snap = makeSnapshot({ workers: [worker], board_tail: [oldBlock] });
+
+    const html = renderDeliverablesPanel(snap, false);
+    assert.doesNotMatch(html, /交付仍是草稿|old failure|该席位报告阻塞/);
+  });
+
   it("renders v0.6 3-station Team Flow canvas, 2-pill campus dock, host-aware council badges, and advanced rules modal", () => {
     const prior = getPreferences();
     try {
@@ -7688,6 +7896,102 @@ describe("Poly Swarm UI view models", () => {
         isDirty: () => false,
       }, false);
       assert.equal(closedRules, "");
+    } finally {
+      hydratePreferences(prior);
+    }
+  });
+
+  it("renders repeat-repair gate status and single-wake recovery form in deliverables and worker detail without leaking HTML", () => {
+    const prior = getPreferences();
+    try {
+      hydratePreferences({ ...prior, language: "zh-CN" });
+      const sha = "a".repeat(40);
+      const prevSha = "b".repeat(40);
+      const pausedWorker = makeWorker({
+        id: "w-dev",
+        name: "dev",
+        role: "author",
+        capability: "author",
+        backend: "codex",
+        model: "gpt-6.2-sol",
+        state: "waiting",
+        seat_state: "active",
+        repeat_repair_gate: {
+          status: "paused",
+          source_oid: sha,
+          verdict_seq: 42,
+          finding_ids: ["RULE-<XSS>-01"],
+          previous_oid: prevSha,
+          previous_seq: 21,
+          stall_seq: 43,
+          scheduled_seq: null,
+        },
+      });
+      const pausedSnap = makeSnapshot({
+        workers: [pausedWorker],
+        deliverables: {
+          dev: {
+            worker_name: "dev",
+            revision_no: 2,
+            head_sha: sha,
+            dirty: false,
+            dirty_files: [],
+            reviewed_sha: sha,
+            needs_independent_reviewer: false,
+            sha_matches: true,
+            stale: false,
+            branch: "poly-swarm/sw/dev",
+            target_branch: "main",
+            worktree_exists: true,
+            latest_review: {
+              swarm_id: "sw-1",
+              seq: 42,
+              sender: "rev",
+              channel: "main",
+              tag: "review_fail",
+              text: "Finding-ID: RULE-<XSS>-01",
+              mentions_json: "[]",
+              refs_json: "[]",
+              turn_id: null,
+              suppress_wake: 0,
+              created_at: 1000,
+            },
+            merged_count: 0,
+            lifecycle_state: "changes_requested",
+          },
+        },
+      });
+      const delivHtml = renderDeliverablesPanel(pausedSnap, false);
+      assert.ok(delivHtml.includes('data-repair-form'));
+      assert.ok(delivHtml.includes(`data-target-sha="${sha}"`));
+      assert.ok(delivHtml.includes('data-verdict-seq="42"'));
+      assert.ok(delivHtml.includes('data-action="submit-repair-recovery"'));
+      assert.ok(delivHtml.includes('data-action="open-switch"'));
+      assert.equal(delivHtml.includes("<XSS>"), false);
+      assert.ok(delivHtml.includes("RULE-&lt;XSS&gt;-01"));
+
+      const readOnlyDelivHtml = renderDeliverablesPanel(pausedSnap, true);
+      assert.equal(readOnlyDelivHtml.includes('data-action="submit-repair-recovery"'), false);
+
+      const detailHtml = renderEmployeeDetail(makeDetailState(), pausedWorker, pausedSnap);
+      assert.ok(detailHtml.includes('data-repair-form'));
+      assert.ok(detailHtml.includes('data-action="submit-repair-recovery"'));
+
+      const scheduledWorker: WorkerSummary = {
+        ...pausedWorker,
+        repeat_repair_gate: {
+          ...pausedWorker.repeat_repair_gate!,
+          status: "scheduled",
+          scheduled_seq: 55,
+        },
+      };
+      const scheduledHtml = renderDeliverablesPanel(makeSnapshot({
+        ...pausedSnap,
+        workers: [scheduledWorker],
+      }), false);
+      assert.ok(scheduledHtml.includes("is-scheduled"));
+      assert.ok(scheduledHtml.includes("#55"));
+      assert.equal(scheduledHtml.includes('data-action="submit-repair-recovery"'), false);
     } finally {
       hydratePreferences(prior);
     }

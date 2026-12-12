@@ -582,11 +582,16 @@ describe("Lifecycle engine: review_of wake, finish/GC, merge ledger, diff replay
       if (!server.listening) await once(server, "listening");
       const address = server.address();
       assert.ok(address && typeof address === "object");
-      const base = `http://127.0.0.1:${address.port}/api/worker-action`;
+      const origin = `http://127.0.0.1:${address.port}`;
+      const base = `${origin}/api/worker-action`;
       const post = async (body: Record<string, unknown>) => {
         const response = await fetch(base, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            Origin: origin,
+            "X-Poly-Swarm-Action-Token": engine.getUiActionToken(),
+          },
           body: JSON.stringify(body),
         });
         return { status: response.status, json: (await response.json()) as Record<string, unknown> };

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { WORKER_INPUTS } from "./worker_inputs.js";
 
 const compactId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/);
 const staffId = z.string().trim().min(1).max(128);
@@ -24,6 +25,7 @@ const reviewSchema = z.strictObject({
   staff_id: staffId,
   scope: z.string().trim().min(1).max(240).optional(),
   required: z.boolean(),
+  inputs: WORKER_INPUTS.optional(),
 }).superRefine((review, ctx) => {
   if (review.required && !review.scope) {
     ctx.addIssue({ code: "custom", path: ["scope"], message: "A required review needs an explicit scope." });
@@ -38,6 +40,7 @@ const taskSchema = z.strictObject({
   depends_on: z.array(compactId).max(5),
   author_staff_id: staffId,
   reviews: z.array(reviewSchema).min(1).max(4),
+  inputs: WORKER_INPUTS.optional(),
 }).superRefine((task, ctx) => {
   if (new Set(task.paths).size !== task.paths.length) {
     ctx.addIssue({ code: "custom", path: ["paths"], message: "Write paths must be unique within a task." });

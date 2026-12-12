@@ -2,11 +2,12 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import { createInterface } from "node:readline";
 import type { BackendModelOption } from "../../shared/types.js";
-import { buildAugmentedPath, type BackendOverrideConfig } from "../config.js";
+import type { BackendOverrideConfig } from "../config.js";
 import {
   BaseCliAdapter,
   findBinaryInPath,
   readBackendEnvFiles,
+  workerProcessEnv,
   safeJsonParse,
   type AdapterCapabilities,
   type AdapterRunInput,
@@ -14,11 +15,10 @@ import {
   type StreamTurnTracker,
 } from "./base.js";
 import { handleCodexStyleJsonLine } from "./codex_stream.js";
-import { resolveWorktreeGitCommonDir } from "./git_worktree.js";
 import { mergeModelOptions } from "./models.js";
 
 function queryCodexModels(binaryPath: string, override?: BackendOverrideConfig): Promise<BackendModelOption[]> {
-  const env = { ...process.env, PATH: buildAugmentedPath(), ...override?.env, ...readBackendEnvFiles(override?.envFiles) };
+  const env = workerProcessEnv({ ...override?.env, ...readBackendEnvFiles(override?.envFiles) });
   return new Promise((resolve, reject) => {
     const child = spawn(binaryPath, ["app-server"], { cwd: os.homedir(), env, stdio: ["pipe", "pipe", "ignore"] });
     const lines = createInterface({ input: child.stdout });
@@ -106,7 +106,6 @@ export class CodexAdapter extends BaseCliAdapter {
         input.sessionId,
         "--json",
         "--skip-git-repo-check",
-        "--trust",
         "-c",
         `sandbox_mode="${sandboxMode}"`,
         "-c",
@@ -124,18 +123,11 @@ export class CodexAdapter extends BaseCliAdapter {
       "-C",
       input.cwd,
       "--skip-git-repo-check",
-      "--trust",
       "--sandbox",
       sandboxMode,
       "-c",
       'approval_policy="never"',
     ];
-    if (input.mode === "write") {
-      const gitCommonDir = resolveWorktreeGitCommonDir(input.cwd);
-      if (gitCommonDir) {
-        args.push("--add-dir", gitCommonDir);
-      }
-    }
     if (model) args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
     args.push("-");

@@ -80,9 +80,10 @@ function turn(overrides: Partial<TurnRecord> = {}): TurnRecord {
 }
 
 describe("requiresExplicitRecoveryRetry", () => {
-  it("requires an explicit brief for the latest quota/auth failure on the same backend and account", () => {
+  it("requires an explicit brief for the latest quota, auth or missing-evidence failure on the same backend and account", () => {
     assert.equal(requiresExplicitRecoveryRetry(worker(), turn()), true);
     assert.equal(requiresExplicitRecoveryRetry(worker(), turn({ error_kind: "auth_error" })), true);
+    assert.equal(requiresExplicitRecoveryRetry(worker(), turn({ error_kind: "evidence_missing" })), true);
   });
 
   it("does not carry an old failure across a backend or confirmed account change", () => {

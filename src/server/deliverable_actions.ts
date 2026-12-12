@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import type { PolySwarmEngine } from "../core/engine.js";
-import { getBusinessRun, listBusinessSeats, startBusinessRun, reassignBusinessStep, returnBusinessStep } from "../core/business_workflow.js";
+import { getBusinessRun, listBusinessSeats, startBusinessRun, reassignBusinessStep, returnBusinessStep, prepareBusinessStepInputs } from "../core/business_workflow.js";
+import { WORKER_INPUTS } from "../core/worker_inputs.js";
 import { deliverableTaskDraftKey, readTeamWorkflowPreset, saveTeamWorkflowPreset, seedDeliverableTaskDraft, TEAM_WORKFLOW_PRESET_IDS, type SavedDeliverableTaskDraft, type TeamWorkflowPresetId } from "../core/deliverable_defaults.js";
 import { createBuiltinWorkflowDraft, DELIVERABLE_STAFF_ID_PATTERN, instantiateProjectTemplate, parseDeliverableDraft, toProjectWorkflowTemplate, validateDeliverableWorkflowConfig } from "../shared/deliverable_workflows.js";
 import { TeamActionError } from "./team_actions.js";
@@ -18,6 +19,7 @@ export const DELIVERABLE_REQUEST = z.object({
   name: z.string().trim().min(1).max(80).optional(),
   template_id: z.string().uuid().optional(),
   request_id: z.string().trim().min(1).max(120).optional(),
+  step_inputs: z.record(z.string().trim().min(1).max(80), WORKER_INPUTS).optional(),
   run_id: z.string().trim().min(1).optional(),
   run_revision: z.number().int().nonnegative().optional(),
   step_id: z.string().trim().min(1).max(80).optional(),
@@ -86,6 +88,7 @@ export function teamWorkflowDefaultAction(engine: PolySwarmEngine, req: TeamWork
 }
 
 export async function deliverableAction(engine: PolySwarmEngine, req: Request) {
+  if (req.step_inputs && req.op !== "start") throw new TeamActionError(400, "Private step inputs apply to one run at start, not to templates or a different assignee.");
   const db = engine.db;
   const swarm = db.getSwarm(req.swarm_id);
   if (!swarm) throw new TeamActionError(404, "Task not found");
@@ -166,7 +169,9 @@ export async function deliverableAction(engine: PolySwarmEngine, req: Request) {
       if (!req.request_id) throw new TeamActionError(400, "request_id is required to start");
       const blockers = validateDeliverableWorkflowConfig(draft);
       if (blockers.length) throw new TeamActionError(400, blockers.join(" "));
-      startedRunId = startBusinessRun(engine, swarm.id, draft, req.request_id, revision).id;
+      if (req.step_inputs && req.expected_revision !== revision) throw new TeamActionError(409, "Draft changed; reload before attaching private evidence.");
+      const stepInputs = await prepareBusinessStepInputs(swarm.repo_root, draft, req.step_inputs);
+      startedRunId = startBusinessRun(engine, swarm.id, draft, req.request_id, revision, stepInputs).id;
     } else {
       if (!req.run_id || !req.step_id || req.run_revision === undefined) throw new TeamActionError(400, "Run, step and run revision are required");
       const run = getBusinessRun(engine, swarm.id);

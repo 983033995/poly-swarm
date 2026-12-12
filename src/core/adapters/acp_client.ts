@@ -1,7 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import path from "node:path";
-import { buildAugmentedPath } from "../config.js";
 import type { ApprovalOptionItem, ApprovalOptionKind } from "../../shared/types.js";
 import {
   accumulateUsage,
@@ -10,6 +9,7 @@ import {
 import {
   buildEstimatedUsage,
   classifyError,
+  workerProcessEnv,
   createTurnTracker,
   extractTextContent,
   strVal,
@@ -298,11 +298,7 @@ export async function runAcpTurn(params: RunAcpTurnParams): Promise<AdapterRunRe
 
   const child = spawn(params.command, params.args, {
     cwd: params.cwd,
-    env: {
-      ...process.env,
-      PATH: buildAugmentedPath(),
-      ...params.env,
-    },
+    env: workerProcessEnv(params.env),
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });

@@ -8928,6 +8928,10 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
 .dev-plan-task-list,.dev-plan-receipt-list,.dev-plan-reviews{display:grid;gap:10px}
 .dev-plan-task-edit,.dev-plan-receipt-task,.dev-plan-integration-reviews,.dev-plan-action-box{padding:14px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-muted)}
 .dev-plan-task-edit{display:grid;gap:12px}
+.dev-plan-material-editor,.dev-plan-material-advanced{grid-column:1/-1;min-width:0}
+.dev-plan-material-editor>textarea,.dev-plan-material-advanced>textarea{width:100%;box-sizing:border-box;font-family:var(--font-mono,monospace);font-size:.86em}
+.dev-plan-material-editor>small{display:block;margin-top:5px}
+.dev-plan-material-advanced>summary{cursor:pointer;color:var(--text-secondary)}
 .dev-plan-review-row{display:grid;grid-template-columns:minmax(180px,1.25fr) minmax(180px,1fr) auto auto;align-items:end;gap:10px;padding:10px;border:1px solid var(--border-subtle);border-radius:10px}
 .dev-plan-review-row label,.dev-plan-review-reassign label,.dev-plan-action-box label{display:grid;gap:6px}
 .dev-plan-review-row .dev-plan-check{display:flex;align-items:center;gap:6px;white-space:nowrap}
@@ -8948,6 +8952,13 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
 .dev-plan-action-box textarea{width:100%;box-sizing:border-box}
 .dev-plan-integration-reviews h4{margin:0 0 10px}
 .dev-plan-success{margin:0;color:var(--success,#25845d)}
+.repeat-repair-card{display:grid;gap:8px;margin-top:8px;padding:10px 12px;border-radius:var(--radius-inner,10px);border:1px solid var(--err-bd,rgba(239,68,68,.4));background:var(--err-bg,rgba(239,68,68,.08))}
+.repeat-repair-card.is-scheduled{border-color:var(--bd-info,rgba(59,130,246,.4));background:var(--info-bg,rgba(59,130,246,.08))}
+.repeat-repair-meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:var(--tx-2)}
+.repeat-repair-details summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--tx-1)}
+.repeat-repair-form{display:grid;gap:8px;margin-top:8px}
+.repeat-repair-field{display:grid;gap:4px;font-size:12px}
+.repeat-repair-field input,.repeat-repair-field select,.repeat-repair-field textarea{width:100%;box-sizing:border-box;font:inherit}
 @media(max-width:800px){
   .dev-plan-entry>header{align-items:flex-start;flex-direction:column}
   .dev-plan-review-row{grid-template-columns:1fr}

@@ -92,7 +92,7 @@ describe("WorkBuddy 宿主适配配置", () => {
     const portIdx = args.indexOf("--http-port");
     assert.ok(portIdx > 0, "缺少 --http-port，parseCliFlags 会拒绝 --mcp-socket");
     assert.equal(args[portIdx + 1], "18801");
-    assert.ok(!args.includes("--host"), "--host 不被解析，不得传入");
+    assert.equal(args[args.indexOf("--host") + 1], "workbuddy");
     assert.ok(args.includes("--mcp-socket"));
     assert.ok(args.includes("--data-dir"));
   });
@@ -104,9 +104,8 @@ describe("WorkBuddy 宿主适配配置", () => {
       assert.ok(script.includes(`"${flag}"`), `安装脚本缺少必要参数 ${flag}`);
     }
     // 只检查 argv 构造，不误伤注释里的说明文字。
-    const argvLine = script.split("\n").find((line) => line.includes('return [node, bundle'));
-    assert.ok(argvLine, "未找到 argv 构造");
-    assert.ok(!argvLine.includes("--host"), "argv 不得包含未解析的 --host");
+    const argvSource = script.slice(script.indexOf("function buildWorkbuddyServerArgs"), script.indexOf("const staleAgyModels"));
+    assert.ok(argvSource.includes('"--host", "workbuddy"'), "常驻服务必须显式选择 WorkBuddy 宿主");
     assert.ok(!/command\("launchctl", \["kickstart"/.test(script), "安装脚本不得自动 kickstart 重启服务");
   });
 

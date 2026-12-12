@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import net from "node:net";
+import { readHostBackendsConfig, writeInitialHostBackendsConfig } from "./host-install-config.mjs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -9,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 // 安装脚本为 .mjs，内联实现以避免运行时依赖 TS 编译，纯函数本身有单测覆盖。
 function buildWorkbuddyServerArgs({ node, bundle, socket, dataDir, configPath, httpPort }) {
   return [node, bundle, "--mcp-socket", socket, "--http-port", String(httpPort),
-    "--data-dir", dataDir, "--config", configPath, "--share-talent"];
+    "--data-dir", dataDir, "--config", configPath, "--share-talent", "--host", "workbuddy"];
 }
 const staleAgyModels = new Set(["gemini-3.8-flash-low", "gemini-3.8-flash-high", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"]);
 function canonicalizeBackends(current) {
@@ -84,15 +85,6 @@ function isListening(address) {
   });
 }
 
-/** 写入规范的 backends.json：复用可测的纯函数，保留用户既有字段。 */
-function canonicalBackends(target) {
-  let current = {};
-  if (fs.existsSync(target)) {
-    try { current = JSON.parse(fs.readFileSync(target, "utf8")); } catch { current = {}; }
-  }
-  return canonicalizeBackends(current);
-}
-
 /** 生成 server 的 LaunchAgent plist：关键是 --share-talent。 */
 function writePlist(argv) {
   fs.mkdirSync(launchAgents, { recursive: true });
@@ -144,12 +136,13 @@ async function main() {
     if (err.status === null) throw err;
   }
 
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-  assemble();
   const configPath = path.join(base, "backends.json");
-  json(configPath, canonicalBackends(configPath));
+  const config = readHostBackendsConfig(configPath, canonicalizeBackends);
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  if (config.needsWrite) writeInitialHostBackendsConfig(configPath, config.config);
+  assemble();
 
-  // parseCliFlags 要求 --mcp-socket 必须配 --http-port；--host 不被解析故不传。
+  // parseCliFlags 要求 --mcp-socket 必须配 --http-port；显式传入 --host workbuddy 区分 Codex 宿主。
   // --share-talent 让 server 打开共享 talent.db，三端花名册一致。
   const argv = buildWorkbuddyServerArgs({
     node: process.execPath, bundle,

@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { getBusinessRun, hasLiveDeliverableRun, planDeliverableSeats, startBusinessRun } from "../core/business_workflow.js";
+import { getBusinessRun, hasLiveDeliverableRun, planDeliverableSeats, prepareBusinessStepInputs, startBusinessRun } from "../core/business_workflow.js";
 import { deliverableTaskDraftKey, readTeamWorkflowPreset } from "../core/deliverable_defaults.js";
 import { hasInFlightDevelopmentPlan } from "../core/development_plan.js";
 import type { PolySwarmEngine } from "../core/engine.js";
+import { WORKER_INPUTS, type WorkerInputs } from "../core/worker_inputs.js";
 import { STAFF_SCHEDULE_SCHEMA, type StaffSchedulePlan } from "../core/staff_scheduler.js";
 import { decideWorkflowRoute } from "../core/workflow_intent.js";
 import type { SwarmRecord } from "../shared/types.js";
+import { describeWorkerAccess } from "../shared/worker_access.js";
 import { workflowRouteWaveKey, type WorkflowRouteSummary } from "../shared/workflow_route.js";
 import { TeamActionError } from "./team_actions.js";
 
@@ -36,6 +39,13 @@ const taskFields = {
     }).optional(),
   }),
   acceptance: z.array(z.string().trim().min(1).max(240)).max(3).optional(),
+  staff: z.strictObject({ author: id.optional(), reviewer: id.optional() }).optional(),
+  worker_inputs: z.strictObject({
+    author: WORKER_INPUTS.optional(),
+    reviewer: WORKER_INPUTS.optional(),
+    steps: z.record(id, WORKER_INPUTS).optional(),
+  }).optional(),
+  step_staff: z.record(id, id).optional(),
 };
 const routeRequest = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("preview"), ...taskFields }),
@@ -50,6 +60,9 @@ export const WORKFLOW_ROUTE_REQUEST = z.strictObject({
   request: taskFields.request.optional(),
   intent: taskFields.intent.optional(),
   acceptance: taskFields.acceptance,
+  staff: taskFields.staff,
+  worker_inputs: taskFields.worker_inputs,
+  step_staff: taskFields.step_staff,
   request_id: requestId.optional(),
   preview_id: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).transform((raw, ctx) => {
@@ -68,6 +81,9 @@ type Receipt = WorkflowRouteSummary & {
   request_id: string;
   fingerprint: string;
   owner: string;
+  private_inputs?: {
+    worker_inputs?: { author?: WorkerInputs; reviewer?: WorkerInputs; steps?: Record<string, WorkerInputs> };
+  };
   preset_revision: number;
   workflow_version: number;
   rule_version: number;
@@ -78,6 +94,15 @@ const WORKFLOW_VERSION = 1;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const receiptKey = (chat: string, request: string) => `workflow_route_request:${hash([chat, request])}`;
 const launchKey = (scope: Scope, chat: string) => `workflow_route_launch:${hash(scope.teamId ?? chat)}`;
+
+function currentHead(repoRoot: string): string | null {
+  try {
+    const value = execFileSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
+      cwd: repoRoot, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"],
+    }).trim().toLowerCase();
+    return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value) ? value : null;
+  } catch { return null; }
+}
 
 const canonicalDirectory = (value: string) => {
   if (!path.isAbsolute(value) || !fs.statSync(value, { throwIfNoEntry: false })?.isDirectory()) {
@@ -148,25 +173,46 @@ async function planRoute(engine: PolySwarmEngine, req: PlannedRequest, chat: str
   const block = (message: string) => ({ receipt: { ...publicPlan, status: "blocked", gaps: [message] } });
   if (!preset.enabled) return block("This workflow is disabled in Team Architecture.");
   if (workflowId === "article_writing" || workflowId === "short_video_plan") {
+    if (req.staff || req.worker_inputs || req.step_staff) {
+      return block("This workflow is preview-only and cannot accept employee assignments or private worker inputs.");
+    }
     return { receipt: { ...publicPlan, status: "preview_only", write_mode: "none" } };
   }
   if (hasInFlightWork(engine, scope.activeSwarmId)) return block("The team's current wave is still running. Finish it before starting another.");
-  const input = { title: req.title, request: req.request, intent: req.intent, acceptance: req.acceptance ?? [] };
+  const input = {
+    title: req.title, request: req.request, intent: req.intent, acceptance: req.acceptance ?? [],
+    staff: req.staff ?? null, worker_inputs: req.worker_inputs ?? null, step_staff: req.step_staff ?? null,
+  };
   if (workflowId === "reviewed_change") {
-    const branch = await engine.workspace.getCurrentBranch(scope.repoRoot);
-    if (!branch) return block("An isolated software change needs an existing committed Git branch.");
+    if (Object.keys(req.worker_inputs?.steps ?? {}).length || req.step_staff) {
+      return block("Use author/reviewer worker_inputs and staff assignments for reviewed_change, not research-step inputs.");
+    }
+    const workspace = await engine.workspace.getWorkspaceStatus(scope.repoRoot);
+    const branch = workspace?.branch_verified ? workspace.branch : null;
+    const headOid = workspace?.head_oid ?? null;
+    if (!branch || !headOid) return block("An isolated software change needs an existing verified Git branch and full commit SHA.");
     if (!req.acceptance?.length) return block("At least one checkable acceptance criterion is required.");
     const schedule = STAFF_SCHEDULE_SCHEMA.parse({
       task: "write", template: "reviewed_change", preview: true,
       brief: req.request, acceptance: req.acceptance, risk: req.intent.risk,
+      staff: req.staff,
+      worker_inputs: { author: req.worker_inputs?.author, reviewer: req.worker_inputs?.reviewer },
+
     });
     const plan = await engine.planStaffSchedule(schedule, { ...scope, cachedOnly: true });
     if (!plan.primary || !plan.reviewer) return block(plan.reasons.join(" ") || "An isolated writer and independent reviewer are required.");
     const seats = techPlanFingerprint(plan);
     return {
-      receipt: { ...publicPlan, status: "ready", preview_id: hash([input, scope, preset.revision, branch, seats, RULE_VERSION]),
-        seats: [plan.primary, plan.reviewer].map((seat) => ({ name: seat.name, backend: seat.backend, role: seat.role })) },
-      scope, schedule, seats, branch, draft: null, researchSeats: null,
+      receipt: { ...publicPlan, status: "ready", preview_id: hash([input, scope, preset.revision, branch, headOid, seats, RULE_VERSION]),
+        workspace_sha: headOid,
+        seats: [plan.primary, plan.reviewer].map((seat) => ({
+          name: seat.name, backend: seat.backend, role: seat.role,
+          slot: seat.role === "verifier" ? "reviewer" : "author",
+          ...(seat.role === "verifier" && req.worker_inputs?.reviewer ? { work_access: describeWorkerAccess(req.worker_inputs.reviewer) } : {}),
+          ...(seat.role !== "verifier" && req.worker_inputs?.author ? { work_access: describeWorkerAccess(req.worker_inputs.author) } : {}),
+        })) },
+      scope, schedule, seats, branch, headOid, draft: null, researchSeats: null,
+      privateInputs: { worker_inputs: schedule.worker_inputs },
     };
   }
   if (!preset.draft) return block("The selected workflow has no deliverable configuration.");
@@ -175,17 +221,38 @@ async function planRoute(engine: PolySwarmEngine, req: PlannedRequest, chat: str
     ...preset.draft, title: req.title, objective: req.request,
     acceptance: acceptance.length ? acceptance : ["Separate facts from assumptions, cite the evidence, and state what remains uncertain."],
   };
-  const plan = planDeliverableSeats(draft, engine.listReadonlyWorkflowStaffForWorkspace(scope.repoRoot, undefined, scope.teamId));
+  if (req.staff || req.worker_inputs?.author || req.worker_inputs?.reviewer) {
+    return block("Author/reviewer assignments and inputs are only supported by reviewed_change.");
+  }
+  if (req.step_staff) {
+    const steps = new Map(draft.steps.map((step) => [step.id, step]));
+    for (const [stepId, staffId] of Object.entries(req.step_staff)) {
+      const step = steps.get(stepId);
+      if (!step?.enabled) return block(`Named employee targets disabled or unknown step '${stepId}'.`);
+      step.staff_id = staffId;
+    }
+  }
+  let stepInputs;
+  try {
+    stepInputs = await prepareBusinessStepInputs(scope.repoRoot, draft, req.worker_inputs?.steps);
+  } catch (error) {
+    return block(error instanceof Error ? error.message : String(error));
+  }
+  const plan = planDeliverableSeats(draft, engine.listReadonlyWorkflowStaffForWorkspace(scope.repoRoot, undefined, scope.teamId), stepInputs);
   if (!plan.draft || plan.errors.length) return { receipt: { ...publicPlan, status: "blocked", gaps: plan.errors } };
   return {
-    receipt: { ...publicPlan, status: "ready", preview_id: hash([input, scope, preset.revision, plan.draft, plan.assignments, RULE_VERSION]),
-      seats: Object.entries(plan.assignments).map(([step, seat]) => ({ step, name: seat.name, backend: seat.backend })) },
-    scope, schedule: null, seats: null, branch: null, draft: plan.draft, researchSeats: hash(plan.assignments),
+    receipt: { ...publicPlan, status: "ready", preview_id: hash([input, scope, preset.revision, plan.draft, plan.assignments, stepInputs, RULE_VERSION]),
+      seats: Object.entries(plan.assignments).map(([step, seat]) => ({
+        step, name: seat.name, backend: seat.backend,
+        ...(stepInputs[step] ? { work_access: describeWorkerAccess(stepInputs[step]!) } : {}),
+      })) },
+    scope, schedule: null, seats: null, branch: null, headOid: null, draft: plan.draft, researchSeats: hash(plan.assignments),
+    privateInputs: { worker_inputs: { steps: stepInputs } },
   };
 }
 
 function publicReceipt(engine: PolySwarmEngine, receipt: Receipt) {
-  const { fingerprint: _fingerprint, owner, ...result } = receipt;
+  const { fingerprint: _fingerprint, owner, private_inputs: _privateInputs, ...result } = receipt;
   const interrupted = receipt.status === "starting" && !engine.db.listLiveInstanceIds().has(owner);
   const run = receipt.swarm_id && receipt.run_id && receipt.status === "started"
     ? getBusinessRun(engine, receipt.swarm_id, receipt.run_id) : null;
@@ -229,10 +296,13 @@ export async function workflowRouteAction(engine: PolySwarmEngine, req: RouteReq
     if (!scopeStillCurrent(engine, scope, chat) || hasInFlightWork(engine, scope.activeSwarmId)) {
       throw new TeamActionError(409, "The current wave changed or is running. Preview again.");
     }
+    if (plan.headOid && currentHead(scope.repoRoot) !== plan.headOid) {
+      throw new TeamActionError(409, "The workspace commit changed after preview. Preview again.");
+    }
     const current = readTeamWorkflowPreset(engine.db, scope.teamId ?? "", workflowId);
     if (!current.enabled || current.revision !== presetRevision) throw new TeamActionError(409, "The workflow preset changed. Preview again.");
     if (plan.draft) {
-      const candidate = planDeliverableSeats(plan.draft, engine.listReadonlyWorkflowStaffForWorkspace(scope.repoRoot, undefined, scope.teamId));
+      const candidate = planDeliverableSeats(plan.draft, engine.listReadonlyWorkflowStaffForWorkspace(scope.repoRoot, undefined, scope.teamId), plan.privateInputs?.worker_inputs?.steps);
       if (candidate.errors.length || hash(candidate.assignments) !== plan.researchSeats) {
         throw new TeamActionError(409, "A planned research seat changed. Preview again.");
       }
@@ -243,6 +313,7 @@ export async function workflowRouteAction(engine: PolySwarmEngine, req: RouteReq
     fingerprint, owner: engine.instanceId, request_id: req.request_id, swarm_id: null,
     preset_revision: presetRevision, workflow_version: WORKFLOW_VERSION, rule_version: RULE_VERSION,
     workflow_id: workflowId, reason: req.intent.reason, deliverable: req.intent.deliverable, status: "starting",
+    ...(plan.privateInputs ? { private_inputs: plan.privateInputs } : {}),
     ...(next ? { next_workflow_id: next } : {}),
   };
   const raced = engine.db.transaction(() => {
@@ -267,6 +338,9 @@ export async function workflowRouteAction(engine: PolySwarmEngine, req: RouteReq
   };
   const onCreated = (swarm: SwarmRecord) => {
     if (plan.branch && swarm.base_branch !== plan.branch) throw new TeamActionError(409, "The Git branch changed. Preview again.");
+    if (plan.headOid) {
+      if (currentHead(scope.repoRoot) !== plan.headOid) throw new TeamActionError(409, "The workspace commit changed after preview. Preview again.");
+    }
     record({ ...saved, swarm_id: swarm.id });
   };
   try {
@@ -292,7 +366,7 @@ export async function workflowRouteAction(engine: PolySwarmEngine, req: RouteReq
           });
         },
       });
-      runId = startBusinessRun(engine, swarm.id, draft, internalId, 0).id;
+      runId = startBusinessRun(engine, swarm.id, draft, internalId, 0, plan.privateInputs?.worker_inputs?.steps).id;
     }
     engine.db.transaction(() => record({ ...engine.db.getAppKv<Receipt>(key)!, status: "started", ...(runId ? { run_id: runId } : {}) }));
   } catch (error) {

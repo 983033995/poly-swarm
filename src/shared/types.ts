@@ -1,3 +1,5 @@
+import type { WorkerInputs } from "../core/worker_inputs.js";
+import type { WorkerAccessSummary } from "./worker_access.js";
 import type { StaffAvatarId } from "./avatars.js";
 export type { StaffAvatarId };
 
@@ -118,6 +120,7 @@ export interface TerminalTakeoverInfo {
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
 export type ErrorKind =
+  | "evidence_missing"
   | "none"
   | "quota_exhausted"
   | "auth_error"
@@ -245,6 +248,8 @@ export interface WorkerDeliveryReviewRecord {
   turn_id: string | null;
   board_seq: number | null;
   applied_to_state?: number;
+  /** Read-only enforcement level actually used by the reviewing turn. */
+  sandbox_tier?: SandboxTier | null;
   verification_json: string | null;
   created_at: number;
 }
@@ -526,6 +531,7 @@ export interface SwarmPlan {
 }
 
 export interface WorkflowStepDef {
+  worker_inputs?: WorkerInputs;
   expected_company_id?: string;
   expected_vendor_family?: string;
   id: string;
@@ -593,7 +599,40 @@ export interface UsageSummaryRow extends UsageAggregate {
   company_id?: string | null;
 }
 
+export interface RepeatedFindingGateSummary {
+  status: "paused" | "scheduled";
+  source_oid: string;
+  verdict_seq: number;
+  finding_ids: string[];
+  previous_oid: string;
+  previous_seq: number;
+  stall_seq: number | null;
+  scheduled_seq: number | null;
+}
+
+export interface RepairRecoveryInput {
+  recipient?: string;
+  target_sha?: string;
+  verdict_seq?: number;
+  finding_id?: string;
+  violated_rule?: string;
+  blocked_counterexample?: string;
+  preserved_positive_case?: string;
+  reverification?: string;
+  objective?: string;
+  constraints?: string;
+  request_id?: string;
+}
+
+export interface RepairRecoveryDispatchResult {
+  author: string;
+  status: "scheduled" | "blocked";
+  reason: string;
+  missing?: string[];
+}
+
 export interface WorkerSummary extends WorkerRecord {
+  work_access?: WorkerAccessSummary;
   display_name?: string | null;
   staff_avatar?: StaffAvatarId | null;
   channels: string[];
@@ -609,6 +648,7 @@ export interface WorkerSummary extends WorkerRecord {
   merged_count?: number;
   assignment_state?: AssignmentState | null;
   assignment_verdict?: "pass" | "fail" | "done" | null;
+  repeat_repair_gate?: RepeatedFindingGateSummary | null;
 }
 
 export type WorkbenchTab =
@@ -696,6 +736,12 @@ export interface DispatchPolicyLayerConfig {
   backends?: Partial<Record<BackendId, BackendPolicyOverride | null>>;
   identities?: Record<string, DispatchIdentityPatch | null>;
   topology?: PlannedGraphLink[];
+  /**
+   * Opt-in two-tier review gate: when true, formal review selection and formal
+   * deliverable merges only accept adapters with `hasOsReadonlySandbox === true`.
+   * Defaults to false so existing behavior is unchanged.
+   */
+  require_os_sandbox_for_formal_merge?: boolean | null;
 }
 
 export interface FieldProvenance {
@@ -744,9 +790,12 @@ export interface ResolvedDispatchPolicy {
   warnings: string[];
   project_config_path: string | null;
   swarm_id: string | null;
+  require_os_sandbox_for_formal_merge?: boolean;
+  require_os_sandbox_for_formal_merge_source?: FieldProvenance;
 }
 
 export interface WorkerPolicySnapshot {
+  work_access?: WorkerAccessSummary;
   identity_id: string;
   base_role: WorkerRole;
   capability: CapabilityTag;
@@ -884,11 +933,19 @@ export interface CandidateGateFailure {
   reason: string;
 }
 
+/**
+ * How read-only enforcement is achieved for a seat:
+ * - `os_sandbox`: the adapter enforces an OS-level read-only sandbox (`capabilities.hasOsReadonlySandbox`).
+ * - `policy_readonly`: the adapter only promises policy/prompt-level read-only, which a model can violate.
+ */
+export type SandboxTier = "os_sandbox" | "policy_readonly";
+
 export interface CandidateEvaluation {
   backend: RealBackendId;
   model: string | null;
   effort: string | null;
   vendor_family: string;
+  sandbox_tier: SandboxTier;
   eligible: boolean;
   recommended: boolean;
   reasons: string[];
@@ -906,6 +963,7 @@ export interface WorkerDeliverableSummary {
   dirty_verified?: boolean;
   dirty_files: string[];
   latest_review: BoardMessage | null;
+  latest_review_sandbox_tier?: SandboxTier | null;
   reviewed_sha: string | null;
   needs_independent_reviewer: boolean;
   sha_matches: boolean;
@@ -1210,7 +1268,7 @@ export type TeamTaskStage =
   | "reviewed"
   | "merged";
 
-export type TeamTaskNextActor = "author" | "reviewer" | "user" | null;
+export type TeamTaskNextActor = "author" | "reviewer" | "coordinator" | "user" | null;
 
 export type TeamTaskReasonCode =
   | "preparing"
@@ -1234,6 +1292,7 @@ export type TeamTaskReasonCode =
   | "author_running"
   | "author_queued"
   | "review_not_scheduled"
+  | "task_evidence_missing"
   | "author_retry_required"
   | "closed_without_delivery"
   | "merge_verified";
@@ -1280,7 +1339,7 @@ export interface TeamFlowProfile {
   updated_at: number;
 }
 
-export type HostClientKind = "antigravity" | "codex" | "workbuddy" | "cursor" | "claude-code" | "http" | "unknown";
+export type HostClientKind = "antigravity" | "gemini-app" | "codex" | "workbuddy" | "cursor" | "claude-code" | "http" | "unknown";
 
 export interface HostContext {
   host: HostClientKind;

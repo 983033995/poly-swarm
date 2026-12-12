@@ -1,8 +1,14 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { BackendModelOption } from "../../shared/types.js";
 import type { BackendOverrideConfig } from "../config.js";
 import { agyProfileCommand, agyProxyEnv, type AgyLaunchProfile } from "../agy_accounts.js";
+import {
+  AGY_ACCOUNT_VERIFICATION_GUIDANCE,
+  isAgyAccountVerificationRequired,
+  sanitizeAgyErrorMessage,
+} from "../agy_account_verification.js";
 import {
   BaseCliAdapter,
   findBinaryInPath,
@@ -28,42 +34,50 @@ import {
   runCliListCmd,
 } from "./models.js";
 
+const AGY_MODEL_CATALOG_TIMEOUT_MS = 5_000;
+
 const HEADLESS_READONLY_INSTRUCTIONS = [
-  "AGY headless read-only: use only the built-in list_dir, grep_search and read_file tools within the assigned workspace, plus evidence supplied in this prompt. External paths and binary media are out of scope.",
+  "AGY headless read-only: use the following only if advertised by this session: list_dir, grep_search and read_file within the assigned workspace, plus evidence supplied in this prompt. External paths and binary media are out of scope.",
   "Do not use run_command, shell commands, or any tool that requests approval, even for reading, listing, searching, Git, or tests. This session cannot request approval.",
   "If a tool is denied, leave that action and its target alone; do not retry via another tool or wrapper. Report findings from permitted evidence, or report [blocked] with what is missing if you cannot answer.",
-  "Locate before reading: start with the verified path list, list_dir, or grep_search. Read files whose exact paths were observed or supplied. If a file does not exist, locate its real name with list_dir or grep_search before another read; never try a series of guessed filenames. Skip absent optional files and report a missing required input rather than guessing.",
+  "Locate before reading: start with the verified path list, list_dir, or grep_search. Read files whose exact paths were observed or supplied. If a file does not exist, locate its real name with list_dir or grep_search before another read; never try a series of guessed filenames. If directory/search tools are absent, use the verified paths and supplied excerpts directly. A partial list is not proof of absence. Skip absent optional files and report a missing required input rather than guessing.",
 ].join("\n");
 
 /** Small path-only hint from the actual turn directory, including uncommitted files. */
 function readonlyWorkspacePaths(cwd: string): string {
   let root: string;
   try { root = fs.realpathSync(cwd); } catch { return ""; }
+  if (root === os.homedir() || root === path.parse(root).root) return "";
   const candidates = ["", "src", "app", "lib", "tests", "test", "docs", "config", "configs"];
   const names: string[] = [];
-  let nested = 0;
+  const seen = new Set(candidates);
   for (const relative of candidates) {
     const absolute = path.join(root, relative);
     try {
-      // Do not offer names obtained by following a symlink, even one inside the workspace.
-      if (fs.realpathSync(absolute) !== absolute) continue;
-      const dir = fs.opendirSync(absolute);
+      // Report canonical paths only. A checkout alias may point at another
+      // visible source directory here, never at Git metadata or outside it.
+      const canonical = fs.realpathSync.native(absolute);
+      const hintRoot = path.relative(root, canonical).split(path.sep).join("/");
+      if (path.isAbsolute(hintRoot) || hintRoot.split("/").some(part =>
+        part.startsWith(".") || /^(?:node_modules|vendor|dist(?:-tests)?|build|out|target|coverage|cache|runtime)$/i.test(part) ||
+        /(?:^|[ ._@-])(?:secrets?|tokens?|credentials?|private[-_]?keys?)(?:$|[ ._@-])/i.test(part))) continue;
+      const dir = fs.opendirSync(canonical);
       const entries: string[] = [];
       try {
-        for (let i = 0; i < 60 && entries.length < 12; i++) {
+        for (let i = 0; i < 80; i++) {
           const entry = dir.readSync();
           if (!entry) break;
           const name = entry.name;
           if (!/^[\p{L}\p{N}][\p{L}\p{N} ._@-]{0,79}$/u.test(name)) continue;
           if (/(?:^|[ ._@-])(?:secrets?|tokens?|credentials?|private[-_]?keys?)(?:$|[ ._@-])/i.test(name)) continue;
-          const child = path.posix.join(relative, name);
-          if (entry.isFile() &&
+          const child = path.posix.join(hintRoot, name);
+          if (entry.isFile() && entries.length < 12 &&
               /\.(?:md|txt|py|ts|tsx|js|jsx|mjs|cjs|go|rs|rb|java|swift|yaml|yml|toml|json|sql|sh|vue|svelte|css|html)$/i.test(name)) {
             entries.push(child);
-          } else if (entry.isDirectory() && /^(?:src|app|lib)$/.test(relative) &&
-              !/^(?:node_modules|vendor|dist|build)$/i.test(name) && nested < 4) {
+          } else if (entry.isDirectory() && !seen.has(child) && candidates.length < 48 &&
+              child.split("/").length <= 3 && !/^(?:node_modules|vendor|dist(?:-tests)?|build|out|target|coverage|cache|runtime)$/i.test(name)) {
             candidates.push(child);
-            nested += 1;
+            seen.add(child);
           }
         }
       } finally { dir.closeSync(); }
@@ -72,7 +86,7 @@ function readonlyWorkspacePaths(cwd: string): string {
   }
   const listing: string[] = [];
   let bytes = 0;
-  for (const name of names) {
+  for (const name of new Set(names)) {
     const line = JSON.stringify(name);
     bytes += Buffer.byteLength(line) + 1;
     if (bytes > 3000) break;
@@ -90,6 +104,7 @@ function agyModelOwnsEffort(model?: string | null): boolean {
 
 export class AgyAdapter extends BaseCliAdapter {
   readonly id = "agy" as const;
+  protected override readonly guardReadonlyExtraArgs = true;
   readonly capabilities: AdapterCapabilities = {
     supportsAcp: false,
     cliSupportsAcp: true,
@@ -108,7 +123,7 @@ export class AgyAdapter extends BaseCliAdapter {
       if (!bin) throw new Error("找不到本机 Antigravity CLI。");
       const result = await spawnStreamingCli({
         ...agyProfileCommand(profile, bin, ["models"], override?.env),
-        cwd: profile.home, timeoutMs: 20_000, onLine: () => {},
+        cwd: profile.home, timeoutMs: AGY_MODEL_CATALOG_TIMEOUT_MS, onLine: () => {},
       });
       if (result.timedOut) throw new Error("查询该账号的模型超时，请重试。");
       if (result.exitCode !== 0) {
@@ -124,7 +139,10 @@ export class AgyAdapter extends BaseCliAdapter {
     }
     const fallback = getStaticFallbackModels("agy", override);
     if (!bin) return fallback;
-    const raw = await runCliListCmd(bin, ["models"], 12_000, { env: agyProxyEnv(override?.env), stdoutOnly: true });
+    // Model discovery runs while opening settings; keep it bounded and let the child process timeout kill a stalled CLI.
+    const raw = await runCliListCmd(bin, ["models"], AGY_MODEL_CATALOG_TIMEOUT_MS, {
+      env: agyProxyEnv(override?.env), stdoutOnly: true,
+    });
     if (!raw) return fallback;
     const detected = parseAgyModelsOutput(raw);
     if (detected.length === 0) return fallback;
@@ -155,7 +173,26 @@ export class AgyAdapter extends BaseCliAdapter {
   }
 
   override async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
-    if (input.mode !== "readonly") return super.runTurn(input);
+    const publishEvent = (ev: NormalizedEvent) => input.onEvent(
+      ev.kind === "error" || (ev.kind === "raw" && ev.title?.toLowerCase() === "stderr")
+        ? { ...ev, content: sanitizeAgyErrorMessage(ev.content) } : ev,
+    );
+    const sanitizeResult = (result: AdapterRunResult): AdapterRunResult => {
+      if (isAgyAccountVerificationRequired(result.errorMessage ?? "")) {
+        return { ...result, ok: false, outputText: "", finalReply: null, errorKind: "auth_error",
+          errorMessage: AGY_ACCOUNT_VERIFICATION_GUIDANCE };
+      }
+      return result.errorMessage ? {
+        ...result,
+        outputText: sanitizeAgyErrorMessage(result.outputText),
+        finalReply: result.finalReply ? sanitizeAgyErrorMessage(result.finalReply) : result.finalReply,
+        structuredJson: result.structuredJson ? sanitizeAgyErrorMessage(result.structuredJson) : result.structuredJson,
+        errorMessage: sanitizeAgyErrorMessage(result.errorMessage),
+      } : result;
+    };
+    if (input.mode !== "readonly") {
+      return sanitizeResult(await super.runTurn({ ...input, onEvent: publishEvent }));
+    }
     let permissionDeniedWithoutReply = false;
     let deniedTool: string | null = null;
     let consecutiveMisses = 0;
@@ -173,7 +210,7 @@ export class AgyAdapter extends BaseCliAdapter {
           permissionDeniedWithoutReply = true;
           deniedTool ??= /required the "([a-z][a-z0-9_]{0,63})" permission/i.exec(ev.content)?.[1] ?? null;
         }
-        input.onEvent(ev);
+        publishEvent(ev);
         const tool = ev.title?.toLowerCase();
         if (tool === "read_file" && (ev.kind === "error" || ev.kind === "tool_result") &&
             /^file does not exist\.?$/i.test(ev.content.trim())) {
@@ -197,7 +234,7 @@ export class AgyAdapter extends BaseCliAdapter {
         errorMessage: `AGY headless tool approval required for ${deniedTool ?? "a tool"}. Readonly workers have no approval channel; AGY returned no follow-up answer. Narrow the task to permitted workspace inputs.`,
       };
     }
-    return result;
+    return sanitizeResult(result);
   }
 
   protected handleStdoutLine(
@@ -225,11 +262,16 @@ export class AgyAdapter extends BaseCliAdapter {
       const initModel = strVal(initObj.model) ?? strVal(obj.model);
       if (initModel) tracker.actualModel = initModel;
       const toolCount = Array.isArray(initObj.tools) ? initObj.tools.length : 0;
+      const advertised = Array.isArray(initObj.tools) ? initObj.tools.flatMap((t: unknown) => {
+        if (typeof t === "string") return [t];
+        return t && typeof t === "object" && "name" in t && typeof t.name === "string" ? [t.name] : [];
+      }) : [];
+      const readTools = ["list_dir", "grep_search", "read_file"].filter(name => advertised.includes(name));
       const cwd = strVal(initObj.cwd);
       emit({
         kind: "system",
         title: "init",
-        content: [cwd ? `cwd=${cwd}` : "", toolCount ? `tools=${toolCount}` : ""]
+        content: [cwd ? `cwd=${cwd}` : "", toolCount ? `tools=${toolCount}` : "", advertised.length ? `advertised_read_tools=${readTools.join(",") || "none"}` : ""]
           .filter(Boolean)
           .join(" ") || "initialized",
       });
@@ -326,6 +368,7 @@ export class AgyAdapter extends BaseCliAdapter {
             kind: "tool_call",
             title: toolName,
             content: (typeof params === "string" ? params : JSON.stringify(params)).slice(0, 2000),
+            meta: { callId: strVal(su.tool_call_id) ?? strVal(toolInfo.tool_call_id) ?? undefined },
           });
           return;
         }
@@ -339,6 +382,7 @@ export class AgyAdapter extends BaseCliAdapter {
             kind: "error",
             title: toolName,
             content: errMsg.slice(0, 2000),
+            meta: { callId: strVal(su.tool_call_id) ?? strVal(toolInfo.tool_call_id) ?? undefined },
           });
           return;
         }
@@ -348,6 +392,10 @@ export class AgyAdapter extends BaseCliAdapter {
             kind: "tool_result",
             title: toolName,
             content: (typeof out === "string" ? out : JSON.stringify(out)).slice(0, 2000),
+            meta: {
+              callId: strVal(su.tool_call_id) ?? strVal(toolInfo.tool_call_id) ?? undefined,
+              status: "completed",
+            },
           });
           return;
         }

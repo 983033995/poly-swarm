@@ -37,12 +37,18 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
-      - name: Build & verify MCP dashboard budget (<= 2 MiB)
+      - name: Build & verify MCP UI artifact budgets (<= 2 MiB)
         run: |
           pnpm run build
-          BYTES=$(wc -c < dist/dashboard.html)
-          echo "dist/dashboard.html = ${BYTES} bytes"
-          test "${BYTES}" -le 2097152
+          for FILE in dist/dashboard.html dist/codex-inline-nodes.html; do
+            BYTES=$(wc -c < "${FILE}" | tr -d '[:space:]')
+            echo "${FILE} = ${BYTES} bytes"
+            test "${BYTES}" -le 2097152
+          done
 
       - name: Run full mock test suite
-        run: pnpm test
+        run: |
+          # Worker clones do not inherit the fixture repository's local Git identity.
+          git config --global user.name "Poly Swarm CI"
+          git config --global user.email "poly-swarm-ci@example.invalid"
+          pnpm test
