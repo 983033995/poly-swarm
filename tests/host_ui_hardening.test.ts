@@ -270,7 +270,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
     }
   });
 
-  it("removes all inline onclick handlers from views_global modals and delegates scrim hits cleanly", async () => {
+  it("removes all inline onclick handlers from views_global modals and delegates scrim hits cleanly", async (t) => {
     const viewsGlobalSrc = fs.readFileSync(path.join(ROOT, "src", "ui", "views_global.ts"), "utf8");
     assert.equal(/\bon[a-z]+\s*=/.test(viewsGlobalSrc), false, "views_global.ts must contain zero inline on*= handlers");
 
@@ -357,13 +357,15 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       for (const k of [...mockButtons.keys()]) if (k.startsWith(`${attr}:`)) mockButtons.delete(k);
       return [...html.matchAll(new RegExp(`<button\\b([^>]*)${attr}="([^"]+)"([^>]*)>`, "g"))].map((m) => {
         const attrs = `${m[1]} ${m[3]}`, val = m[2]!, dataset: Record<string, string> = { [key]: val };
-        for (const [a, k] of [["data-swarm-id", "swarmId"], ["data-team-id", "teamId"], ["data-conv-id", "convId"]] as const) {
+        for (const [a, k] of [["data-swarm-id", "swarmId"], ["data-team-id", "teamId"], ["data-conv-id", "convId"], ["data-section", "section"]] as const) {
           const hit = attrs.match(new RegExp(`${a}="([^"]+)"`));
           if (hit) dataset[k] = hit[1]!;
         }
         const fns: Array<(ev: unknown) => unknown> = [];
         const btn = { dataset, classList: { contains: () => false }, addEventListener: (t: string, fn: (ev: unknown) => unknown) => { if (t === "click") fns.push(fn); } };
-        if (!mockButtons.has(`${attr}:${val}`)) mockButtons.set(`${attr}:${val}`, async () => { for (const fn of fns) await fn({ target: btn }); });
+        const click = async () => { for (const fn of fns) await fn({ target: btn }); };
+        if (!mockButtons.has(`${attr}:${val}`)) mockButtons.set(`${attr}:${val}`, click);
+        if (dataset.section) mockButtons.set(`${attr}:${val}:${dataset.section}`, click);
         return btn;
       });
     };
@@ -873,6 +875,58 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       await firePollTimer();
       assert.equal(appBDashboardCalls, 2);
       assert.ok(mockRoot.innerHTML.includes("MCP Session B Poll 2"));
+
+      await t.test("a late plan start cannot override a wave selected before its snapshot arrives", async () => {
+        const targets: string[] = [];
+        const starts: Array<(id: string) => void> = [];
+        const reply = (structuredContent: unknown) => ({ isError: false, content: [], structuredContent });
+        const dashboard = (id: string) => reply(makeDummySnapshot({
+          surface: "workbench", active_conversation_id: "conv-active-B", swarm: mkSwarm(id, "active"),
+        }));
+        appB.callServerTool = async ({ name, arguments: args }) => {
+          if (name === "app_development_plan") {
+            if (args?.op === "start") return new Promise(resolve => {
+              starts.push(id => resolve(reply({ state: "running", run_id: id, swarm_id: id, tasks: [] })));
+            });
+            if (args?.op === "preview") return reply({ state: "ready", preview_id: "a".repeat(64), tasks: [] });
+            return reply({ state: "idle" });
+          }
+          if (name === "poly_deliverable_workflow") return { isError: true, content: [] };
+          if (name === "app_get_dashboard" || name === "app_focus_worker") {
+            const id = String(args?.swarm_id);
+            targets.push(id);
+            if (name === "app_get_dashboard") return dashboard(id);
+          }
+          return reply({});
+        };
+        const preview = async () => {
+          await clickRendered("data-action", "set-flow-section:workflow");
+          await clickRendered("data-action", "dev-plan-open");
+          await clickRendered("data-action", "dev-plan-preview");
+        };
+        appB.ontoolinput?.({ arguments: { tab: "graph" } });
+        await firePollTimer();
+        await preview();
+        const pending = clickRendered("data-action", "dev-plan-start");
+        await flushMicrotasks();
+        assert.equal(starts.length, 1);
+        appB.ontoolinput?.({ arguments: { swarm_id: "sw-selected-C", tab: "graph" } });
+        starts[0]!("sw-late");
+        await pending;
+        assert.ok(!targets.includes("sw-late"), "must not focus or poll the stale start's new wave");
+        await firePollTimer();
+        assert.equal(targets.at(-1), "sw-selected-C");
+
+        // An ordinary refresh of the same wave must not invalidate its own start.
+        await preview();
+        const current = clickRendered("data-action", "dev-plan-start");
+        await flushMicrotasks();
+        assert.equal(starts.length, 2);
+        appB.ontoolresult?.(dashboard("sw-selected-C"));
+        starts[1]!("sw-current");
+        await current;
+        assert.equal(targets.at(-1), "sw-current");
+      });
 
       // B's own teardown cleanly disposes B.
       await appB.onteardown?.();

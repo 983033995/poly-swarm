@@ -570,6 +570,7 @@ let lastTrackedWorkerState: WorkerState | null = null;
 const chatEventCursors = new Map<string, number>();
 let workbenchDisposed = false;
 let workbenchEpoch = 0;
+let workbenchSelectionEpoch = 0;
 let visibilityListener: (() => void) | null = null;
 let dashboardKeydownListener: ((event: KeyboardEvent) => void) | null = null;
 let dashboardScrollListener: ((event: Event) => void) | null = null;
@@ -2410,6 +2411,10 @@ async function openCandidates(name: string, intent: "switch" | "review"): Promis
 }
 
 function resetWorkerSelection(): void {
+  // Navigation precedes the new snapshot. Release the old action's poll lock
+  // now; same-wave MCP refreshes only invalidate polls, not the selection.
+  workbenchSelectionEpoch += 1;
+  state.developmentPlanBusy = false;
   stopGraphReplay(true);
   stopTimelineReplay();
   state.timeline = { filter: "all", actor: null, milestones: false, replayCount: null, playing: false, highlightedId: null };
@@ -2852,7 +2857,10 @@ async function runDevelopmentPlanAction(
   if (state.developmentPlanBusy || state.developmentPlanLoading || isReadOnly() || state.historyBrowsingMode) return;
   const conversation = developmentPlanConversationId();
   const swarmId = state.snapshot?.swarm?.id;
-  const current = () => conversation === developmentPlanConversationId() && swarmId === state.snapshot?.swarm?.id;
+  if (state.selectedSwarmId !== (swarmId ?? null)) return;
+  const selection = workbenchSelectionEpoch;
+  const current = () => selection === workbenchSelectionEpoch &&
+    conversation === developmentPlanConversationId() && swarmId === state.snapshot?.swarm?.id;
   const draft = state.developmentPlanDraft;
   if ((op === "suggest" || op === "preview" || op === "start") && !draft) return;
   if (op === "start" && (!state.developmentPlanPreviewId || state.developmentPlanDirty)) return;
