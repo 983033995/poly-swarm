@@ -425,6 +425,14 @@ export class WorkflowRunner {
       const errorMessage = "[blocked] 本步骤缺少本人执行的成功证据：" + unproven.join(", ");
       res = {...res,ok:false,errorKind:"evidence_missing",errorMessage,outputText:errorMessage,finalReply:errorMessage,structuredJson:undefined};
     }
+    if (res.ok && res.finalReply !== undefined && !(step.json_schema && res.structuredJson)) {
+      const reply = res.finalReply?.trim();
+      if (reply) res = { ...res, outputText: reply };
+      else {
+        const message = "[blocked] 未取得本轮最终回复，进度或工具回执不能作为交付。";
+        res = { ...res, ok: false, errorKind: "evidence_missing", errorMessage: message, outputText: message };
+      }
+    }
     let parsedSchemaResult: unknown;
     let schemaFailureMsg: string | null = null;
     if (res.ok && step.json_schema) {

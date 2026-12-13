@@ -130,6 +130,7 @@ export class ClaudeCodeAdapter extends BaseCliAdapter {
     emit: (ev: NormalizedEvent) => void,
   ): void {
     const obj = safeJsonParse(line);
+    tracker.finalReply = null;
     if (!obj) {
       tracker.textParts.push(line);
       emit({ kind: "text", content: line });
@@ -241,6 +242,7 @@ export class ClaudeCodeAdapter extends BaseCliAdapter {
       const resultText = extractTextContent(obj.result ?? obj.text ?? obj.output);
       if (resultText) {
         tracker.lastResultText = resultText;
+        if (!obj.subtype || obj.subtype === "success") tracker.finalReply = resultText;
         if (tracker.textParts.length === 0) {
           emit({ kind: "text", title: "Result", content: resultText });
         }

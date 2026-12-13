@@ -19,6 +19,7 @@ export interface DeliverableWorkflowRunStep {
   staff_id: string | null; staff_name: string | null; backend: string | null;
   company_name: string | null; attempt: number; return_reason: string | null;
   stale?: boolean;
+  evidence_missing?: boolean;
   output: { revision: number; content: string; sha256: string; created_at: number } | null;
   output_history?: Array<{ revision: number; content: string; sha256: string; created_at: number }>;
   error: string | null;

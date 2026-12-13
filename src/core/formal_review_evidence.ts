@@ -2,6 +2,14 @@ import { runGit } from "./worktree.js";
 
 const FULL_COMMIT_OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 
+export const INLINE_PATCH_LIMIT = 24 * 1024;
+export const TRIGGER_LIMIT = 28 * 1024;
+export const singleReviewUsesInlinePatch = (backend: string) => backend === "agy" || backend === "grok";
+export const developmentReviewPolicy = {
+  source: "fixed_commit_diff", patch_limit_bytes: INLINE_PATCH_LIMIT, trigger_limit_bytes: TRIGGER_LIMIT,
+  integration_basis: "base_to_candidate", commands_allowed: false,
+} as const;
+
 export interface FixedCommitReviewDiff {
   targetOid: string;
   baseOid: string | null;

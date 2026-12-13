@@ -783,6 +783,7 @@ export interface StreamTurnTracker {
   textParts: string[];
   replyStart?: number;
   pendingResultReply?: string | null;
+  pendingResultJson?: string | null;
   finalReply?: string | null;
   lastResultText: string | null;
   structuredJson: string | null;
@@ -810,6 +811,12 @@ export function createTurnTracker(): StreamTurnTracker {
     usageSnapshots: [],
     providerCredits: null,
   };
+}
+
+/** Nested provider activity is visible progress, never this seat's own proof. */
+export function isChildAgentFrame(frame: Record<string, unknown>): boolean {
+  return [frame.parent_tool_use_id, frame.parentToolUseId, frame.parent_thread_id, frame.parentThreadId,
+    frame.subagent_id, frame.subagentId, frame.sub_agent_id, frame.subAgentId].some(id => typeof id === "string" && id.length > 0);
 }
 
 // These options can replace the adapter's readonly policy. Compare option
@@ -995,6 +1002,22 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
             input.onEvent({ kind: "raw", title: "stderr", content: line });
             return;
           }
+          if (/parent|sub_?agent/i.test(line)) {
+            const frame = safeJsonParse(line);
+            const item = frame?.item;
+            if (frame && (isChildAgentFrame(frame) || (item && typeof item === "object" && isChildAgentFrame(item as Record<string, unknown>)))) {
+              tracker.replyStart = undefined;
+              tracker.pendingResultReply = null;
+              tracker.pendingResultJson = null;
+              tracker.finalReply = null;
+              tracker.structuredJson = null;
+              input.onEvent({ kind: "system", title: "Subagent activity", content: "Nested event excluded from seat evidence." });
+              return;
+            }
+          }
+          // A structured result must also belong to the terminal response.
+          // Grok stages it separately until the enclosing end_turn arrives.
+          tracker.structuredJson = null;
           this.handleStdoutLine(line, tracker, input.onEvent);
         },
       });
@@ -1053,10 +1076,7 @@ export abstract class BaseCliAdapter implements WorkerAdapter {
     return {
       ok,
       outputText,
-      ...((this.id === "codex" || this.id === "grok" || this.id === "agy" || this.id === "cursor" ||
-        this.id === "codebuddy" || this.id === "qoder" || this.id === "trae")
-        ? { finalReply: ok ? tracker.finalReply ?? null : null }
-        : {}),
+      finalReply: ok ? tracker.finalReply ?? null : null,
       structuredJson: tracker.structuredJson,
       sessionId: tracker.sessionId ?? input.sessionId ?? null,
       actualModel: tracker.actualModel,

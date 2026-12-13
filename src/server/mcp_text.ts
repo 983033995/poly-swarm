@@ -20,6 +20,8 @@
 //   verbatim unless it alone is too long, in which case it is shortened so the
 //   key ids and marker still fit.
 
+import type { DevelopmentAgentContract, DevelopmentAttention, DevelopmentPreviewSeat, InitialDispatch } from "../core/development_plan.js";
+import type { developmentReviewPolicy } from "../core/formal_review_evidence.js";
 import { safeTruncateUtf8 } from "./mcp_budget.js";
 
 export const MCP_TEXT_SUMMARY_MAX_BYTES = 16 * 1024;
@@ -378,6 +380,7 @@ export interface WorkflowRouteSeatText {
 }
 
 export interface WorkflowRouteTextInput {
+  inline_patch_limit_bytes?: number;
   workflow_id?: string | null;
   status: string;
   reason?: string;
@@ -401,6 +404,7 @@ export function formatWorkflowRouteText(result: WorkflowRouteTextInput): TextSec
   if (result.run_id) key.push(`- run_id=${result.run_id}`);
   if (result.team_id) key.push(`- team_id=${result.team_id}`);
   if (result.next_workflow_id) key.push(`- next_workflow_id=${result.next_workflow_id}`);
+  if (result.inline_patch_limit_bytes) key.push(`- review=fixed_commit_diff · inline_patch_limit_bytes=${result.inline_patch_limit_bytes} (complete; measured after commit)`);
   const sections: TextSection[] = [{ title: "Workflow route:", critical: true, lines: key }];
   if (result.seats && result.seats.length > 0) {
     sections.push({
@@ -425,6 +429,11 @@ export function formatWorkflowRouteText(result: WorkflowRouteTextInput): TextSec
 // --- poly_development_plan -------------------------------------------------
 
 export interface DevelopmentReviewText {
+  id?: string;
+  scope?: string;
+  patch_bytes?: number;
+  block_reason?: string;
+  attempt?: number;
   staff_id?: string;
   required?: boolean;
   state: string;
@@ -434,6 +443,10 @@ export interface DevelopmentReviewText {
 export interface DevelopmentTaskText {
   id: string;
   title?: string;
+  author_staff_id?: string;
+  workspace_mode?: string;
+  depends_on?: string[];
+  initial_dispatch?: InitialDispatch;
   state: string;
   sha?: string;
   reviews?: DevelopmentReviewText[];
@@ -442,6 +455,10 @@ export interface DevelopmentTaskText {
 export interface DevelopmentPlanTextInput {
   state: string;
   preview_id?: string;
+  preview_seats?: DevelopmentPreviewSeat[];
+  agent_contracts?: DevelopmentAgentContract[];
+  review_policy?: typeof developmentReviewPolicy;
+  pending_actions?: DevelopmentAttention[];
   run_id?: string;
   swarm_id?: string;
   title?: string;
@@ -452,9 +469,23 @@ export interface DevelopmentPlanTextInput {
   integration_reviews?: DevelopmentReviewText[];
 }
 
-function reviewStateOf(reviews: DevelopmentReviewText[] | undefined): string {
+function reviewDetail(r: DevelopmentReviewText, suggested: boolean): string {
+  return `${r.id ? ` · review_id=${r.id}` : ""}${r.attempt != null ? ` · attempt=${r.attempt}` : ""}` +
+    `${r.patch_bytes != null ? ` · patch_bytes=${r.patch_bytes}` : ""}${r.block_reason ? ` · block=${r.block_reason}` : ""}` +
+    (suggested ? ` · required=${Boolean(r.required)} · scope=${JSON.stringify(r.scope ?? "")}` : "");
+}
+
+function reviewStateOf(reviews: DevelopmentReviewText[] | undefined, suggested: boolean): string {
   if (!reviews || reviews.length === 0) return "none";
-  return reviews.map((r) => `${r.staff_id ?? "reviewer"}:${r.state}${r.sha ? `@${r.sha.slice(0, 12)}` : ""}`).join(", ");
+  return reviews.map((r) => `${r.staff_id ?? "reviewer"}:${r.state}${r.sha ? `@${r.sha.slice(0, 12)}` : ""}${reviewDetail(r, suggested)}`).join(", ");
+}
+
+function initialDispatchText(task: DevelopmentTaskText): string {
+  const hint = task.initial_dispatch;
+  if (!hint) return "";
+  const detail = hint.kind === "dependencies" ? task.depends_on?.join(",")
+    : hint.kind === "author_busy" ? hint.task_id : hint.kind === "author_limit" ? hint.limit : null;
+  return ` · author=${dash(task.author_staff_id)} · workspace=${dash(task.workspace_mode)} · initial=${hint.kind}${detail ? `:${detail}` : ""}`;
 }
 
 export function formatDevelopmentPlanText(input: DevelopmentPlanTextInput): TextSection[] {
@@ -464,14 +495,22 @@ export function formatDevelopmentPlanText(input: DevelopmentPlanTextInput): Text
   if (input.run_id) key.push(`- run_id=${input.run_id}`);
   if (input.swarm_id) key.push(`- swarm_id=${input.swarm_id}`);
   if (input.candidate_sha) key.push(`- candidate_sha=${input.candidate_sha}`);
+  const suggested = input.state === "suggested";
+  if (suggested) key.push("- Draft only. Apply the seat IDs and reviews to the original tasks, retain private inputs, then preview. No workers started.");
+  if (input.review_policy) key.push(`- review=fixed_commit_diff · commands_allowed=false · patch_limit_bytes=${input.review_policy.patch_limit_bytes} · trigger_limit_bytes=${input.review_policy.trigger_limit_bytes} · integration=base_to_candidate (measured after commit)`);
   key.push(`- verified=${Boolean(input.verified)}`);
   const sections: TextSection[] = [{ title: "Development plan:", critical: true, lines: key }];
+  if (input.pending_actions?.length) sections.push({ title: "Pending actions:", critical: true,
+    lines: input.pending_actions.map(a => `- next=${a.next} · owner=${a.owner}` +
+      `${a.task_id ? ` · task_id=${a.task_id}` : ""}${a.review_id ? ` · review_id=${a.review_id}` : ""}` +
+      `${a.staff_id ? ` · staff_id=${a.staff_id}` : ""}${a.required != null ? ` · required=${a.required}` : ""}` +
+      `${a.attempt != null ? ` · attempt=${a.attempt}` : ""}${a.trigger ? ` · trigger=${a.trigger}` : ""}${a.sha ? ` · sha=${a.sha}` : ""}`) });
   if (input.tasks && input.tasks.length > 0) {
     sections.push({
       title: `Tasks (${input.tasks.length}):`,
       critical: true,
       lines: input.tasks.map((t) =>
-        `- task_id=${t.id} · state=${t.state}${t.sha ? ` · candidate_sha=${t.sha}` : ""} · reviews=${reviewStateOf(t.reviews)}${t.title ? ` · title=${safeTruncateUtf8(t.title, 160)}` : ""}`),
+        `- task_id=${t.id} · state=${t.state}${initialDispatchText(t)}${t.sha ? ` · candidate_sha=${t.sha}` : ""} · reviews=${reviewStateOf(t.reviews, suggested)}${t.title ? ` · title=${safeTruncateUtf8(t.title, 160)}` : ""}`),
     });
   }
   if (input.integration_reviews && input.integration_reviews.length > 0) {
@@ -479,7 +518,20 @@ export function formatDevelopmentPlanText(input: DevelopmentPlanTextInput): Text
       title: "Integration reviews:",
       critical: true,
       lines: input.integration_reviews.map((r) =>
-        `- ${r.staff_id ?? "reviewer"}${r.required ? " (required)" : ""} · state=${r.state}${r.sha ? ` · candidate_sha=${r.sha}` : ""}`),
+        `- ${r.staff_id ?? "reviewer"}${r.required ? " (required)" : ""} · state=${r.state}${r.sha ? ` · candidate_sha=${r.sha}` : ""}${reviewDetail(r, suggested)}`),
+    });
+  }
+  if (input.preview_seats?.length) {
+    const contracts = new Map(input.agent_contracts?.map(c => [c.staff_id, c]));
+    sections.push({
+      title: "Planned agents (first batch estimated; no workers started or capacity reserved):",
+      lines: input.preview_seats.map(s => {
+        const c = contracts.get(s.staff_id);
+        return `- staff_id=${s.staff_id} · backend=${s.backend} · model=${dash(s.model, "(default)")} · effort=${dash(s.effort)}` +
+          (c ? ` · protocol=${c.protocol} · supports_resume=${c.supports_resume} · approval_bridge=${c.approval_bridge}` + (c.commit_qualified
+            ? ` · git_commit_new=${c.commit_qualified.new} · git_commit_resumed=${c.commit_qualified.resumed}`
+            : ` · readonly=${dash(c.readonly_tier)}`) : "");
+      }),
     });
   }
   const notes: string[] = [];

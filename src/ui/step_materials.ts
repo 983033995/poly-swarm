@@ -27,7 +27,7 @@ export function stepMaterialInputs(drafts:Record<string,StepMaterialDraft>, enab
   }
   return result;
 }
-export function renderStepMaterialEditor(step:string, draft:StepMaterialDraft, en:boolean) {
+export function renderStepMaterialEditor(step:string, draft:StepMaterialDraft, en:boolean, allowSearch = true) {
   const t=(cn:string,english:string)=>en?english:cn;
   const input=(field:Exclude<keyof StepMaterialDraft,"personalSearch">, label:string, area=false)=>
     `<label>${label}${area ? `<textarea data-evidence-step="${esc(step)}" data-evidence-field="${field}" rows="2">${esc(draft[field]??"")}</textarea>` :
@@ -35,8 +35,9 @@ export function renderStepMaterialEditor(step:string, draft:StepMaterialDraft, e
   return `<details class="dwf-private-materials"><summary>${t("本步骤的取证方式","Evidence for this step")}</summary>
   <p>${t("只随本次启动发送给这一步，不存入团队模板。","Sent only to this step at launch; not saved to the team template.")}</p>
   ${input("files",t("负责人必读的工作区文件（每行一个相对路径）","Files the assignee needs (one relative path per line)"),true)}
-  <label><input type="checkbox" data-evidence-step="${esc(step)}" data-evidence-field="personalSearch" ${draft.personalSearch?"checked":""}>${t("必须由负责人亲自检索","Require a search by the assignee")}</label>
-  ${input("literal",t("必须亲自检索的字面关键词（可选）","Exact text the assignee must search for (optional)"))}
+  ${allowSearch || draft.personalSearch || draft.literal ? `<label><input type="checkbox" data-evidence-step="${esc(step)}" data-evidence-field="personalSearch" ${draft.personalSearch?"checked":""}>${t("必须由负责人亲自检索","Require a search by the assignee")}</label>
+  ${input("literal",t("必须亲自检索的字面关键词（可选）","Exact text the assignee must search for (optional)"))}` :
+    `<p>${t("本项审核不执行命令。可提供固定版本材料；本人检索请单独安排。", "This review runs no commands. Supply pinned material or schedule a separate personal search.")}</p>`}
   <fieldset><legend>${t("指定版本的源码片段（可选）","Source excerpt at a specific revision (optional)")}</legend>
   ${input("repo",t("仓库名","Repository"))}${input("commit",t("完整提交号","Full commit SHA"))}${input("path",t("文件相对路径","Relative path"))}
   ${input("firstLine",t("起始行（默认 1）","First line (defaults to 1)"))}${input("text",t("该版本的原文","Text at that revision"),true)}</fieldset></details>`;

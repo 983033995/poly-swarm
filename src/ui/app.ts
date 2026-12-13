@@ -59,9 +59,10 @@ import {
   type TeamWorkflowDefaultsData,
 } from "./views_deliverable_workflow.js";
 import {
-  developmentPlanSeatInputs, newDevelopmentPlan, renderDevelopmentPlan,
+  applyDevelopmentSuggestion, developmentPlanSeatInputs, newDevelopmentPlan, refreshDevelopmentDraftControls, renderDevelopmentPlan,
   type DevelopmentPlanDraft, type DevelopmentPlanReceipt, type DevelopmentReviewPlan,
 } from "./development_plan.js";
+import { renderWorkflowAttention } from "./workflow_attention.js";
 import {
   STUDIO_AVATAR_URIS,
   STUDIO_BG_URI,
@@ -569,6 +570,7 @@ let lastTrackedWorkerState: WorkerState | null = null;
 const chatEventCursors = new Map<string, number>();
 let workbenchDisposed = false;
 let workbenchEpoch = 0;
+let workbenchSelectionEpoch = 0;
 let visibilityListener: (() => void) | null = null;
 let dashboardKeydownListener: ((event: KeyboardEvent) => void) | null = null;
 let dashboardScrollListener: ((event: Event) => void) | null = null;
@@ -965,7 +967,7 @@ function syncWorkbenchBrowserUrl(swarmId: string): void {
   window.history.replaceState(window.history.state ?? null, "", buildWorkbenchSyncUrl(swarmId, window.location));
 }
 
-async function enterWorkbench(targetSwarmId: string, targetTeamId: string | null = null): Promise<void> {
+async function enterWorkbench(targetSwarmId: string, targetTeamId: string | null = null, destination: "detail" | "workflow" = "detail"): Promise<void> {
   const swarmId = targetSwarmId.trim();
   if (!swarmId) return;
   stopTimelineReplay();
@@ -976,10 +978,14 @@ async function enterWorkbench(targetSwarmId: string, targetTeamId: string | null
     resetWorkerSelection();
   }
   Object.assign(state, switchStateToWorkbench(state, { swarmId, teamId: resolvedTeamId }));
+  if (destination === "workflow") {
+    state.activeTab = "graph";
+    state.flowSection = "workflow";
+  }
   syncWorkbenchBrowserUrl(swarmId);
   pollScheduler.bumpEpoch();
   ++dashboardRequest;
-  void syncFocusToServer({ swarm_id: swarmId, tab: "detail" });
+  void syncFocusToServer({ swarm_id: swarmId, tab: destination === "workflow" ? "graph" : "detail" });
   await refreshDashboard(false, true).catch((err) => showToast(String(err)));
 }
 
@@ -2405,6 +2411,10 @@ async function openCandidates(name: string, intent: "switch" | "review"): Promis
 }
 
 function resetWorkerSelection(): void {
+  // Navigation precedes the new snapshot. Release the old action's poll lock
+  // now; same-wave MCP refreshes only invalidate polls, not the selection.
+  workbenchSelectionEpoch += 1;
+  state.developmentPlanBusy = false;
   stopGraphReplay(true);
   stopTimelineReplay();
   state.timeline = { filter: "all", actor: null, milestones: false, replayCount: null, playing: false, highlightedId: null };
@@ -2639,7 +2649,8 @@ function developmentPlanContextKey(conversationId: string, swarmId: string | nul
 
 function developmentPlanConversationId(): string | null {
   const snap = state.snapshot;
-  return snap?.active_conversation_id || state.conversationId || null;
+  return snap?.active_conversation_id || state.conversationId ||
+    (!isMcpMode && !isReadOnly() ? snap?.development_conversation_id : null) || null;
 }
 
 function developmentPlanInitialDraft(): DevelopmentPlanDraft {
@@ -2657,7 +2668,7 @@ function developmentPlanInitialDraft(): DevelopmentPlanDraft {
 }
 
 async function callDevelopmentPlan(
-  op: "preview" | "start" | "status" | "advance" | "verify" | "confirm",
+  op: "suggest" | "preview" | "start" | "status" | "advance" | "verify" | "confirm",
   extra: Record<string, unknown> = {},
 ): Promise<DevelopmentPlanReceipt> {
   const snap = state.snapshot;
@@ -2668,17 +2679,17 @@ async function callDevelopmentPlan(
     op,
     conversation_id: conversationId,
     ...(swarmId ? { swarm_id: swarmId } : {}),
-    ...(op !== "status" && state.developmentPlanReceipt?.run_id ? { run_id: state.developmentPlanReceipt.run_id } : {}),
+    ...(["advance", "verify", "confirm"].includes(op) && state.developmentPlanReceipt?.run_id ? { run_id: state.developmentPlanReceipt.run_id } : {}),
     ...extra,
   };
   return callBackendTool<DevelopmentPlanReceipt>(
     "app_development_plan",
-    op === "verify" || op === "confirm" ? { ...payload, action_token: snap.ui_action_token } : payload,
+    op === "verify" || op === "confirm" || extra.inspected_trigger != null ? { ...payload, action_token: snap.ui_action_token } : payload,
     { method: "POST", url: "/api/development-plan", body: payload },
   );
 }
 
-async function loadDevelopmentPlanStatus(initializeDraft = false): Promise<void> {
+async function loadDevelopmentPlanStatus(initializeDraft = false, force = false): Promise<void> {
   const conversationId = developmentPlanConversationId();
   const snap = state.snapshot;
   if (!conversationId || !snap) return;
@@ -2689,8 +2700,8 @@ async function loadDevelopmentPlanStatus(initializeDraft = false): Promise<void>
     state.developmentPlanRequestId = crypto.randomUUID();
     state.developmentPlanPreviewId = null;
   }
-  if (state.developmentPlanLoading) return;
-  if (state.developmentPlanLoadedFor === key) {
+  if (state.developmentPlanLoading || state.developmentPlanBusy) return;
+  if (!force && state.developmentPlanLoadedFor === key) {
     return;
   }
   state.developmentPlanLoading = true;
@@ -2700,6 +2711,7 @@ async function loadDevelopmentPlanStatus(initializeDraft = false): Promise<void>
     const receipt = await callDevelopmentPlan("status");
     if (developmentPlanConversationId() !== conversationId || state.snapshot?.swarm?.id !== snap.swarm?.id) return;
     state.developmentPlanLoadedFor = key;
+    if (receipt.candidate_sha !== state.developmentPlanReceipt?.candidate_sha) state.developmentPlanEvidence = "";
     state.developmentPlanReceipt = receipt.state === "idle" ? null : receipt;
     if (receipt.run_id) {
       state.developmentPlanMode = "multi";
@@ -2708,11 +2720,11 @@ async function loadDevelopmentPlanStatus(initializeDraft = false): Promise<void>
       state.developmentPlanPreviewId = null;
     }
   } catch (err) {
-    if (developmentPlanConversationId() === conversationId) {
+    if (developmentPlanConversationId() === conversationId && state.snapshot?.swarm?.id === snap.swarm?.id) {
       state.developmentPlanError = err instanceof Error ? err.message : String(err);
     }
   } finally {
-    if (developmentPlanConversationId() === conversationId) {
+    if (developmentPlanConversationId() === conversationId && state.snapshot?.swarm?.id === snap.swarm?.id) {
       state.developmentPlanLoading = false;
       render();
     }
@@ -2730,12 +2742,12 @@ function developmentPlanPayload(draft: DevelopmentPlanDraft): Record<string, unk
       objective: task.objective.trim(),
       paths: task.paths.map((item) => item.trim()).filter(Boolean),
       depends_on: [...task.depends_on],
-      author_staff_id: task.author_staff_id,
+      ...(task.author_staff_id ? { author_staff_id: task.author_staff_id } : {}),
       ...(developmentPlanSeatInputs(`task:${task.id}`,task.materials,task.inputs_json)
         ? { inputs: developmentPlanSeatInputs(`task:${task.id}`,task.materials,task.inputs_json) } : {}),
       reviews: task.reviews.map((review) => ({
         id: review.id,
-        staff_id: review.staff_id,
+        ...(review.staff_id ? { staff_id: review.staff_id } : {}),
         ...(review.scope.trim() ? { scope: review.scope.trim() } : {}),
         required: review.required,
         ...(developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json)
@@ -2744,7 +2756,7 @@ function developmentPlanPayload(draft: DevelopmentPlanDraft): Record<string, unk
     })),
     integration_reviews: draft.integration_reviews.map((review) => ({
       id: review.id,
-      staff_id: review.staff_id,
+      ...(review.staff_id ? { staff_id: review.staff_id } : {}),
       ...(review.scope.trim() ? { scope: review.scope.trim() } : {}),
       required: review.required,
       ...(developmentPlanSeatInputs(`review:${review.id}`,review.materials,review.inputs_json)
@@ -2787,13 +2799,7 @@ function updateDevelopmentPlanDraftInput(input: HTMLInputElement | HTMLTextAreaE
     else if (field === "review-inputs") review.inputs_json = String(value);
     else review.required = Boolean(value);
   } else return;
-  state.developmentPlanDraft = next;
-  state.developmentPlanDirty = true;
-  state.developmentPlanPreviewId = null;
-  state.developmentPlanReceipt = null;
-  state.developmentPlanRequestId = crypto.randomUUID();
-  state.developmentPlanError = null;
-  render();
+  applyDevelopmentDraftEdit(next, input);
 }
 
 function updateDevelopmentPlanMaterialInput(input: HTMLInputElement | HTMLTextAreaElement): void {
@@ -2813,13 +2819,19 @@ function updateDevelopmentPlanMaterialInput(input: HTMLInputElement | HTMLTextAr
     if (!review) return;
     review.materials = {...review.materials, [field]: value};
   } else return;
+  applyDevelopmentDraftEdit(next, input);
+}
+
+function applyDevelopmentDraftEdit(next: DevelopmentPlanDraft, input?: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): void {
   state.developmentPlanDraft = next;
   state.developmentPlanDirty = true;
   state.developmentPlanPreviewId = null;
   state.developmentPlanReceipt = null;
   state.developmentPlanRequestId = crypto.randomUUID();
   state.developmentPlanError = null;
-  render();
+  const panel = input?.closest<HTMLElement>(".dev-plan-panel");
+  if (panel && input?.matches('textarea, input:not([type]), input[type="text"]')) refreshDevelopmentDraftControls(panel, next);
+  else render();
 }
 
 function mutateDevelopmentPlan(mutator: (draft: DevelopmentPlanDraft) => void): void {
@@ -2827,13 +2839,7 @@ function mutateDevelopmentPlan(mutator: (draft: DevelopmentPlanDraft) => void): 
   if (!current || isReadOnly() || state.historyBrowsingMode || state.developmentPlanBusy) return;
   const draft = structuredClone(current);
   mutator(draft);
-  state.developmentPlanDraft = draft;
-  state.developmentPlanDirty = true;
-  state.developmentPlanPreviewId = null;
-  state.developmentPlanReceipt = null;
-  state.developmentPlanRequestId = crypto.randomUUID();
-  state.developmentPlanError = null;
-  render();
+  applyDevelopmentDraftEdit(draft);
 }
 
 function requiredDevelopmentReviewsPassed(receipt: DevelopmentPlanReceipt | null): boolean {
@@ -2845,12 +2851,18 @@ function requiredDevelopmentReviewsPassed(receipt: DevelopmentPlanReceipt | null
 }
 
 async function runDevelopmentPlanAction(
-  op: "preview" | "start" | "advance" | "verify" | "confirm",
+  op: "suggest" | "preview" | "start" | "advance" | "verify" | "confirm",
   extra: Record<string, unknown> = {},
 ): Promise<void> {
-  if (state.developmentPlanBusy) return;
+  if (state.developmentPlanBusy || state.developmentPlanLoading || isReadOnly() || state.historyBrowsingMode) return;
+  const conversation = developmentPlanConversationId();
+  const swarmId = state.snapshot?.swarm?.id;
+  if (state.selectedSwarmId !== (swarmId ?? null)) return;
+  const selection = workbenchSelectionEpoch;
+  const current = () => selection === workbenchSelectionEpoch &&
+    conversation === developmentPlanConversationId() && swarmId === state.snapshot?.swarm?.id;
   const draft = state.developmentPlanDraft;
-  if ((op === "preview" || op === "start") && !draft) return;
+  if ((op === "suggest" || op === "preview" || op === "start") && !draft) return;
   if (op === "start" && (!state.developmentPlanPreviewId || state.developmentPlanDirty)) return;
   const expectedSha = state.developmentPlanReceipt?.candidate_sha ?? undefined;
   if (op === "verify" && (!expectedSha || !state.developmentPlanEvidence.trim() || !requiredDevelopmentReviewsPassed(state.developmentPlanReceipt))) return;
@@ -2862,10 +2874,11 @@ async function runDevelopmentPlanAction(
 
   state.developmentPlanBusy = true;
   state.developmentPlanError = null;
+  let startedWave: string | undefined;
   render();
   try {
     const details: Record<string, unknown> = { ...extra };
-    if (op === "preview") details.plan = developmentPlanPayload(draft!);
+    if (op === "preview" || op === "suggest") details.plan = developmentPlanPayload(draft!);
     if (op === "start") {
       details.plan = developmentPlanPayload(draft!);
       details.preview_id = state.developmentPlanPreviewId;
@@ -2874,11 +2887,20 @@ async function runDevelopmentPlanAction(
     if ((op === "verify" || op === "confirm") && expectedSha) details.expected_sha = expectedSha;
     if (op === "verify") details.evidence = state.developmentPlanEvidence.trim();
     const receipt = await callDevelopmentPlan(op, details);
+    if (!current()) return;
+    if (op === "suggest") {
+      state.developmentPlanDraft = applyDevelopmentSuggestion(draft!, receipt);
+      state.developmentPlanPreviewId = null;
+      state.developmentPlanRequestId = crypto.randomUUID();
+      state.developmentPlanDirty = true;
+    }
+    if (receipt.candidate_sha !== expectedSha) state.developmentPlanEvidence = "";
     state.developmentPlanReceipt = receipt;
     if (op === "preview") {
       state.developmentPlanPreviewId = receipt.preview_id ?? null;
       state.developmentPlanDirty = false;
     } else if (op === "start") {
+      startedWave = receipt.swarm_id;
       state.developmentPlanMode = "multi";
       state.developmentPlanPreviewId = null;
       state.developmentPlanDirty = false;
@@ -2887,26 +2909,46 @@ async function runDevelopmentPlanAction(
       state.developmentPlanDraft = null;
     }
   } catch (err) {
+    if (!current()) return;
     state.developmentPlanError = err instanceof Error ? err.message : String(err);
-    if (op === "preview" || op === "start") state.developmentPlanPreviewId = null;
+    if (op === "suggest" || op === "preview" || op === "start") state.developmentPlanPreviewId = null;
   } finally {
-    state.developmentPlanBusy = false;
-    render();
+    if (current()) {
+      state.developmentPlanBusy = false;
+      render();
+    }
   }
-  if (op === "start") await refreshDashboard(false, true).catch((err) => { state.developmentPlanError = String(err); render(); });
+  // Starting a plan creates a new wave. Polling the explicitly selected old
+  // wave would keep the plan beside the wrong roster and pending approvals.
+  if (startedWave && current() && currentSurface() === "workbench" && !state.historyBrowsingMode) {
+    await enterWorkbench(startedWave, state.selectedTeamId, "workflow");
+  }
 }
 
 async function refreshDeliverableWorkflowRun(): Promise<void> {
   const swarmId = state.snapshot?.swarm?.id;
+  const plan = state.developmentPlanReceipt;
   if (currentSurface() !== "workbench" || state.activeTab !== "graph" || state.flowSection !== "workflow" ||
       !swarmId || !state.deliverableWorkflowOpen || state.deliverableWorkflowBusy ||
-      state.deliverableWorkflowDirty || deliverableWorkflowRefreshInFlight ||
+      state.deliverableWorkflowDirty || deliverableWorkflowRefreshInFlight || state.developmentPlanBusy || state.developmentPlanLoading ||
       Date.now() - deliverableWorkflowLastRefreshAt < 5000) return;
   deliverableWorkflowLastRefreshAt = Date.now();
   deliverableWorkflowRefreshInFlight = true;
   const requestGeneration = deliverableWorkflowRequestGeneration;
   const editGeneration = deliverableWorkflowEditGeneration;
   try {
+    if (plan?.run_id) {
+      if (plan.swarm_id !== swarmId || plan.state === "merged" || plan.state === "failed" || state.historyBrowsingMode) return;
+      const updated = await callDevelopmentPlan("status", { run_id: plan.run_id });
+      if (state.snapshot?.swarm?.id !== swarmId || state.developmentPlanReceipt !== plan ||
+          state.developmentPlanBusy || state.developmentPlanLoading || updated.run_id !== plan.run_id) return;
+      if (updated.candidate_sha !== plan.candidate_sha) state.developmentPlanEvidence = "";
+      if (JSON.stringify(plan) !== JSON.stringify(updated)) {
+        state.developmentPlanReceipt = updated;
+        render();
+      }
+      return;
+    }
     const latest = await callDeliverableWorkflow("get");
     if (state.snapshot?.swarm?.id !== swarmId || state.deliverableWorkflowDirty || state.deliverableWorkflowBusy ||
         !state.deliverableWorkflow || requestGeneration !== deliverableWorkflowRequestGeneration ||
@@ -2921,7 +2963,8 @@ async function refreshDeliverableWorkflowRun(): Promise<void> {
     render();
   } catch (err) {
     if (state.snapshot?.swarm?.id === swarmId) {
-      state.deliverableWorkflowError = err instanceof Error ? err.message : String(err);
+      if (plan?.run_id && state.developmentPlanReceipt === plan) state.developmentPlanError = err instanceof Error ? err.message : String(err);
+      else state.deliverableWorkflowError = err instanceof Error ? err.message : String(err);
       render();
     }
   } finally {
@@ -3334,6 +3377,7 @@ function renderFlow(snap: DashboardSnapshot): string {
   const goal = snap.plan?.goal.line || snap.team?.goal;
   return `<div class="tab-scroll-pane flow-pane">
     <nav class="segmented flow-tabs" aria-label="${esc(t("flow"))}">${sections.map(([section, label]) => `<button type="button" data-action="set-flow-section" data-section="${section}" aria-pressed="${state.flowSection === section}">${label}</button>`).join("")}</nav>
+    ${state.flowSection === "workflow" && !state.historyBrowsingMode ? renderWorkflowAttention(snap, state.developmentPlanReceipt, state.deliverableWorkflow?.run) : ""}
     ${state.flowSection === "graph" ? renderGraph(snap) : state.flowSection === "timeline" ? renderFlowTimeline(snap, state.timeline, isReadOnly()) : state.flowSection === "workflow" ? renderTaskWorkflow() : renderDeliverablesPanel(snap, isReadOnly())}
     ${snap.plan || goal ? `<details class="flow-goal"><summary><strong>${tr("任务目标与分解", "Objective and plan")}</strong>${goal ? `<span>${esc(goal)}</span>` : ""}</summary>
       ${snap.plan ? renderOkrPanel(snap) : ""}</details>` : ""}</div>`;
@@ -3995,7 +4039,7 @@ function render(boardJumpSeq?: number): void {
   if (!sameSwarm) {
     const planSwitchedToItsRun = Boolean(state.developmentPlanReceipt?.run_id && state.developmentPlanReceipt.run_id === snap.swarm?.id);
     state.deliverableWorkflow = null;
-    state.deliverableWorkflowOpen = false;
+    state.deliverableWorkflowOpen = planSwitchedToItsRun;
     state.deliverableWorkflowLoading = false;
     state.deliverableWorkflowBusy = false;
     state.deliverableWorkflowDirty = false;
@@ -4006,7 +4050,7 @@ function render(boardJumpSeq?: number): void {
     state.deliverableWorkflowContextOpen = false;
     state.deliverableWorkflowSelectedStep = null;
     if (planSwitchedToItsRun) {
-      const conversationId = snap.active_conversation_id || state.conversationId;
+      const conversationId = developmentPlanConversationId();
       if (conversationId) state.developmentPlanLoadedFor = developmentPlanContextKey(conversationId, snap.swarm?.id);
       state.developmentPlanMode = "multi";
     } else {
@@ -5033,19 +5077,10 @@ function bindDomEvents(): void {
   });
   document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-dev-plan-field]").forEach((input) => {
     if (input.dataset.devPlanReplacementReview) return;
-    const handle = () => updateDevelopmentPlanDraftInput(input);
-    input.addEventListener("input", handle);
-    input.addEventListener("change", handle);
+    input.addEventListener(input.matches('select, [type="checkbox"]') ? "change" : "input", () => updateDevelopmentPlanDraftInput(input));
   });
   document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-dev-plan-material-field]").forEach((input) => {
-    const handle = () => updateDevelopmentPlanMaterialInput(input);
-    input.addEventListener("input", handle);
-    input.addEventListener("change", handle);
-  });
-  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-dev-plan-material-field]").forEach((input) => {
-    const handle = () => updateDevelopmentPlanMaterialInput(input);
-    input.addEventListener("input", handle);
-    input.addEventListener("change", handle);
+    input.addEventListener(input.type === "checkbox" ? "change" : "input", () => updateDevelopmentPlanMaterialInput(input));
   });
   document.querySelectorAll<HTMLTextAreaElement>("[data-dev-plan-evidence]").forEach((input) => {
     input.addEventListener("input", () => {
@@ -5497,7 +5532,7 @@ function bindDomEvents(): void {
         return;
       }
       if (action === "dev-plan-use-legacy") {
-        if (state.developmentPlanReceipt?.run_id) return;
+        if (state.developmentPlanBusy || state.developmentPlanLoading || state.developmentPlanReceipt?.run_id) return;
         if ((state.developmentPlanDirty || state.developmentPlanPreviewId) && !window.confirm(tr(
           "返回现有技术协作流程会丢弃当前未启动的多人分工及预览。继续吗？",
           "Returning to the existing workflow discards this unstarted multi-seat plan and preview. Continue?",
@@ -5558,11 +5593,18 @@ function bindDomEvents(): void {
         });
         return;
       }
+      if (action === "dev-plan-suggest") { await runDevelopmentPlanAction("suggest"); return; }
       if (action === "dev-plan-preview") { await runDevelopmentPlanAction("preview"); return; }
       if (action === "dev-plan-start") { await runDevelopmentPlanAction("start"); return; }
-      if (action === "dev-plan-refresh") { await loadDevelopmentPlanStatus(false); return; }
+      if (action === "dev-plan-refresh") { await loadDevelopmentPlanStatus(false, true); return; }
       if (action === "dev-plan-advance") {
-        await runDevelopmentPlanAction("advance", { ...(btn.dataset.task ? { task_id: btn.dataset.task } : {}) });
+        const task = state.developmentPlanReceipt?.tasks?.find(t => t.id === btn.dataset.task);
+        if (btn.dataset.task && !task) return;
+        if (task?.write_outcome_unknown && (!task.trigger || !window.confirm(tr(
+          `写入 #${task.trigger} 的结果未知。已核对工作区和外部副作用，确认可以重新派发「${task.title}」？`,
+          `Write #${task.trigger} has an unknown outcome. Have you checked the worktree and external effects and confirmed it is safe to retry “${task.title}”?`)))) return;
+        await runDevelopmentPlanAction("advance", task ? { task_id: task.id, expected_attempt: task.attempt ?? 0,
+          expected_sha: task.sha ?? task.base_sha, ...(task.write_outcome_unknown ? { inspected_trigger: task.trigger } : {}) } : {});
         return;
       }
       if (action === "dev-plan-advance-review" && btn.dataset.review) {
@@ -5570,9 +5612,12 @@ function bindDomEvents(): void {
         const select = Array.from(document.querySelectorAll<HTMLSelectElement>("[data-dev-plan-replacement-review]"))
           .find((item) => item.dataset.devPlanReplacementReview === reviewId);
         const reviewTask = state.developmentPlanReceipt?.tasks?.find((task) => task.reviews.some((review) => review.id === reviewId));
-        const replacementId = select?.value || reviewTask?.reviews.find((review) => review.id === reviewId)?.staff_id;
+        const review = (reviewTask?.reviews ?? state.developmentPlanReceipt?.integration_reviews)?.find(r => r.id === reviewId);
+        if (!review) return;
+        const replacementId = select?.value || review.staff_id;
         await runDevelopmentPlanAction("advance", {
           review_id: reviewId,
+          expected_attempt: review.attempt, expected_sha: review.sha ?? undefined,
           ...(reviewTask ? { task_id: reviewTask.id } : {}),
           ...(replacementId ? { replacement_staff_id: replacementId } : {}),
         });
@@ -6292,7 +6337,7 @@ function bindDomEvents(): void {
           if (!state.deliverableWorkflow) void loadDeliverableWorkflow();
           const conversationId = developmentPlanConversationId();
           const key = conversationId ? developmentPlanContextKey(conversationId, state.snapshot?.swarm?.id) : null;
-          if (key && state.developmentPlanLoadedFor !== key) void loadDevelopmentPlanStatus(false);
+          if (key && (state.developmentPlanLoadedFor !== key || state.developmentPlanReceipt?.run_id)) void loadDevelopmentPlanStatus(false, true);
         }
         render();
         return;
@@ -7428,6 +7473,7 @@ function bindDomEvents(): void {
 function shouldDeferPoll(): boolean {
   if (
     teamBusy ||
+    state.developmentPlanBusy ||
     preferencesBusy ||
     isImeComposing ||
     state.actionInFlight ||

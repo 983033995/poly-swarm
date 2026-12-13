@@ -1336,7 +1336,19 @@ if (process.argv[2] === "app-server") {
       const post = (path: string, body: Record<string, unknown>) => sendRawHttp({
         method: "POST", path, headers: writeHeaders, body: JSON.stringify(body),
       });
-      const other = await engine.createSwarm({ title: "Other session", repo_root: dataDir });
+      const linkRoot = makeTempDir("poly-http-link-");
+      const other = await engine.createSwarm({ title: "Other session", repo_root: linkRoot, conversation_id: "link-window" });
+      const linked = async (query: string): Promise<DashboardSnapshot> =>
+        JSON.parse((await get(`/api/dashboard?swarm_id=${other.id}&${query}`)).body);
+      const fromLink = await linked("surface=workbench");
+      assert.equal(fromLink.development_conversation_id, "link-window");
+      assert.equal(fromLink.active_conversation_id, null, "a task link must not select the host's active chat");
+      assert.equal((await linked("surface=global")).development_conversation_id, undefined);
+      assert.equal((await linked("surface=workbench&conversation_id=another")).development_conversation_id, undefined);
+      assert.equal(db.getSessionBinding("another"), null);
+      const next = await engine.createSwarm({ title: "New wave", repo_root: linkRoot, conversation_id: "link-window" });
+      assert.equal((await linked("surface=workbench")).development_conversation_id, undefined, "old URLs cannot borrow a newer binding");
+      assert.equal(db.getSessionBinding("link-window")?.active_swarm_id, next.id);
       const active = await engine.createSwarm({ title: "Current session", repo_root: dataDir });
       const teamId = active.team_id!;
       db.addWorker({
@@ -2746,6 +2758,14 @@ it("wires multi-seat development plans through model MCP, app MCP, and the prote
     );
     assert.equal(deniedInChat.isError, true);
     assert.match(deniedInChat.content[0]?.text ?? "", /工作台/);
+    const retryWrite = { op: "advance", run_id: "missing", task_id: "first", inspected_trigger: 42, expected_attempt: 0 };
+    const host = { _meta: { conversationId: "chat-dev-plan" } };
+    const fromChat = await registered.poly_development_plan!.handler({ ...retryWrite, action_token: engine.getUiActionToken() }, host);
+    assert.equal(fromChat.isError, true);
+    assert.match(fromChat.content[0]?.text ?? "", /写入结果未知.*工作台/);
+    const noToken = await registered.app_development_plan!.handler(retryWrite, host);
+    assert.equal(noToken.isError, true);
+    assert.match(noToken.content[0]?.text ?? "", /Forbidden action token/);
     const appConfirm = (action_token?: string) => registered.app_development_plan!.handler(
       { ...mutation, ...(action_token ? { action_token } : {}) }, { _meta: { conversationId: "chat-dev-plan" } },
     );

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, it } from "node:test";
 import {
+  changedPaths,
   confirmDevelopmentCandidate,
   developmentCandidateRef,
   integrateDevelopmentCommit,
@@ -81,6 +82,18 @@ it("pins a named base and rejects dirty, wrong-base, or out-of-scope submissions
   await assert.rejects(readDevelopmentSubmission(task, "task/api", base, ["../"]), /Write scopes cannot contain/);
   fs.writeFileSync(path.join(task, "untracked.txt"), "not committed");
   await assert.rejects(readDevelopmentSubmission(task, "task/api", base, ["src/api/"]), /must be clean/);
+});
+
+it("lists both rename paths from the pinned objects, not the checkout or replacement refs", async () => {
+  const repo = tempRoot();
+  const base = initRepo(repo);
+  const renamed = "new\nname.md";
+  git(repo, "mv", "README.md", renamed);
+  git(repo, "commit", "-m", "rename");
+  const target = git(repo, "rev-parse", "HEAD");
+  git(repo, "replace", target, base);
+  fs.writeFileSync(path.join(repo, "unrelated.txt"), "not in commit");
+  assert.deepEqual(await changedPaths(repo, base, target), ["README.md", renamed]);
 });
 
 it("fast-forwards a clean dependent author workspace to the exact candidate", async () => {

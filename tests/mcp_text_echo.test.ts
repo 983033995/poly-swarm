@@ -436,6 +436,43 @@ describe("per-operation text summaries expose core fields and stay whitelisted",
     assertWhitelisted(text);
   });
 
+  it("echoes preview-only dispatch constraints and selected agent settings in text-only hosts", () => {
+    const text = textOfSections(formatDevelopmentPlanText({
+      state: "ready", preview_id: "preview-1",
+      tasks: [
+        { id: "api", state: "waiting", author_staff_id: "one", workspace_mode: "branch", initial_dispatch: { kind: "first_batch" } },
+        { id: "ui", state: "waiting", depends_on: ["api"], initial_dispatch: { kind: "dependencies" } },
+        { id: "doc", state: "waiting", initial_dispatch: { kind: "author_busy", task_id: "api" } },
+        { id: "extra", state: "waiting", initial_dispatch: { kind: "author_limit", limit: 3 } },
+      ],
+      preview_seats: [{ staff_id: "one", backend: "codex", model: "alpha", effort: "high", ...poison }],
+      agent_contracts: [{ staff_id: "one", protocol: "headless_cli", supports_resume: true, approval_bridge: false,
+        readonly_tier: null, commit_qualified: { new: true, resumed: false }, ...poison }],
+      review_policy: { source: "fixed_commit_diff", patch_limit_bytes: 24576, trigger_limit_bytes: 28672,
+        commands_allowed: false, integration_basis: "base_to_candidate", ...poison },
+    }));
+    for (const value of ["author=one", "workspace=branch", "initial=first_batch", "initial=dependencies:api",
+      "initial=author_busy:api", "initial=author_limit:3", "staff_id=one", "backend=codex", "model=alpha", "effort=high",
+      "git_commit_new=true", "git_commit_resumed=false", "protocol=headless_cli", "approval_bridge=false", "patch_limit_bytes=24576"]) {
+      assert.ok(text.includes(value), value);
+    }
+    assertWhitelisted(text);
+  });
+
+  it("shows usable assignment IDs and bound pending actions without leaking private inputs", () => {
+    const review = { id: "item-1", staff_id: "critic", scope: "Review API", required: true, state: "waiting", ...poison };
+    const text = textOfSections(formatDevelopmentPlanText({ state: "suggested", tasks: [{ id: "api", state: "waiting",
+      author_staff_id: "writer", initial_dispatch: { kind: "first_batch" }, reviews: [review], ...poison }] }));
+    for (const s of ["Draft only", "author=writer", "review_id=item-1", "required=true", "Review API"]) assert.ok(text.includes(s), s);
+    assertWhitelisted(text);
+    const sha = "a".repeat(40);
+    const pending = textOfSections(formatDevelopmentPlanText({ state: "blocked", pending_actions: [{ next: "resume_review",
+      owner: "reviewer", review_id: "item-1", staff_id: "critic", attempt: 2, trigger: 4, sha, ...poison }],
+      integration_reviews: [{ ...review, sha, state: "blocked", patch_bytes: 301, block_reason: "evidence_missing" }] }));
+    for (const s of ["next=resume_review", "owner=reviewer", "attempt=2", "trigger=4", sha, "patch_bytes=301", "block=evidence_missing"]) assert.ok(pending.includes(s), s);
+    assertWhitelisted(pending);
+  });
+
   it("development_plan", () => {
     const text = textOfSections(formatDevelopmentPlanText({
       state: "running", preview_id: "preview-abc", run_id: "run-1", swarm_id: "sw-1", title: "Echo",

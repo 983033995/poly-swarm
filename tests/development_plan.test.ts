@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB } from "../src/core/db.js";
 import { developmentPlanAction, developmentRunKey } from "../src/core/development_plan.js";
 import { developmentCandidateRef } from "../src/core/development_git.js";
+import { teamTaskRecoveryKey } from "../src/core/staff_scheduler.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
 import { runGit } from "../src/core/worktree.js";
 import type { BackendId } from "../src/shared/types.js";
@@ -122,6 +124,8 @@ it("runs independent authors and review obligations concurrently and gates an ex
     for (const [backend, id, model, vendor, role] of [
       ["codex", "author-a", "gpt-6.2-sol", "openai", "author"],
       ["codex", "author-b", "gpt-6.2-sol", "openai", "author"],
+      ["codex", "author-c", "gpt-6.2-sol", "openai", "author"],
+      ["codex", "author-d", "gpt-6.2-sol", "openai", "author"],
       ["grok", "review-a", "grok-4.7", "xai", "verifier"],
       ["codebuddy", "review-b", "deepseek-v4.1-flash", "deepseek", "verifier"],
     ] as const) {
@@ -148,6 +152,7 @@ it("runs independent authors and review obligations concurrently and gates an ex
       op, conversation_id: "fixture-conversation", repo_root: repo, ...extras,
     });
     await assert.rejects(call("preview", { plan }), /缺少当前仓库的真实 Git 提交资格/);
+    await assert.rejects(call("suggest", { plan }), /Git 提交资格/);
     assert.equal(engine.db.getSessionBinding("fixture-conversation")?.active_swarm_id ?? null, null,
       "an unqualified preview creates no swarm or employee workers");
     const calibrationSwarm = await engine.createSwarm({ title: "Git commit qualification", repo_root: repo,
@@ -155,6 +160,32 @@ it("runs independent authors and review obligations concurrently and gates an ex
     await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author-a");
     await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author-b");
     const hasQualification = engine.hasGitCommitQualification.bind(engine);
+    const open = { ...plan, tasks: plan.tasks.map((task, i) => ({ ...task,
+      author_staff_id: i === 1 ? "author-b" : undefined, reviews: i === 0 ? task.reviews : undefined })), integration_reviews: [] };
+    const suggested = await call("suggest", { plan: open });
+    assert.ok("preview_seats" in suggested && !("preview_id" in suggested));
+    assert.equal(suggested.state, "suggested");
+    assert.deepEqual(suggested.tasks.slice(0, 2).map(t => t.author_staff_id), ["author-a", "author-b"]);
+    assert.deepEqual(suggested.tasks[0]!.reviews.map(r => r.staff_id), ["review-a", "review-b"]);
+    assert.equal(suggested.integration_reviews[0]?.required, true);
+    assert.equal(suggested.review_policy.patch_limit_bytes, 24 * 1024);
+    assert.equal(suggested.review_policy.trigger_limit_bytes, 28 * 1024);
+    assert.equal(suggested.review_policy.commands_allowed, false);
+    await assert.rejects(call("suggest", { plan: { ...open, tasks: [{ ...open.tasks[0], objective: "甲".repeat(2000),
+      paths: Array.from({ length: 20 }, (_, i) => `file-${i}-${"中".repeat(200)}`) }], acceptance: Array(12).fill("验".repeat(500)) } }), /完整简报超过 28 KiB/);
+    assert.ok(suggested.agent_contracts.find(c => c.staff_id === "author-a")?.commit_qualified?.resumed);
+    assert.ok(suggested.agent_contracts.every(c => c.protocol === "headless_cli"));
+    assert.ok(!JSON.stringify(suggested).includes("PRIVATE-") && !JSON.stringify(suggested).includes(repo));
+    await assert.rejects(call("preview", { plan: open }));
+    await assert.rejects(call("start", { plan: open, request_id: "no-preview" }));
+    await assert.rejects(call("suggest", { plan: { ...plan, tasks: [{ ...plan.tasks[0], author_staff_id: "author-d" }] } }), /author-d.*未替换/);
+    for (const op of ["preview", "suggest"]) {
+      await assert.rejects(call(op, { plan: { ...plan, integration_reviews: [review("ir", "review-a", { requires: ["workspace_shell"] })] } }), /ir.*workspace_shell.*禁止执行命令/);
+      await assert.rejects(call(op, { plan: { ...plan, tasks: [{ ...plan.tasks[0], reviews: [review("cli", "review-a", { requires: ["git_read"] })] }] } }), /cli.*git_read/);
+      await assert.rejects(call(op, { plan: { ...plan, tasks: [{ ...plan.tasks[0], inputs: { requires: ["git_commit"], operation_scope: { git_commit: { path: "out.txt" } } } }] } }), /write scope/);
+    }
+    assert.equal(registry.calls.length, 0);
+    assert.equal(db.getSessionBinding("fixture-conversation")?.active_swarm_id ?? null, null);
     assert.equal(await hasQualification({ backend: "codex", staffId: "author-a", companyId: "author-a",
       model: "gpt-6.2-sol", effort: null, workspaceMode: "branch",
       repoRoot: repo, sessionLifecycle: "new" }), true);
@@ -162,6 +193,19 @@ it("runs independent authors and review obligations concurrently and gates an ex
     const preferredPreview = await call("preview", { plan }) as { tasks: Array<{ workspace_mode: string }> };
     assert.deepEqual(preferredPreview.tasks.map(task => task.workspace_mode), ["branch", "branch", "branch"],
       "branch is preferred when both isolated and shared workspace credentials are available");
+    // A dependency listed first must not reserve the author or consume a slot.
+    const extra = (id: string, author_staff_id: string) => ({
+      ...plan.tasks[1]!, id, author_staff_id, paths: [`${id}.txt`], reviews: [review(`${id}-review`, "review-a")],
+    });
+    const crowded = await call("preview", { plan: { ...plan, tasks: [
+      plan.tasks[2], plan.tasks[0], extra("another", "author-a"), plan.tasks[1], extra("docs", "author-c"), extra("fourth", "author-d"),
+    ] } });
+    assert.ok("preview_id" in crowded);
+    assert.deepEqual(crowded.tasks.map(task => task.initial_dispatch), [
+      { kind: "dependencies" }, { kind: "first_batch" }, { kind: "author_busy", task_id: "first" },
+      { kind: "first_batch" }, { kind: "first_batch" }, { kind: "author_limit", limit: 3 },
+    ]);
+    assert.ok(crowded.tasks.every(task => task.state === "waiting"));
     engine.hasGitCommitQualification = async input => input.workspaceMode === "share";
     const sharePreview = await call("preview", { plan }) as unknown as { preview_id: string; tasks: Array<{ workspace_mode: string }> };
     assert.deepEqual(sharePreview.tasks.map(task => task.workspace_mode), ["share", "share", "share"]);
@@ -183,6 +227,22 @@ it("runs independent authors and review obligations concurrently and gates an ex
     assert.equal(registry.calls.length, 0, "failed material preflight starts no worker");
     const preview = await call("preview", { plan });
     assert.ok("preview_id" in preview);
+    const previousBuddy = config.backends.codebuddy;
+    config.backends.codebuddy = { ...previousBuddy, protocol: "acp" };
+    const protocolChanged = await call("preview", { plan });
+    assert.ok("preview_id" in protocolChanged);
+    assert.notEqual(protocolChanged.preview_id, preview.preview_id);
+    const bridge = protocolChanged.agent_contracts.find(c => c.staff_id === "review-b");
+    assert.equal(bridge?.protocol, "acp");
+    assert.equal(bridge?.approval_bridge, true);
+    await assert.rejects(call("start", { plan, preview_id: preview.preview_id, request_id: "changed-transport" }), /重新预览/);
+    config.backends.codebuddy = previousBuddy;
+    assert.deepEqual(preview.tasks.map(task => task.initial_dispatch.kind), ["first_batch", "first_batch", "dependencies"]);
+    assert.deepEqual(preview.preview_seats.map(seat => seat.staff_id).sort(), ["author-a", "author-b", "review-a", "review-b"]);
+    assert.deepEqual(preview.preview_seats.find(seat => seat.staff_id === "review-a"), {
+      staff_id: "review-a", backend: "grok", model: "grok-4.7", effort: null,
+    });
+    assert.ok(preview.preview_seats.every(seat => Object.keys(seat).sort().join() === "backend,effort,model,staff_id"));
     const previewPayload = preview as unknown as { preview_id: string; tasks: Array<{workspace_mode?:string;author_input_summary?: unknown;reviews:Array<{input_summary?:unknown}>}>; integration_reviews:Array<{input_summary?:unknown}> };
     assert.equal(JSON.stringify(previewPayload).includes(authorExcerpt), false, "private source text is not returned in the plan preview");
     assert.equal(JSON.stringify(previewPayload).includes(reviewerExcerpt), false);
@@ -203,6 +263,9 @@ it("runs independent authors and review obligations concurrently and gates an ex
     assert.equal(JSON.stringify(run).includes(reviewerExcerpt), false);
     assert.equal(JSON.stringify(run).includes(integrationExcerpt), false);
     assert.equal(run.state, "running", JSON.stringify(run));
+    assert.ok(!("preview_seats" in run) && run.tasks.every(task => !("initial_dispatch" in task)));
+    assert.deepEqual(run.tasks.filter(t => t.state === "running").map(t => t.id),
+      preview.tasks.filter(t => t.initial_dispatch.kind === "first_batch").map(t => t.id));
     const replay = await call("start", start);
     assert.ok("swarm_id" in replay);
     assert.equal(replay.swarm_id, run.swarm_id);
@@ -244,6 +307,7 @@ it("runs independent authors and review obligations concurrently and gates an ex
     a.release("[done] first");
     const [checkA, checkB] = await Promise.all([take(`核对固定提交 ${aSha}`), take(`核对固定提交 ${aSha}`, 1)]);
     assert.ok(checkA.input.prompt.includes(reviewerExcerpt));
+    assert.ok(checkA.input.prompt.split("Current Trigger Message").at(-1)!.includes('"objective":"first task","paths":["first.txt"]'));
     assert.ok(!checkA.input.prompt.includes(authorExcerpt) && !checkA.input.prompt.includes(integrationExcerpt), "reviewer gets only its own private excerpt");
     assert.ok(!checkB.input.prompt.includes(authorExcerpt) && !checkB.input.prompt.includes(reviewerExcerpt) && !checkB.input.prompt.includes(integrationExcerpt), "other reviewer receives no private excerpt");
     assert.equal(checkA.input.mode, "readonly");
@@ -251,7 +315,18 @@ it("runs independent authors and review obligations concurrently and gates an ex
     assert.notEqual(checkA.id, checkB.id);
     assert.ok(checkA.input.prompt.includes("first revision"));
     const grokReview = [checkA, checkB].find(c => c.id === "grok")!.input;
-    assert.equal(grokReview.formalReview, true);
+    const assertReviewPacket = (input: AdapterRunInput, from: string, target: string, paths: string[]) => {
+      assert.equal(input.formalReview, true);
+      assert.match(input.prompt, /^Use the host-supplied Git diff/);
+      const trigger = input.prompt.split("Current Trigger Message").at(-1)!;
+      const manifest = trigger.match(/^宿主核验记录：(.*)$/m)?.[1];
+      assert.ok(manifest, "every managed reviewer receives the host's fixed-object inventory");
+      const patch = trigger.split(`--- BEGIN GIT DIFF from ${from} ---\n`)[1]?.split("\n--- END GIT DIFF ---")[0];
+      assert.ok(patch);
+      assert.deepEqual(JSON.parse(manifest), { base: from, target, changed_paths: paths,
+        patch_bytes: Buffer.byteLength(patch), patch_sha256: createHash("sha256").update(patch).digest("hex") });
+    };
+    for (const check of [checkA, checkB]) assertReviewPacket(check.input, base, aSha, ["first.txt"]);
     assert.doesNotMatch(grokReview.prompt, /Review the submitted Git object:/); // The plan already supplies its own pinned patch.
     assert.match(grokReview.prompt.split("Current Trigger Message").at(-1)!, /--- BEGIN GIT DIFF.*\n[\s\S]*\+first revision/);
     checkA.release(`[review_pass] commit: ${aSha}\nVerified first change`);
@@ -260,6 +335,7 @@ it("runs independent authors and review obligations concurrently and gates an ex
     assert.equal(await git(repo, "rev-parse", developmentCandidateRef(run.swarm_id)), base);
     checkB.release(`[review_fail] commit: ${aSha}\nDoes not meet the [review_pass] conditions`);
     await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "failed") || undefined, "Expected first submission rejected");
+    assert.ok((await status()).pending_actions.some(a => a.next === "revise" && a.owner === "author" && a.sha === aSha));
     await assert.rejects(call("advance", { task_id: "first", review_id: "first-compatibility", replacement_staff_id: "review-a" }),
       /该版本被退回/);
     await waitFor(async () => {
@@ -274,12 +350,15 @@ it("runs independent authors and review obligations concurrently and gates an ex
     newA.release(`[review_pass] commit: ${aSha}\nWrong revision`);
     newB.release(`[review_pass] commit: ${aNew}\nVerified`);
     const recheck = await waitFor(async () => (await status()).tasks[0]?.reviews.find(r => r.state === "blocked"), "Expected stale review to block");
+    assert.ok((await status()).pending_actions.some(a => a.next === "resume_review" && a.review_id === recheck.id && a.sha === aNew));
+    await assert.rejects(call("advance", { task_id: "first", review_id: recheck.id, expected_sha: aSha }), /尝试已变化|正在更新/);
     assert.equal((await status()).tasks[2]?.state, "waiting");
     await waitFor(async () => {
       try { return await call("advance", { task_id: "first", review_id: recheck.id }); }
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
     }, "Expected retry of only the missing review");
     const corrected = await take(`核对固定提交 ${aNew}`, 2);
+    assertReviewPacket(corrected.input, base, aNew, ["first.txt"]);
     corrected.release(`[review_pass] commit: ${aNew}\nVerified`);
     const d = await take("执行子任务：Dependent");
     const integratedA = (await status()).tasks[0]?.integrated_sha;
@@ -294,7 +373,9 @@ it("runs independent authors and review obligations concurrently and gates an ex
     (await take(`核对固定提交 ${dSha}`)).release(`[review_pass] commit: ${dSha}\nVerified dependent diff`);
     const candidate = await waitFor(async () => (await status()).candidate_sha, "Expected combined candidate");
     const integration = await take(`核对固定提交 ${candidate}`);
+    assertReviewPacket(integration.input, base, candidate, ["first.txt", "second.txt", "third.txt"]);
     assert.ok(integration.input.prompt.includes(integrationExcerpt));
+    assert.ok(integration.input.prompt.split("Current Trigger Message").at(-1)!.includes('"objective":"Deliver isolated changes","acceptance":["All three files present"]'));
     assert.ok(!integration.input.prompt.includes(authorExcerpt) && !integration.input.prompt.includes(reviewerExcerpt), "integration reviewer gets only its own private excerpt");
     await assert.rejects(call("confirm", { expected_sha: candidate }), /必需审核|正在更新/);
     await assert.rejects(call("verify", { expected_sha: base, evidence: "wrong base" }), /候选 SHA|正在更新/);
@@ -308,6 +389,8 @@ it("runs independent authors and review obligations concurrently and gates an ex
     const noEvidence = await take(`核对固定提交 ${candidate}`, 1);
     noEvidence.release(`[review_pass] commit: ${candidate}`);
     await waitFor(async () => (await status()).integration_reviews[0]?.state === "blocked" || undefined, "Expected verdict without evidence to block");
+    await assert.rejects(call("advance", { review_id: "integration-review", replacement_staff_id: "review-b" }), /原审核员续审/);
+    await assert.rejects(call("advance", { review_id: "integration-review", expected_attempt: 0, expected_sha: candidate }), /尝试已变化/);
     await waitFor(async () => {
       try { return await call("advance", { review_id: "integration-review" }); }
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
@@ -332,6 +415,7 @@ it("runs independent authors and review obligations concurrently and gates an ex
     }, "Expected integration review retry on a stable checkout");
     (await take(`核对固定提交 ${candidate}`, 4)).release(`[review_pass] commit: ${candidate}\nVerified the complete integrated diff`);
     await waitFor(async () => (await status()).integration_reviews[0]?.state === "passed" || undefined, "Expected integrated review");
+    assert.deepEqual((await status()).pending_actions, [{ next: "verify", owner: "user", sha: candidate }]);
     await assert.rejects(call("confirm", { expected_sha: candidate }), /集成验收|正在更新/);
     // Verify the candidate's exact committed contents before registering evidence.
     for (const [file, contents] of [["first.txt", "second revision"], ["second.txt", "second"], ["third.txt", "dependent"]]) {
@@ -342,10 +426,114 @@ it("runs independent authors and review obligations concurrently and gates an ex
       try { return await call("verify", { expected_sha: candidate, evidence: "git show verified all three exact candidate blobs" }); }
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
     }, "Expected validation receipt");
+    assert.deepEqual((await status()).pending_actions, [{ next: "confirm", owner: "user", sha: candidate }]);
     const merged = await call("confirm", { expected_sha: candidate });
     assert.equal(merged.state, "merged");
     assert.equal(await head(repo), candidate);
     assert.equal(await git(repo, "status", "--porcelain"), "");
+  } finally {
+    for (const fixture of registry.calls) fixture.release("[blocked] fixture concluded");
+    engine.shutdown();
+    await delay(80);
+    db.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("inspects uncertain writes once and blocks a cumulative patch even when each review fit separately", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "poly-dev-cumulative-"));
+  const repo = await fs.realpath(dir);
+  const db = new PolySwarmDB(path.join(repo, ".fixture-data"));
+  const registry = new LocalRegistry();
+  const config = loadPolySwarmConfig(path.join(repo, ".fixture-config.json"));
+  const engine = new PolySwarmEngine({ db, config, registry });
+  const git = async (...args: string[]) => (await runGit(repo, args)).stdout.trim();
+  try {
+    await git("init", "-b", "main");
+    await git("config", "user.name", "Poly Fixture");
+    await git("config", "user.email", "fixture@example.invalid");
+    await fs.writeFile(path.join(repo, ".gitignore"), ".fixture-data/\n.poly-swarm/\n");
+    await git("add", ".gitignore");
+    await git("commit", "-m", "fixture");
+    const base = await git("rev-parse", "HEAD");
+    for (const [backend, id, model, vendor, role] of [
+      ["codex", "writer", "gpt-6.2-sol", "openai", "author"],
+      ["grok", "auditor", "grok-4.7", "xai", "verifier"],
+    ] as const) {
+      const profileDir = path.join(repo, ".fixture-data", id);
+      await fs.mkdir(profileDir);
+      db.upsertCompany({ id, backend, name: id, default_model: model, vendor_family: vendor, profile_dir: profileDir });
+      db.upsertBackendHealth(await registry.get(backend).checkHealth());
+      engine.upsertStaffMember({ id, company_id: id, name: id, backend, model, role, capability: role });
+    }
+    const calibration = await engine.createSwarm({ title: "Qualification", repo_root: repo, conversation_id: "calibration" });
+    await qualifyAuthor(engine, registry, config, repo, calibration.id, "writer");
+    const call = (op: string, extras: Record<string, unknown> = {}) =>
+      developmentPlanAction(engine, { op, conversation_id: "cumulative", repo_root: repo, ...extras });
+    const status = async () => {
+      const result = await call("status");
+      assert.ok("swarm_id" in result);
+      return result;
+    };
+    const draft = { title: "Two patches", goal: "Deliver both files", acceptance: ["Both reviewed"],
+      tasks: ["first", "second"].map((id, index) => ({ id, title: id, objective: `Write ${id}.txt`,
+        paths: [`${id}.txt`], depends_on: index ? ["first"] : [] })) };
+    const proposed = await call("suggest", { plan: draft });
+    assert.ok("preview_seats" in proposed && proposed.state === "suggested");
+    const toSpec = ({ id, staff_id, required, scope }: typeof proposed.integration_reviews[number]) => ({ id, staff_id, required, scope });
+    const plan = { ...draft, tasks: draft.tasks.map((task, i) => ({ ...task,
+      author_staff_id: proposed.tasks[i]!.author_staff_id, reviews: proposed.tasks[i]!.reviews.map(toSpec) })),
+      integration_reviews: proposed.integration_reviews.map(toSpec) };
+    const preview = await call("preview", { plan });
+    assert.ok("preview_id" in preview);
+    const run = await call("start", { plan, preview_id: preview.preview_id, request_id: "bounded" });
+    assert.ok("swarm_id" in run && run.state === "running");
+    const take = (needle: string) => waitFor(() => registry.calls.find(c =>
+      c.input.prompt.split("Current Trigger Message").at(-1)?.includes(needle)), `Expected ${needle}`);
+    const first = await take("执行子任务：first");
+    const trigger = run.tasks[0]!.trigger!;
+    const key = teamTaskRecoveryKey(run.swarm_id, "dev-1");
+    db.setAppKv(key, { trigger_seq: trigger, recovery_seq: null, recorded_at: Date.now(), resolved_seq: null });
+    first.release("[blocked] interrupted");
+    await waitFor(async () => (await status()).tasks[0]?.write_outcome_unknown, "Expected unknown write");
+    assert.equal((await status()).pending_actions[0]?.next, "inspect_write");
+    assert.equal((await status()).pending_actions[0]?.owner, "user");
+    const retry = { task_id: "first", expected_attempt: 0, expected_sha: base };
+    await assert.rejects(call("advance", retry), /写入结果未知/);
+    await assert.rejects(call("advance", { ...retry, inspected_trigger: trigger + 1 }), /尝试已变化/);
+    const dirty = path.join(first.input.cwd, "unverified.txt");
+    await fs.writeFile(dirty, "preserve");
+    await assert.rejects(call("advance", { ...retry, inspected_trigger: trigger }), /原工作区已变化/);
+    assert.equal(await fs.readFile(dirty, "utf8"), "preserve");
+    assert.equal(registry.calls.length, 1);
+    await fs.unlink(dirty);
+    await call("advance", { ...retry, inspected_trigger: trigger });
+    const repair = await take("返修 first");
+    assert.equal(db.getAppKv<{ resolved_seq: number }>(key)?.resolved_seq, (await status()).tasks[0]!.trigger);
+    await assert.rejects(call("advance", { ...retry, inspected_trigger: trigger }), /不能返修|尝试已变化/);
+    for (const id of ["first", "second"]) {
+      const writer = id === "first" ? repair : await take("执行子任务：second");
+      const sha = await commitWorkerFile(writer.input, `${id}.txt`, "中".repeat(4800) + "\n");
+      writer.release(`[done] ${id}`);
+      const reviewer = await take(`核对固定提交 ${sha}`);
+      reviewer.release(`[review_pass] commit: ${sha}\nVerified ${id} and scope.`);
+    }
+    const blocked = await waitFor(async () => {
+      const s = await status();
+      return s.integration_reviews[0]?.block_reason === "patch_too_large" ? s : undefined;
+    }, "Expected cumulative patch limit");
+    assert.equal(blocked.state, "blocked");
+    assert.ok(blocked.tasks.every(t => t.state === "integrated" && t.reviews[0]!.patch_bytes! <= 24576));
+    const review = blocked.integration_reviews[0]!;
+    assert.equal(review.sha, blocked.candidate_sha);
+    assert.ok(review.patch_bytes! > 24576);
+    assert.equal(review.patch_bytes, Buffer.byteLength((await runGit(repo, ["diff", "--binary", base, review.sha!, "--"])).stdout));
+    assert.match(review.error!, /集成累计审核.*字节.*24 KiB/);
+    assert.equal(blocked.pending_actions[0]?.next, "replan");
+    assert.equal(registry.calls.filter(c => c.input.mode === "readonly").length, 2);
+    await assert.rejects(call("advance", { review_id: review.id, replacement_staff_id: "someone" }), /不能靠换人/);
+    await assert.rejects(call("verify", { expected_sha: blocked.candidate_sha, evidence: "too early" }), /必需审核/);
+    assert.equal(await git("rev-parse", "HEAD"), base);
   } finally {
     for (const fixture of registry.calls) fixture.release("[blocked] fixture concluded");
     engine.shutdown();

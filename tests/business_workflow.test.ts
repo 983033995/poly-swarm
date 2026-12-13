@@ -48,6 +48,7 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
   failOptionsOnce = true;
   failChallengeOnce = false;
   failResearchReportOnce = false;
+  progressOnly = false;
   emptyMemoOnce = false;
 
   override get(id: BackendId): WorkerAdapter {
@@ -67,6 +68,10 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
           companyId: input.companyProfile?.companyId,
           prompt: input.prompt,
         });
+        if (this.progressOnly) {
+          const result = await fixture.runTurn({ ...input, prompt: '[MOCK:{"text":"[done] interim message"}]' });
+          return { ...result, finalReply: null };
+        }
         if (stepId === "options_analysis" && this.failOptionsOnce) {
           this.failOptionsOnce = false;
           return fixture.runTurn({
@@ -117,6 +122,35 @@ class WorkflowFixtureRegistry extends AdapterRegistry {
 }
 
 describe("business deliverable workflow", () => {
+  it("blocks progress-only replies before passing content to downstream research steps", async () => {
+    const repo = await tempRepo(), data = fs.mkdtempSync(path.join(os.tmpdir(), "poly-business-progress-"));
+    const db = new PolySwarmDB(data), registry = new WorkflowFixtureRegistry();
+    registry.progressOnly = true;
+    const engine = new PolySwarmEngine({ db, registry, config: loadPolySwarmConfig("/no-business-progress-config") });
+    try {
+      db.upsertCompany({ id: "co", backend: "grok", name: "Research", vendor_family: "xai", default_model: "grok-4.7" });
+      engine.upsertStaffMember({ id: "reader", name: "Reader", backend: "grok", model: "grok-4.7", role: "researcher", capability: "research", company_id: "co" });
+      const swarm = await engine.createSwarm({ title: "Missing reply", repo_root: repo });
+      const draft = createBuiltinWorkflowDraft("analysis_research", "Check evidence");
+      draft.objective = "Investigate the contract";
+      draft.acceptance = ["Identify limitations"];
+      db.setAppKv(`deliverable_draft:${swarm.id}`, { draft, revision: 0 });
+      startBusinessRun(engine, swarm.id, draft, "progress", 0);
+      await waitUntil(() => getBusinessRun(engine, swarm.id)?.status !== "running");
+      const run = getBusinessRun(engine, swarm.id)!;
+      const first = run.steps.find(step => step.id === "research_scope")!;
+      assert.equal(run.status, "blocked", JSON.stringify(run));
+      assert.equal(first.evidence_missing, true);
+      assert.equal(first.output, null);
+      assert.match(first.error!, /最终回复/);
+      assert.equal(registry.calls.length, 1);
+      assert.doesNotMatch(JSON.stringify(run), /interim message/);
+    } finally {
+      await engine.shutdown(); db.close();
+      fs.rmSync(repo, { recursive: true, force: true }); fs.rmSync(data, { recursive: true, force: true });
+    }
+  });
+
   it("keeps step-specific sources private and stops the original business run for missing personal evidence", async () => {
     const repo=await tempRepo(), data=fs.mkdtempSync(path.join(os.tmpdir(),"poly-business-proof-"));
     const db=new PolySwarmDB(data), registry=new WorkflowFixtureRegistry();

@@ -301,13 +301,17 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
       assert.equal(fs.readFileSync(path.join(repo, "app.ts"), "utf8"), "export const v = 2;\n");
       await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "isolated")?.status === "completed");
       // Cold recovery after intervening board traffic still gets the original assigned scope.
-      for (let n = 0; n < 45; n++) db.postBoardMessage({ swarm_id: swarm.id, sender: "coordinator", text: "unrelated" });
+      for (let n = 0; n < 45; n++) db.postBoardMessage({ swarm_id: swarm.id, sender: "coordinator", text: `context-${n} ${"多".repeat(1500)}` });
       const trigger = db.postBoardMessage({ swarm_id: swarm.id, sender: "coordinator", text: "Resume from checked state." }).message;
       const cold = { ...db.getWorker(swarm.id, worker.name)!, session_id: null, needs_handoff: 1, last_read_seq: trigger.seq - 1 };
       const prompt = (engine as unknown as { buildWorkerPrompt(s: typeof swarm, w: typeof cold, t: typeof trigger): {prompt: string} })
         .buildWorkerPrompt(swarm, cold, trigger).prompt;
       assert.match(prompt, /Original assignment .*Check the committed fixture/s);
       assert.match(prompt, /Current Trigger Message .*Resume from checked state/s);
+      assert.equal(prompt.split("Resume from checked state.").length, 2);
+      assert.match(prompt, /Recent visible history: 3\/39 .*omitted/);
+      assert.match(prompt, /context-44 .*\[truncated\]/);
+      assert.doesNotMatch(prompt, /context-41 |�/);
     } finally {
       engine.shutdown();
       db.close();
@@ -1012,6 +1016,7 @@ if (fs.existsSync("wip.ts")) {
 console.log(JSON.stringify({ type: "step_start", session_id: "grok-ses-1" }));
 console.log(JSON.stringify({ type: "text", text: "@coordinator [done] rescued by grok" }));
 console.log(JSON.stringify({ type: "step_finish", usage: { input_tokens: 50, output_tokens: 20 }, cost_usd: 0.001 }));
+console.log(JSON.stringify({ type: "end", stopReason: "end_turn" }));
 `,
       { mode: 0o755 },
     );

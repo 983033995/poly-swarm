@@ -552,6 +552,9 @@ describe("automatic Talent Park scheduling", () => {
       await engine.refreshBackends();
       const small = await engine.createSwarm({ title: "Small patch", repo_root: repoRoot });
       await qualifyTestAuthorCommit(engine, { swarmId: small.id, staffId: "writer", workspaceMode: "branch" });
+      const preview = await engine.planStaffSchedule(STAFF_SCHEDULE_SCHEMA.parse({ task: "write", brief: "Small fixture", preview: true }),
+        { swarmId: small.id, repoRoot, cachedOnly: true });
+      assert.match(preview.reasons.join(" "), /固定提交.*24 KiB.*不截断/);
       await engine.dispatchStaffSchedule(STAFF_SCHEDULE_SCHEMA.parse({ task: "write", brief: "Small fixture", request_id: "small" }), { swarmId: small.id, repoRoot });
       await waitForCondition(() => db.listLatestDeliverableReviews(small.id)[0]?.tag === "review_pass");
       assert.ok(reviewPrompt.includes(`Review the submitted Git object: ${sha}. The diff below is from ${base} to that exact object.`));
@@ -561,6 +564,7 @@ describe("automatic Talent Park scheduling", () => {
       const large = await engine.createSwarm({ title: "Large patch", repo_root: repoRoot });
       await engine.dispatchStaffSchedule(STAFF_SCHEDULE_SCHEMA.parse({ task: "write", brief: "Large fixture", request_id: "large" }), { swarmId: large.id, repoRoot });
       await waitForCondition(() => db.readBoardTail(large.id, 10).some((m) => m.tag === "blocked" && m.text.includes(`24 KiB ${label} review limit`)));
+      assert.ok(db.readBoardTail(large.id, 10).some(m => m.tag === "blocked" && m.text.includes(`bytes, SHA ${sha}`)));
       assert.equal(reviewer.length, 1);
       assert.deepEqual(db.listLatestDeliverableReviews(large.id), []);
     } finally { await engine.shutdown(); db.close(); }
