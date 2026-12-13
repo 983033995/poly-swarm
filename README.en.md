@@ -26,7 +26,7 @@
 
 Set team defaults under **Global HR → Team Architecture → Deliverable workflows**. **Flow → Task workflow** shows the route and output. Research and business decisions run read-only; article and video workflows can be configured and previewed. See [deliverable workflows](docs/deliverable-workflows.md).
 
-For larger changes, use **Multi-executor development** in the task workflow or call `poly_development_plan`. Assign an author, scope, dependencies, and reviewers per subtask. Independent subtasks can run in parallel. The integrated candidate can merge only after required review and recorded validation agree on its SHA.
+For larger changes, open **Task workflow → Configure multiple executors and reviewers**. Define tasks, paths and dependencies, pin any required staff, then choose **Fill vacant seats** (`poly_development_plan` with `op: "suggest"`). Edit the draft and preview assignments, scheduling and review limits before starting. **Needs attention** highlights approvals, missing evidence, revisions and verification. Only the user can confirm a merge of the exact reviewed and verified candidate SHA. See the [MCP example](docs/staff-scheduling.md#多人分工从建议到验收).
 
 ## Core Capabilities
 

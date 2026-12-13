@@ -12,6 +12,7 @@ import {
   workerProcessEnv,
   createTurnTracker,
   extractTextContent,
+  isChildAgentFrame,
   strVal,
   type AdapterApprovalRequest,
   type AdapterRunResult,
@@ -510,19 +511,29 @@ export async function runAcpTurn(params: RunAcpTurnParams): Promise<AdapterRunRe
   const handleUpdate = (frameParams: Record<string, unknown>) => {
     const sid = strVal(frameParams.sessionId) ?? strVal(frameParams.session_id);
     if (!sessionId || sid !== sessionId) return;
-    if (replaying) return;
+    if (replaying || (!inPrompt && !promptCompleted)) return;
     const update = asRecord(frameParams.update) ?? frameParams;
+    if (isChildAgentFrame(frameParams) || isChildAgentFrame(update)) {
+      assistantReplyParts = [];
+      return;
+    }
     const kind = (strVal(update.sessionUpdate) ?? strVal(update.type) ?? "").toLowerCase();
     if (kind === "agent_message_chunk" || kind === "agent_message") {
       const text = extractTextContent(update.content ?? update.text ?? update.message);
       if (!text) return;
       tracker.textParts.push(text);
-      if (kind === "agent_message") assistantReplyParts = [text];
-      else assistantReplyParts.push(text);
+      // Late text can still be useful for the activity trace while reaping the
+      // process, but cannot change the reply frozen at session/prompt completion.
+      if (inPrompt) {
+        if (kind === "agent_message") assistantReplyParts = [text];
+        else assistantReplyParts.push(text);
+      }
       params.onEvent({ kind: "text", content: text });
       return;
     }
+    if (promptCompleted) return;
     if (kind === "agent_thought_chunk" || kind === "agent_thought") {
+      assistantReplyParts = [];
       const text = extractTextContent(update.content ?? update.text);
       if (text) params.onEvent({ kind: "thought", title: "Thinking", content: text });
       return;
@@ -537,6 +548,7 @@ export async function runAcpTurn(params: RunAcpTurnParams): Promise<AdapterRunRe
       return;
     }
     if (kind === "tool_call_update") {
+      assistantReplyParts = [];
       const call = asRecord(update.toolCall) ?? update;
       const title = strVal(call.title) ?? strVal(update.toolCallId) ?? strVal(update.title) ?? "tool";
       const status = (strVal(call.status) ?? strVal(update.status) ?? "").toLowerCase();
@@ -570,6 +582,7 @@ export async function runAcpTurn(params: RunAcpTurnParams): Promise<AdapterRunRe
       await writeFrame(permissionResult(id, true, null));
       return;
     }
+    assistantReplyParts = [];
     const toolCall = asRecord(frameParams.toolCall ?? frameParams.tool_call) ?? {};
     const extracted = mergeToolRequest(frameParams, params.extractToolRequest);
     const approvalReq: AdapterApprovalRequest = {

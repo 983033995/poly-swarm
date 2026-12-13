@@ -18,6 +18,7 @@ import { BaseCliAdapter, classifyError, createTurnTracker, spawnStreamingCli, ty
 import type { NormalizedEvent } from "../src/core/adapters/base.js";
 import { createWorkerOperationProofTracker, trackWorkerOperationProof } from "../src/core/worker_proof.js";
 import { CodeBuddyAdapter, extractCodeBuddyTurnCredits } from "../src/core/adapters/codebuddy.js";
+import { ClaudeCodeAdapter } from "../src/core/adapters/claude_code.js";
 import { CodexAdapter } from "../src/core/adapters/codex.js";
 import { CursorAdapter } from "../src/core/adapters/cursor.js";
 import { GrokAdapter } from "../src/core/adapters/grok.js";
@@ -110,6 +111,45 @@ if (prompt === "fail") {
     const failed = await adapter.runTurn({ ...input, prompt: "fail" });
     assert.equal(failed.ok, false);
     assert.equal(failed.errorKind, "quota_exhausted");
+  });
+
+  it("keeps nested and foreign CLI events out of the parent seat's reply, session and operation evidence", async () => {
+    const cwd = makeTempDir("poly-agent-boundaries-");
+    const command = path.join(cwd, "fixture.mjs");
+    fs.writeFileSync(command, `#!${process.execPath}
+import fs from 'node:fs';
+const emit = frame => process.stdout.write(JSON.stringify(frame) + "\\n");
+const message = text => ({type: 'item.completed', item: {type: 'agent_message', text}});
+if (process.argv.includes('-p')) {
+  emit({type:'assistant', message:{content:[{type:'text',text:'[done] progress'}]}});
+  emit({type:'result', parent_tool_use_id:'nested', result:'[done] child'});
+  if (process.argv.includes('success')) emit({type:'result', subtype:'success', result:'parent reply'});
+} else {
+  const prompt = fs.readFileSync(0, 'utf8');
+  emit({type:'thread.started', thread_id:'parent'});
+  emit(message('[done] progress'));
+  emit({type:'thread.started', thread_id:'child', parent_thread_id:'parent'});
+  emit({...message('[done] child'), parent_tool_use_id:'nested'});
+  emit({type:'item.completed', item:{type:'agent_message', sub_agent_id:'nested', text:'[done] child'}});
+  emit({type:'item.started', subagentId:'nested', item:{type:'command_execution',command:'child-only'}});
+  emit({...message('[done] foreign'), thread_id:'other'});
+  emit({type:'turn.completed', thread_id:'other'});
+  if (prompt === 'success') emit(message('parent reply'));
+  emit({type:'turn.completed', thread_id:'parent'});
+}
+`, { mode: 0o700 });
+    for (const adapter of [new CodexAdapter(), new ClaudeCodeAdapter()]) {
+      for (const prompt of ["interrupted", "success"]) {
+        const events: NormalizedEvent[] = [];
+        const result = await adapter.runTurn({ prompt, cwd, mode: "write", override: { command },
+          timeoutMs: 5000, hookMetricsDir: cwd, onEvent: e => events.push(e) });
+        assert.equal(result.ok, true, result.errorMessage ?? "");
+        assert.equal(result.finalReply, prompt === "success" ? "parent reply" : null);
+        assert.equal(result.toolCallsCount, 0);
+        if (adapter.id === "codex") assert.equal(result.sessionId, "parent");
+        assert.doesNotMatch(JSON.stringify([events, result.outputText]), /child-only|\[done\] (child|foreign)/);
+      }
+    }
   });
 
   it("uses the TRAE catalog when available and falls back without an authenticated catalog", async () => {
@@ -511,6 +551,7 @@ if (prompt === "recover" || prompt === "resume-recover") {
     assert.equal(tracker.sessionId, "ses_oc_99");
     assert.equal(tracker.toolCallsCount, 1);
     assert.equal(tracker.textParts.join(""), "All good.");
+    assert.equal(tracker.finalReply, "All good.");
     assert.equal(tracker.usage?.accuracy, "exact");
     assert.equal(tracker.usage?.input_tokens, 220);
     assert.equal(tracker.usage?.output_tokens, 130);
@@ -562,6 +603,10 @@ if (prompt === "recover" || prompt === "resume-recover") {
     assert.equal(simulate(new CodexAdapter(), [msg(verdict), msg("只有进度", "item.started"), done]), null);
     assert.equal(simulate(new CodexAdapter(), [msg(verdict, "item.completed", "commentary"), done]), null);
     assert.equal(simulate(new CodexAdapter(), [msg(verdict)]), null);
+    const started = { type: "turn.started", turn_id: "live" };
+    assert.equal(simulate(new CodexAdapter(), [started, msg(verdict), { ...done, turn_id: "previous" }]), null);
+    assert.equal(simulate(new CodexAdapter(), [started, { ...msg(verdict), turn_id: "previous" }, { ...done, turn_id: "live" }]), null);
+    assert.equal(simulate(new CodexAdapter(), [started, msg(verdict), { ...done, turn_id: "live" }]), verdict);
     const grok = new GrokAdapter();
     const chunks = [{type:"text", data:"[review_"}, {type:"text", data:verdict.slice(8)}];
     const end = {type:"end", stopReason:"end_turn"};
@@ -569,6 +614,43 @@ if (prompt === "recover" || prompt === "resume-recover") {
     assert.equal(simulate(grok, [...chunks, {type:"user",text:verdict}, end]), null);
     assert.equal(simulate(grok, [...chunks, {type:"end", stopReason:"length"}]), null);
     assert.equal(simulate(grok, chunks), null);
+  });
+
+  it("preserves a completed Codex review when an earlier turn reports usage late", () => {
+    const adapter = new CodexAdapter() as unknown as {
+      handleStdoutLine(line: string, tracker: ReturnType<typeof createTurnTracker>, emit: () => void): void;
+    };
+    const tracker = createTurnTracker();
+    const send = (frame: object) => adapter.handleStdoutLine(JSON.stringify(frame), tracker, () => {});
+    const verdict = "[review_pass] commit: " + "b".repeat(40) + "\nChecked the complete patch.";
+    send({ type: "turn.started", turn_id: "old" });
+    send({ type: "turn.completed", turn_id: "old", seq: 1, usage: { input_tokens: 100, output_tokens: 10 } });
+    send({ type: "turn.started", turn_id: "live", model: "live-model" });
+    send({ type: "item.completed", turn_id: "live", item: { type: "agent_message", phase: "final_answer", text: verdict } });
+    send({ type: "turn.completed", turn_id: "live", usage: { input_tokens: 220, output_tokens: 19 } });
+    assert.equal(tracker.finalReply, verdict);
+    send({ type: "turn.completed", turn_id: "old", model: "old-model", seq: 2, usage: { input_tokens: 120, output_tokens: 11 } });
+    assert.equal(tracker.finalReply, verdict);
+    assert.equal(tracker.actualModel, "live-model");
+    assert.deepEqual(tracker.usageSnapshots.map(s => [s.vendorTurnId, s.input_tokens]), [["old", 120], ["live", 220]]);
+    assert.equal(tracker.usage?.total_tokens, 239);
+    send({ type: "turn.started", turn_id: "next" });
+    assert.equal(tracker.finalReply, null);
+  });
+
+  it("accepts Grok structured reports only at a successful end after the last tool", () => {
+    const parser = new GrokAdapter() as unknown as { handleStdoutLine(line: string, t: ReturnType<typeof createTurnTracker>, cb: () => void): void };
+    const result = { type: "result", structured_output: { conclusion: "verified" } };
+    const end = { type: "end", stopReason: "end_turn" };
+    const report = (...frames: object[]) => {
+      const tracker = createTurnTracker();
+      for (const frame of frames) parser.handleStdoutLine(JSON.stringify(frame), tracker, () => {});
+      return tracker.structuredJson;
+    };
+    assert.equal(report(result), null);
+    assert.equal(report(result, { ...end, stopReason: "length" }), null);
+    assert.equal(report(result, { type: "tool_call_update" }, end), null);
+    assert.equal(report({ type: "tool_call_update" }, result, end), JSON.stringify(result.structured_output));
   });
 
   it("uses AGY and Cursor result frames as terminal review replies, never progress text", () => {
@@ -822,6 +904,7 @@ process.stdout.write(JSON.stringify({ type:"item.completed", item:{type:"agent_m
     assert.equal(tracker.sessionId, "grok-real-ses-1");
     assert.equal(tracker.toolCallsCount, 1);
     assert.equal(tracker.textParts.join(""), "@coordinator [review_pass] ok");
+    assert.equal(tracker.finalReply, null);
     assert.equal(events.some((e) => e.kind === "raw"), false);
     assert.ok(events.some((e) => e.kind === "tool_result" && e.title === "ReadFile"));
     assert.equal(tracker.usage?.input_tokens, 33435);
@@ -1135,6 +1218,7 @@ process.stdout.write(JSON.stringify({ type:"item.completed", item:{type:"agent_m
 
     assert.equal(tracker.sessionId, "agy-conv-1");
     assert.equal(tracker.textParts.join(""), "Hello Poly-Swarm");
+    assert.equal(tracker.finalReply, null);
     assert.equal(tracker.toolCallsCount, 1);
     assert.equal(tracker.usage?.accuracy, "exact");
     assert.equal(tracker.usage?.input_tokens, 1200);

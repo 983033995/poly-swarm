@@ -597,6 +597,27 @@ function slotRankForSeat(seat: ScheduledStaffProfile, slots: readonly TeamFlowSl
   return idx >= 0 ? idx : Number.MAX_SAFE_INTEGER;
 }
 
+export function rankScheduledStaff(strategy: EffectiveStrategy, list: readonly ScheduledStaffProfile[], slots: readonly TeamFlowSlotRef[] = []) {
+  const metrics = (s: ScheduledStaffProfile): number[] => {
+    const cost = s.reference_usd ?? Number.MAX_VALUE;
+    if (strategy === "economy") return [cost, s.running_turns, s.route_priority];
+    if (strategy === "rigorous") return [-effortTier(s.effort), s.route_priority, s.running_turns, cost];
+    return [s.running_turns, s.route_priority, cost];
+  };
+  return [...list].sort((a, b) => {
+    if (slots.length > 0) {
+      const ra = slotRankForSeat(a, slots);
+      const rb = slotRankForSeat(b, slots);
+      if (ra !== rb) return ra - rb;
+    }
+    const left = metrics(a), right = metrics(b);
+    for (let i = 0; i < left.length; i++) {
+      if (left[i] !== right[i]) return left[i]! - right[i]!;
+    }
+    return a.staff_id < b.staff_id ? -1 : a.staff_id > b.staff_id ? 1 : 0;
+  });
+}
+
 export function selectScheduledStaff(
   request: StaffScheduleRequest,
   profiles: ScheduledStaffProfile[],
@@ -614,35 +635,16 @@ export function selectScheduledStaff(
   if (request.risk === "high" && request.strategy !== "rigorous") reasons.push("High risk selects rigorous routing.");
   const plan: StaffSchedulePlan = { strategy: request.strategy, effective_strategy: strategy, task: request.task,
     risk: request.risk, primary: null, reviewer: null, reasons, excluded };
-  const metrics = (s: ScheduledStaffProfile): number[] => {
-    const cost = s.reference_usd ?? Number.MAX_VALUE;
-    if (strategy === "economy") return [cost, s.running_turns, s.route_priority];
-    if (strategy === "rigorous") return [-effortTier(s.effort), s.route_priority, s.running_turns, cost];
-    return [s.running_turns, s.route_priority, cost];
-  };
-  const sortWithSlots = (list: readonly ScheduledStaffProfile[], slots: readonly TeamFlowSlotRef[]) =>
-    [...list].sort((a, b) => {
-      if (flowConfig && slots.length > 0) {
-        const ra = slotRankForSeat(a, slots);
-        const rb = slotRankForSeat(b, slots);
-        if (ra !== rb) return ra - rb;
-      }
-      const left = metrics(a), right = metrics(b);
-      for (let i = 0; i < left.length; i++) {
-        if (left[i] !== right[i]) return left[i]! - right[i]!;
-      }
-      return a.staff_id < b.staff_id ? -1 : a.staff_id > b.staff_id ? 1 : 0;
-    });
 
   if (request.task === "read") {
-    const orderedRead = sortWithSlots(profiles, flowConfig?.review_slots ?? []);
+    const orderedRead = rankScheduledStaff(strategy, profiles, flowConfig?.review_slots);
     plan.primary = orderedRead.find((seat) => seat.role === "researcher" || seat.role === "verifier") ?? null;
     reasons.push(plan.primary ? "One strict readonly seat; no write or merge." : "No eligible strict readonly employee.");
     return plan;
   }
 
-  const orderedWriters = sortWithSlots(profiles, flowConfig?.execute_slots ?? []);
-  const reviewers = sortWithSlots(profiles, flowConfig?.review_slots ?? []).filter((seat) => seat.role === "verifier");
+  const orderedWriters = rankScheduledStaff(strategy, profiles, flowConfig?.execute_slots);
+  const reviewers = rankScheduledStaff(strategy, profiles, flowConfig?.review_slots).filter((seat) => seat.role === "verifier");
   const pairs: Array<{ author: ScheduledStaffProfile; reviewer: ScheduledStaffProfile; cost: number; execRank: number; revRank: number }> = [];
   for (const author of orderedWriters.filter((seat) => seat.role === "author" || seat.role === "worker")) {
     const reviewer = reviewers.find((seat) => independent(seat, author));

@@ -6,6 +6,7 @@ import { z } from "zod";
 import { getBusinessRun, hasLiveDeliverableRun, planDeliverableSeats, prepareBusinessStepInputs, startBusinessRun } from "../core/business_workflow.js";
 import { deliverableTaskDraftKey, readTeamWorkflowPreset } from "../core/deliverable_defaults.js";
 import { hasInFlightDevelopmentPlan } from "../core/development_plan.js";
+import { INLINE_PATCH_LIMIT, singleReviewUsesInlinePatch } from "../core/formal_review_evidence.js";
 import type { PolySwarmEngine } from "../core/engine.js";
 import { WORKER_INPUTS, type WorkerInputs } from "../core/worker_inputs.js";
 import { STAFF_SCHEDULE_SCHEMA, type StaffSchedulePlan } from "../core/staff_scheduler.js";
@@ -205,6 +206,7 @@ async function planRoute(engine: PolySwarmEngine, req: PlannedRequest, chat: str
     return {
       receipt: { ...publicPlan, status: "ready", preview_id: hash([input, scope, preset.revision, branch, headOid, seats, RULE_VERSION]),
         workspace_sha: headOid,
+        ...(singleReviewUsesInlinePatch(plan.reviewer.backend) ? { inline_patch_limit_bytes: INLINE_PATCH_LIMIT } : {}),
         seats: [plan.primary, plan.reviewer].map((seat) => ({
           name: seat.name, backend: seat.backend, role: seat.role,
           slot: seat.role === "verifier" ? "reviewer" : "author",

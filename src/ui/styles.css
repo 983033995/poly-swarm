@@ -8912,6 +8912,11 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
   background: var(--bg-1); color: var(--tx-1); font: inherit; resize: vertical;
 }
 .dev-plan-workflow{display:grid;gap:12px}
+.workflow-attention h3,.workflow-attention ul{margin:0;padding:0}
+.workflow-attention li{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 0;overflow-wrap:anywhere}
+.workflow-attention li+li{border-top:1px solid var(--border-subtle)}
+.workflow-attention li>div{flex:1 1 260px;min-width:0}
+.workflow-attention small{display:block;margin-top:4px}
 .dev-plan-entry{margin-top:12px}
 .dev-plan-entry>header{display:flex;align-items:center;justify-content:space-between;gap:16px}
 .dev-plan-entry h3,.dev-plan-route-context p{margin:0}
@@ -8938,6 +8943,7 @@ html[data-local-theme][data-theme="light"] .segmented button[aria-pressed="true"
 .dev-plan-review-row .dev-plan-check input{width:auto}
 .dev-plan-validation{margin:0;padding:10px 12px 10px 30px;border-radius:10px;color:var(--danger,#c43d4b);background:color-mix(in srgb,var(--danger,#c43d4b) 8%,transparent)}
 .dev-plan-preview-result,.dev-plan-success{padding:12px;border-radius:10px;background:color-mix(in srgb,var(--success,#25845d) 10%,transparent)}
+.dev-plan-preview-result{min-width:0;overflow-wrap:anywhere}
 .dev-plan-preview-result ul{margin:.5rem 0;padding-left:20px}
 .dev-plan-preview-result small{display:block;margin-top:8px}
 .dev-plan-receipt-task{display:grid;gap:8px}

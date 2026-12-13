@@ -159,6 +159,7 @@ export class GrokAdapter extends BaseCliAdapter {
       tracker.replyStart = undefined;
       tracker.finalReply = null;
       tracker.pendingResultReply = null;
+      tracker.pendingResultJson = null;
       tracker.textParts.push(line);
       emit({ kind: "text", content: line });
       return;
@@ -175,6 +176,7 @@ export class GrokAdapter extends BaseCliAdapter {
       tracker.replyStart = undefined;
       tracker.finalReply = null;
       tracker.pendingResultReply = null;
+      tracker.pendingResultJson = null;
     }
     if (type === "available_commands") {
       const tools = Array.isArray(obj.tools) ? obj.tools.length : 0;
@@ -202,6 +204,7 @@ export class GrokAdapter extends BaseCliAdapter {
         });
       }
       const stopReason = strVal(obj.stopReason) ?? "end_turn";
+      tracker.structuredJson = obj.stopReason === "end_turn" ? tracker.pendingResultJson ?? null : null;
       tracker.finalReply = obj.stopReason === "end_turn"
         ? tracker.pendingResultReply ?? (tracker.replyStart == null ? null : tracker.textParts.slice(tracker.replyStart).join(""))
         : null;
@@ -296,9 +299,7 @@ export class GrokAdapter extends BaseCliAdapter {
       tracker.replyStart = undefined;
       tracker.finalReply = null;
       if (resText) tracker.lastResultText = resText;
-      if (obj.structured_output !== undefined) {
-        tracker.structuredJson = JSON.stringify(obj.structured_output);
-      }
+      tracker.pendingResultJson = obj.structured_output !== undefined ? JSON.stringify(obj.structured_output) : null;
       return;
     }
     if (type === "text") {
@@ -306,6 +307,7 @@ export class GrokAdapter extends BaseCliAdapter {
       if (text) {
         tracker.finalReply = null;
         tracker.pendingResultReply = null;
+        tracker.pendingResultJson = null;
         tracker.replyStart ??= tracker.textParts.length;
         tracker.textParts.push(text);
         emit({ kind: "text", content: text });

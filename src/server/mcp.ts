@@ -69,7 +69,7 @@ import { STAFF_SCHEDULE_SCHEMA } from "../core/staff_scheduler.js";
 import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
 import { WORKFLOW_ROUTE_REQUEST, workflowRouteAction } from "./workflow_route_actions.js";
 import { WorkflowRunner } from "../core/workflow.js";
-import { developmentPlanAction } from "../core/development_plan.js";
+import { developmentPlanAction, developmentSuggestionRequest } from "../core/development_plan.js";
 import { developmentPlanSchema } from "../core/development_plan_schema.js";
 import type {
   BackendId,
@@ -140,6 +140,7 @@ const CAPABILITY_ENUM = z.enum([
 ]);
 const WORKSPACE_MODE_ENUM = z.enum(["inherit", "share", "branch"]);
 const DEVELOPMENT_PLAN_OPERATION = z.discriminatedUnion("op", [
+  developmentSuggestionRequest,
   z.strictObject({
     op: z.literal("preview"),
     conversation_id: z.string().optional(),
@@ -170,6 +171,10 @@ const DEVELOPMENT_PLAN_OPERATION = z.discriminatedUnion("op", [
     task_id: z.string().optional(),
     review_id: z.string().optional(),
     replacement_staff_id: z.string().optional(),
+    expected_sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).optional(),
+    expected_attempt: z.number().int().nonnegative().optional(),
+    inspected_trigger: z.number().int().positive().optional(),
+    action_token: z.string().optional(),
   }),
   z.strictObject({
     op: z.literal("verify"),
@@ -2038,12 +2043,13 @@ export function createPolySwarmMcpServer(
     "poly_development_plan",
     {
       title: "Plan and coordinate multi-seat software changes",
-      description: "Preview, start, advance, or inspect one multi-executor development plan. The coordinator assigns concrete tasks and reviewers. Start only with the returned preview_id and an authorized stable request_id. The user records validation and confirms merging the exact SHA in the workbench.",
+      description: "Use suggest with concrete tasks, paths and dependencies to fill missing staff and reviews without starting work. Preserve private inputs, apply returned assignments by ID and preview the complete plan. Start only with a preview_id and an authorized stable request_id. Inspect pending_actions via status; bind advance to expected_attempt and expected_sha when provided. Unknown writes, validation and merge confirmation require the user in the workbench.",
       inputSchema: DEVELOPMENT_PLAN_OPERATION,
       _meta: { ui: { visibility: ["model"] } },
     },
     async (raw, extra) => {
       try {
+        if (raw.op === "advance" && raw.inspected_trigger != null) return errJson("写入结果未知，请由用户在工作台核对原尝试后决定是否重试。");
         if (raw.op === "verify" || raw.op === "confirm") {
           return errJson("请在本次工作台登记实际候选验收和确认合入。聊天派单工具不代替这两个操作。");
         }
@@ -2139,7 +2145,7 @@ export function createPolySwarmMcpServer(
     },
     async (raw, extra) => {
       try {
-        if ((raw.op === "verify" || raw.op === "confirm") && !engine.matchesUiActionToken(raw.action_token)) {
+        if ((raw.op === "verify" || raw.op === "confirm" || (raw.op === "advance" && raw.inspected_trigger != null)) && !engine.matchesUiActionToken(raw.action_token)) {
           return errJson("Forbidden action token");
         }
         const receipt = await runDevelopmentPlan(raw, extra);

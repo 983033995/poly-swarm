@@ -87,7 +87,7 @@ function assertUiActionToken(engine: PolySwarmEngine, provided: unknown): void {
 function isReadOnlyPost(pathname: string, op: unknown): boolean {
   // Deliverable-workflow "get" is not exempt: legacy drafts can be persisted on read.
   return (pathname === "/api/team-workflow-default" && op === "get") ||
-    (pathname === "/api/development-plan" && (op === "preview" || op === "status"));
+    (pathname === "/api/development-plan" && (op === "suggest" || op === "preview" || op === "status"));
 }
 
 function publicDashboardSnapshot(snapshot: DashboardSnapshot): Omit<DashboardSnapshot, "ui_action_token"> {
@@ -245,6 +245,14 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
           autoSelectLatest: autoSelect === "1",
           bind: false,
         });
+        // A task URL carries just swarm_id. Never infer the host's active chat
+        // from history, a matching repo, or the last wave in an archive.
+        const wave = snap.swarm;
+        if (surface === "workbench" && wave?.conversation_id && wave.id === swarmId &&
+            !snap.active_conversation_id && !snap.read_only_reason && wave.status === "active" &&
+            engine.db.getSessionBinding(wave.conversation_id)?.active_swarm_id === wave.id) {
+          snap.development_conversation_id = wave.conversation_id;
+        }
         sendJson(res, 200, publicDashboardSnapshot(snap));
         return;
       }

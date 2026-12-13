@@ -149,6 +149,20 @@ export const developmentPlanSchema = z.strictObject({
 
 export type DevelopmentPlan = z.infer<typeof developmentPlanSchema>;
 
+// Only the suggestion operation accepts vacancies. The completed plan must
+// still pass developmentPlanSchema, including all review and DAG constraints.
+const openReviews = z.array(z.strictObject({
+  ...reviewSchema.shape, staff_id: staffId.optional(),
+})).max(4).optional();
+export const developmentSuggestionSchema = z.strictObject({
+  ...developmentPlanSchema.shape,
+  tasks: z.array(z.strictObject({
+    ...taskSchema.shape, author_staff_id: staffId.optional(), reviews: openReviews,
+  })).min(1).max(6),
+  integration_reviews: openReviews,
+});
+export type DevelopmentSuggestion = z.infer<typeof developmentSuggestionSchema>;
+
 function normalizeReviewedPath(value: string): { path: string; directory: boolean } {
   return value.endsWith("/") ? { path: value.slice(0, -1), directory: true } : { path: value, directory: false };
 }

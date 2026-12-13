@@ -15,6 +15,7 @@ import {
 } from "../usage_accounting.js";
 
 interface CodexStreamState {
+  activeTurnId?: string | null;
   logicalTurnIndex: number;
   hasTurnBoundarySinceCompleted: boolean;
   usedBoundaryWithoutVendorId: boolean;
@@ -65,18 +66,29 @@ export function handleCodexStyleJsonLine(
 
   const state = getStreamState(tracker);
   const type = (strVal(obj.type) ?? "").toLowerCase();
-  if (type !== "result" && type !== "final") tracker.finalReply = null;
+  const threadId = strVal(obj.thread_id) ?? strVal(obj.threadId);
+  if (threadId && tracker.sessionId && threadId !== tracker.sessionId) {
+    emit({ kind: "system", title: "Other thread", content: "Event excluded from current thread evidence." });
+    return;
+  }
+  const vendorTurnId = extractVendorTurnId(obj);
+  const otherTurn = state.activeTurnId && vendorTurnId && vendorTurnId !== state.activeTurnId;
+  if (otherTurn && type !== "turn.started" && type !== "turn.completed") {
+    emit({ kind: "system", title: "Other turn", content: "Event excluded from current turn evidence." });
+    return;
+  }
+  // A previous turn's late completion is accounting only, even after our verdict was sealed.
+  if (type !== "result" && type !== "final" && !(otherTurn && type === "turn.completed")) tracker.finalReply = null;
 
   if (backend === "codex" && type !== "turn.completed") {
     tracker.replyStart = undefined;
     tracker.finalReply = null;
   }
   if (type === "thread.started") {
-    const tid = strVal(obj.thread_id);
-    if (tid) tracker.sessionId = tid;
+    if (threadId) tracker.sessionId = threadId;
     const m = strVal(obj.model);
     if (m) tracker.actualModel = m;
-    emit({ kind: "system", title: "thread.started", content: tid ?? "started" });
+    emit({ kind: "system", title: "thread.started", content: threadId ?? "started" });
     return;
   }
 
@@ -86,9 +98,9 @@ export function handleCodexStyleJsonLine(
     state.logicalTurnIndex += 1;
     state.hasTurnBoundarySinceCompleted = true;
     state.usedBoundaryWithoutVendorId = false;
-    const vtId = extractVendorTurnId(obj);
-    if (vtId && !state.vendorTurnOrder.has(vtId)) {
-      state.vendorTurnOrder.set(vtId, state.logicalTurnIndex);
+    state.activeTurnId = vendorTurnId;
+    if (vendorTurnId && !state.vendorTurnOrder.has(vendorTurnId)) {
+      state.vendorTurnOrder.set(vendorTurnId, state.logicalTurnIndex);
     }
     emit({ kind: "system", title: "turn.started", content: "turn started" });
     return;
@@ -156,11 +168,13 @@ export function handleCodexStyleJsonLine(
   }
 
   if (type === "turn.completed") {
-    if (backend === "codex") {
+    // A late usage snapshot is still accounted for, but must not finalize a
+    // newer turn's message or change that turn's actual model.
+    if (backend === "codex" && !otherTurn) {
       tracker.finalReply = tracker.replyStart == null ? null : tracker.textParts[tracker.replyStart] ?? null;
     }
     const m = strVal(obj.model);
-    if (m) tracker.actualModel = m;
+    if (m && !otherTurn) tracker.actualModel = m;
     const frameThreadId = strVal(obj.thread_id) ?? strVal(obj.threadId) ?? strVal(obj.session_id);
     if (frameThreadId && !tracker.sessionId) {
       tracker.sessionId = frameThreadId;
@@ -177,7 +191,6 @@ export function handleCodexStyleJsonLine(
     const rawCost = numVal(obj.cost_usd) ?? numVal(u.cost_usd);
 
     state.frameSeq += 1;
-    const vendorTurnId = extractVendorTurnId(obj);
     const vendorSeq = numVal(obj.seq) ?? numVal(obj.frame_seq) ?? numVal(obj.sequence) ?? numVal(obj.event_seq);
 
     if (backend === "trae") {

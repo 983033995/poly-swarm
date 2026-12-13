@@ -1396,6 +1396,8 @@ export interface DashboardSnapshot {
   team_waves?: SwarmRecord[];
   match_reason?: SessionMatchReason;
   active_conversation_id?: string | null;
+  /** Exact live wave binding for a local workbench link, not a host chat selection. */
+  development_conversation_id?: string;
   ui_preferences?: UiPreferencesRecord;
   data_dir?: string;
   plugin_version?: string;

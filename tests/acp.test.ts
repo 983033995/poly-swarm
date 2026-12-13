@@ -498,6 +498,15 @@ function onMessageBody(msg) {
       finishPrompt("LIVE");
       return;
     }
+    if (scenario === "progress-only" || scenario === "nested-agent") {
+      const update = data => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: data } });
+      update({ sessionUpdate: "agent_message_chunk", text: "[done] progress" });
+      if (scenario === "progress-only") update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" });
+      else update({ sessionUpdate: "agent_message_chunk", subagentId: "nested", text: "[done] child" });
+      send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+      dump();
+      return;
+    }
     if (scenario === "final-boundary") {
       send({
         jsonrpc: "2.0",
@@ -643,6 +652,12 @@ describe("ACP client", () => {
     }));
     assert.equal(truncated.ok, true);
     assert.equal(truncated.finalReply, null);
+    for (const scenario of ["progress-only", "nested-agent"]) {
+      const progress = await runAcpTurn(baseTurn(writeAgent(dir), dir, { args: [scenario] }));
+      assert.equal(progress.ok, true);
+      assert.equal(progress.outputText, "[done] progress");
+      assert.equal(progress.finalReply, null, scenario);
+    }
   });
 
   it("ignores historical session/load and session/resume updates", async () => {
@@ -1120,6 +1135,7 @@ describe("ACP client", () => {
     assert.equal(held.ok, true, held.errorMessage ?? "");
     assert.equal(held.errorKind, "none");
     assert.equal(held.outputText, "held");
+    assert.equal(held.finalReply, null, "text received after end_turn is only a trace");
     assert.ok(Date.now() - holdStarted < 5000);
     const holdTrace = JSON.parse(fs.readFileSync(holdLog, "utf8")) as {
       marks: { promptAt: number; sigtermAt: number };

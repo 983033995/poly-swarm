@@ -70,6 +70,8 @@ export class OpenCodeAdapter extends BaseCliAdapter {
   ): void {
     const obj = safeJsonParse(line);
     if (!obj) {
+      tracker.finalReply = null;
+      tracker.replyStart = undefined;
       tracker.textParts.push(line);
       emit({ kind: "text", content: line });
       return;
@@ -79,6 +81,8 @@ export class OpenCodeAdapter extends BaseCliAdapter {
     if (sid) tracker.sessionId = sid;
 
     const type = (strVal(obj.type) ?? "").toLowerCase();
+    if (type !== "step_finish") tracker.finalReply = null;
+    if (type !== "text" && type !== "step_finish") tracker.replyStart = undefined;
     const part = (obj.part ?? {}) as Record<string, unknown>;
     const partModel = strVal(part.model) ?? strVal(part.modelID) ?? strVal(obj.model) ?? strVal(obj.modelID);
     if (partModel) tracker.actualModel = partModel;
@@ -114,6 +118,7 @@ export class OpenCodeAdapter extends BaseCliAdapter {
         if (!tracker.hasFatalError) {
           tracker.lastErrorText = null;
         }
+        tracker.replyStart ??= tracker.textParts.length;
         tracker.textParts.push(txt);
         emit({ kind: "text", content: txt });
       }
@@ -121,6 +126,9 @@ export class OpenCodeAdapter extends BaseCliAdapter {
     }
 
     if (type === "step_finish") {
+      tracker.finalReply = part.reason === "stop" && tracker.replyStart != null
+        ? tracker.textParts.slice(tracker.replyStart).join("") : null;
+      if (part.reason !== "stop") tracker.replyStart = undefined;
       if (strVal(part.reason) === "error") {
         tracker.hasFatalError = true;
         if (!tracker.lastErrorText) {

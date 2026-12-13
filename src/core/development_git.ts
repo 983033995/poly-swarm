@@ -89,8 +89,11 @@ function assertChangesInScope(changed: readonly string[], scopes: readonly strin
   if (outside.length) throw new Error(`Git change exceeds the declared write scope: ${outside.slice(0, 8).join(", ")}`);
 }
 
-async function changedPaths(repo: string, from: string, to: string): Promise<string[]> {
-  const result = await git(repo, ["diff", "--name-status", "-z", "--find-renames", from, to, "--"]);
+export async function changedPaths(repo: string, from: string, to: string): Promise<string[]> {
+  // Scope checks and reviewer inventories must describe the same immutable
+  // objects as the attached patch, including both ends of a rename.
+  const result = await git(repo, ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv",
+    "--no-relative", "--ignore-submodules=none", "--name-status", "-z", "--find-renames", from, to, "--"]);
   const fields = result.stdout.split("\0").filter((field, index, all) => !(field === "" && index === all.length - 1));
   const changed: string[] = [];
   for (let i = 0; i < fields.length;) {
