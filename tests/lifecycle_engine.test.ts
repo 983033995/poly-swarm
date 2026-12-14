@@ -305,6 +305,33 @@ describe("Lifecycle engine: review_of wake, finish/GC, merge ledger, diff replay
     }
   });
 
+  it("recovers the last explicit discard pin after deferred GC loses the checkout", async () => {
+    const repo = await initTempRepo();
+    const db = new PolySwarmDB(makeTempDir("poly-discard-retry-"));
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig("/nonexistent-path") });
+    try {
+      const swarm = await engine.createSwarm({ title: "defer", repo_root: repo, base_branch: "main" });
+      const seat = await engine.workspace.prepareWorkspace(repo, swarm.id, "dev", "share");
+      db.addWorker({ swarm_id: swarm.id, name: "dev", role: "author", capability: "author", backend: "mock",
+        workspace_mode: "share", workspace_path: seat.workspacePath, worktree_branch: seat.worktreeBranch });
+      fs.writeFileSync(path.join(seat.workspacePath, "draft.txt"), "unmerged");
+      await engine.workspace.commitAllIfDirty(seat.workspacePath, "draft");
+      const tip = (await runGit(seat.workspacePath, ["rev-parse", "HEAD"])).stdout.trim();
+      await engine.finishSwarm(swarm.id, { skipGc: true,
+        discardUnmerged: [{ worker_name: "dev", expected_head: tip, reason: "discard this revision" }] });
+      await runGit(repo, ["worktree", "remove", seat.workspacePath]);
+      const ref = `refs/heads/${seat.worktreeBranch}`;
+      await runGit(repo, ["update-ref", ref, "main"]);
+      assert.equal((await engine.gcSwarm(swarm.id)).status, "pending_manual", "never adopt a replacement tip");
+      await runGit(repo, ["update-ref", ref, tip]);
+      assert.equal((await engine.gcSwarm(swarm.id)).status, "clean");
+      assert.equal((await runGit(repo, ["branch", "--list", seat.worktreeBranch!])).stdout, "");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   it("uses the same safe cleanup when releasing a seat with a dirty checkout", async () => {
     const repo = await initTempRepo();
     const db = new PolySwarmDB(makeTempDir("poly-release-"));

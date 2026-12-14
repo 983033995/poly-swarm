@@ -705,6 +705,11 @@ ${statusPill}
 </aside>`;
 }
 
+export function canRetryClosedWaveGc(snap: DashboardSnapshot, canManageTeam: boolean): boolean {
+  return canManageTeam && snap.swarm?.status === "done" && snap.swarm.closing_state === "closed" &&
+    snap.swarm.gc_status === "pending_manual";
+}
+
 export function renderCompanyOverview(snap: DashboardSnapshot, options: {
   filter: WorkbenchStatusFilter; officeExpanded: boolean; showOffice: boolean; animated: boolean; selectedName: string | null; studioPeekWorker?: string | null; readOnly: boolean;
   reviewTab?: ReviewTab; finishBlocked?: FinishBlockItem[]; finishDiscardMode?: boolean; canManageTeam?: boolean;
@@ -743,6 +748,8 @@ ${renderDeliveryOverview(snap)}
 <section class="review-banner">
 <div><strong>${words("本轮已结束 · 只读复盘", "Wave finished · read-only review")}</strong>
 <p class="muted">${words("历史席位与审校结论只读保留；开启新一轮可继续在同一团队推进。", "Seat history and review outcomes are preserved read-only. Start a new wave to continue this team.")}</p></div>
+        ${canRetryClosedWaveGc(snap, options.canManageTeam === true)
+          ? `<button ${buttonAttrs("gc-swarm")}>${words("安全清理工作区", "Safely clean worktrees")}</button>` : ""}
         ${options.canManageTeam === false
           ? `<span class="badge">${words("历史回看 · 只读", "History · read-only")}</span>`
           : `<button ${buttonAttrs("open-new-wave", "btn btn-primary")}>${words("开启新一轮", "Start new wave")}</button>`}

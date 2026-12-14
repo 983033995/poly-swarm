@@ -1,6 +1,25 @@
 import { z } from "zod";
 import type { RepairRecoveryInput } from "../shared/types.js";
 
+export function truncateUtf8Bytes(text: string, maxBytes: number, suffix = ""): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  if (budget === 0 && suffixBytes > maxBytes) {
+    return truncateUtf8Bytes(suffix, maxBytes, "");
+  }
+  let used = 0;
+  let acc = "";
+  for (const ch of text) {
+    const cb = Buffer.byteLength(ch, "utf8");
+    if (used + cb > budget) break;
+    used += cb;
+    acc += ch;
+  }
+  return `${acc}${suffix}`;
+}
+
 const part = z.string().trim().min(1).max(8000);
 const optionalRepairPart = z.string().max(8000).optional();
 

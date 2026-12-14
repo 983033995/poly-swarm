@@ -213,4 +213,10 @@ it("only enables candidate verification and confirmation at their respective rev
     assert.match(done, hint);
     assert.equal(actionButton(done, "dev-plan-confirm"), undefined);
   }
+  const merged = { ...ready, state: "merged", swarm_id: "fixture", cleanup: "pending_manual" };
+  const afterGc = (id: string) => renderDevelopmentPlan({ ...options, receipt: merged,
+    wave: { id, status: "done", gc_status: "clean" } });
+  assert.match(afterGc("fixture"), /隔离工位已清理/);
+  assert.doesNotMatch(afterGc("fixture"), /检查保留的工位/);
+  assert.match(afterGc("other"), /检查保留的工位/);
 });

@@ -335,8 +335,10 @@ it("runs independent authors and review obligations concurrently and gates an ex
     await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "passed") || undefined, "Expected first individual pass");
     assert.equal((await status()).tasks[2]?.state, "waiting");
     assert.equal(await git(repo, "rev-parse", developmentCandidateRef(run.swarm_id)), base);
-    checkB.release(`[review_fail] commit: ${aSha}\nDoes not meet the [review_pass] conditions`);
+    const rejection = `[review_fail] commit: ${aSha}\nDoes not meet the [review_pass] conditions\n${"检查🧪".repeat(3400)}end of report`;
+    checkB.release(rejection);
     await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "failed") || undefined, "Expected first submission rejected");
+    const failedReview = (await status()).tasks[0]!.reviews.find(r => r.state === "failed")!;
     assert.ok((await status()).pending_actions.some(a => a.next === "revise" && a.owner === "author" && a.sha === aSha));
     await assert.rejects(call("advance", { task_id: "first", review_id: "first-compatibility", replacement_staff_id: "review-a" }),
       /该版本被退回/);
@@ -348,6 +350,10 @@ it("runs independent authors and review obligations concurrently and gates an ex
     const correction = repaired.input.prompt.split("Current Trigger Message").at(-1)!;
     assert.ok(correction.includes(aSha) && correction.includes("Does not meet the [review_pass] conditions"));
     assert.match(correction, /原目标：.*验收：/);
+    assert.ok(correction.includes(failedReview.id) && correction.includes(failedReview.turn_id!));
+    assert.match(correction, /摘录/);
+    assert.doesNotMatch(correction, /�|trigger message truncated|end of report/);
+    assert.equal(db.getTurn(failedReview.turn_id!)?.output_text, rejection);
     const aNew = await commit(repaired.input, "first.txt", "second revision");
     assert.notEqual(aNew, aSha);
     repaired.release("[done] fixed first");

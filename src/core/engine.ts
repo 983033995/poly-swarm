@@ -217,7 +217,8 @@ import { WORKER_INPUTS, resolveLookups, summarizeCommittedPaths, missingOperatio
   withRequiredGitCommit, type WorkerInputs } from "./worker_inputs.js";
 import { dispatchLookupEvidence } from "./dispatch_lookup.js";
 import { createWorkerOperationProofTracker, missingTrackedWorkerEvidence, trackWorkerOperationProof } from "./worker_proof.js";
-import { detectPlainTextRepairConflict, formatBoardPostWithRepairRecovery } from "./task_brief.js";
+import { detectPlainTextRepairConflict, formatBoardPostWithRepairRecovery, truncateUtf8Bytes } from "./task_brief.js";
+export { truncateUtf8Bytes } from "./task_brief.js";
 import { aggregateNormalizedUsage, buildSessionTurnUsageItem } from "./pricing.js";
 import {
   buildEffectiveGlobalUiLayer,
@@ -507,25 +508,6 @@ export interface AddWorkerParams {
   auto_fallback?: boolean;
   /** Internal: create a seat without starting a turn. */
   deferWake?: boolean;
-}
-
-export function truncateUtf8Bytes(text: string, maxBytes: number, suffix = ""): string {
-  if (maxBytes <= 0) return "";
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  const suffixBytes = Buffer.byteLength(suffix, "utf8");
-  const budget = Math.max(0, maxBytes - suffixBytes);
-  if (budget === 0 && suffixBytes > maxBytes) {
-    return truncateUtf8Bytes(suffix, maxBytes, "");
-  }
-  let used = 0;
-  let acc = "";
-  for (const ch of text) {
-    const cb = Buffer.byteLength(ch, "utf8");
-    if (used + cb > budget) break;
-    used += cb;
-    acc += ch;
-  }
-  return `${acc}${suffix}`;
 }
 
 function normalizeLockPath(workspacePath: string): string {
@@ -1912,10 +1894,13 @@ export class PolySwarmEngine extends EventEmitter {
     });
   }
 
-  private discardMatchesHead(workerId: string, head: string | null): boolean {
+  private latestDiscardedHead(workerId: string): string | null {
     const latest = this.db.listWorkerDeliverables(workerId).at(-1);
-    return Boolean(head && latest?.state === "discarded" && latest.source_oid === head &&
-      latest.reason !== "already_ancestor");
+    return latest?.state === "discarded" && latest.reason !== "already_ancestor" ? latest.source_oid : null;
+  }
+
+  private discardMatchesHead(workerId: string, head: string | null): boolean {
+    return Boolean(head && this.latestDiscardedHead(workerId) === head);
   }
 
   private recordDiscard(worker: WorkerRecord, swarm: SwarmRecord, reason: string, head: string | null) {
@@ -8670,11 +8655,13 @@ export class PolySwarmEngine extends EventEmitter {
         continue;
       }
       const existing = fs.existsSync(worker.workspace_path);
+      const discardedHead = this.latestDiscardedHead(worker.id);
       const expectedHead = approvedHeads?.has(worker.name)
         ? approvedHeads.get(worker.name) ?? null
         : existing ? this.resolveHeadOidSync(worker.workspace_path)
-          : previous.find(row => row.worker_name === worker.name)?.expected_head ?? this.db.getLatestMergedDeliverable(worker.id)?.source_oid ?? null;
-      const disposed = this.discardMatchesHead(worker.id, expectedHead);
+          : previous.find(row => row.worker_name === worker.name)?.expected_head ?? discardedHead ??
+            this.db.getLatestMergedDeliverable(worker.id)?.source_oid ?? null;
+      const disposed = Boolean(expectedHead && expectedHead === discardedHead);
       let ignoredBefore = "";
       let cloneRefsBefore = "";
       const readCloneRefs = () => execFileSync("git", ["for-each-ref", "--format=%(refname) %(objectname)"], {

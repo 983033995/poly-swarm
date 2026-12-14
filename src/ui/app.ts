@@ -142,6 +142,7 @@ import {
   canRespondApproval,
   getChatEventsForTurn,
   renderBlackboardPanel,
+  canRetryClosedWaveGc,
   renderCompanyOverview,
   renderEmployeeDetail,
   renderDeliverablesPanel,
@@ -1112,6 +1113,7 @@ function computeRenderDigest(): string {
     snap.swarm?.id ?? "",
     snap.swarm?.title ?? "",
     snap.swarm?.status ?? "",
+    snap.swarm?.closing_state, snap.swarm?.gc_status,
     snap.swarm?.plan_json ?? "",
     snap.plan?.goal.line,
     teamTaskRenderDigest(snap.team_task),
@@ -2285,7 +2287,7 @@ async function runSwarmAction(
 ): Promise<void> {
   const swarmId = state.snapshot?.swarm?.id;
   if (!swarmId || state.actionInFlight) return;
-  if (isReadOnly() && action !== "gc") {
+  if (isReadOnly() && !(action === "gc" && state.snapshot && canRetryClosedWaveGc(state.snapshot, canManageCurrentTeam(state.snapshot)))) {
     showToast(t("readonly"));
     return;
   }
@@ -3336,6 +3338,7 @@ function renderTaskWorkflow(): string {
     return `<div class="dev-plan-workflow">${routeContext}<div class="dev-plan-mode-toolbar">${returnToExisting}</div>${renderDevelopmentPlan({
       draft: state.developmentPlanDraft,
       receipt: state.developmentPlanReceipt,
+      wave: snap?.swarm,
       staff: snap?.staff_roster ?? [],
       loading: state.developmentPlanLoading,
       busy: state.developmentPlanBusy,

@@ -2085,6 +2085,13 @@ describe("Poly Swarm UI view models", () => {
     assert.ok(html.includes('data-worker="author-killed"'), "killed early seats must remain visible in review");
     assert.equal(html.includes('data-action="set-workbench-filter"'), false, "active filters must hide in review mode");
     assert.equal(html.includes('data-action="finish-swarm"'), false, "write actions must hide in review mode");
+    const closedWave = (gc_status: "pending_manual" | "clean", canManageTeam: boolean) => renderCompanyOverview({
+      ...snap, swarm: { ...snap.swarm!, gc_status, closing_state: "closed" },
+    }, { filter: "all", officeExpanded: false, showOffice: false, animated: false, selectedName: null, readOnly: true, canManageTeam });
+    assert.match(closedWave("pending_manual", true), /data-action="gc-swarm"/);
+    assert.doesNotMatch(closedWave("pending_manual", true), /data-action="finish-swarm/);
+    assert.doesNotMatch(closedWave("pending_manual", false), /data-action="gc-swarm"/, "history remains read-only");
+    assert.doesNotMatch(closedWave("clean", true), /data-action="gc-swarm"/);
 
     const detail = renderEmployeeDetail(
       makeDetailState({ readOnly: true }),

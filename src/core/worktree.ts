@@ -1642,9 +1642,12 @@ export class WorkspaceManager {
     if (current && (!expected || current[1] !== expected || current[2])) {
       return { status: "pending_manual", reason: "Seat ref is symbolic, unpinned or differs from the approved HEAD" };
     }
-    const registrations = git(["worktree", "list", "--porcelain", "-z"]).split("\0");
-    if (registrations.includes(`branch ${ref}`) ||
-        registrations.includes(`worktree ${path.join(root, path.relative(repo, workspace))}`)) {
+    const registered = () => {
+      const registrations = git(["worktree", "list", "--porcelain", "-z"]).split("\0");
+      return registrations.includes(`branch ${ref}`) ||
+        registrations.includes(`worktree ${path.join(root, path.relative(repo, workspace))}`);
+    };
+    if (registered()) {
       return { status: "pending_manual", reason: "Seat branch or path still has a registered worktree" };
     }
     if (!current || !expected) return { status: "clean" };
@@ -1656,6 +1659,15 @@ export class WorkspaceManager {
     const targetOid = git(["rev-parse", "--verify", `${target}^{commit}`]).trim();
     if (!params.allowUnmergedDisposed) git(["merge-base", "--is-ancestor", expected, targetOid]);
     git(["update-ref", "--no-deref", "--stdin", "-z"], `verify ${target}\0${targetOid}\0delete ${ref}\0${expected}\0`);
+    // A new linked HEAD can be registered even while update-ref holds the branch
+    // lock. Restore only into an absent ref; never overwrite a concurrent tip.
+    let restore = true;
+    try {
+      restore = registered();
+    } finally {
+      if (restore) git(["update-ref", "--no-deref", "--stdin", "-z"], `create ${ref}\0${expected}\0`);
+    }
+    if (restore) return { status: "pending_manual", reason: "Worktree registered during GC; seat ref restored" };
     if (read()) return { status: "pending_manual", reason: "Seat ref still present after GC" };
     return { status: "clean" };
   }

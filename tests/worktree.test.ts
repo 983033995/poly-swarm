@@ -605,6 +605,31 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     assert.equal((await runGit(repo, ["symbolic-ref", ref])).stdout.trim(), "refs/heads/main");
   });
 
+  it("restores the exact seat tip if another checkout takes it during the ref transaction", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const seat = await wm.prepareWorkspace(repo, "sw-race", "dev", "share");
+    const tip = await headOid(repo);
+    const ref = `refs/heads/${seat.worktreeBranch}`;
+    const other = path.join(repo, "other");
+    await runGit(repo, ["worktree", "add", "--detach", other, "main"]);
+    // Move a real linked HEAD after the final worktree scan, while Git holds the ref locks.
+    const hook = path.join(repo, ".git", "hooks", "reference-transaction");
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.writeFileSync(hook, `#!/bin/sh
+if test "$1" = prepared && grep -q ' ${"0".repeat(tip.length)} ${ref}$'; then
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+  git -C other -c core.hooksPath=/dev/null symbolic-ref HEAD ${ref}
+fi
+`, { mode: 0o755 });
+    const gc = await wm.safeGcWorktree({ repoRoot: repo, mode: "share", workspacePath: seat.workspacePath,
+      expectedBranch: seat.worktreeBranch, expectedHeadOid: tip, targetRef: "main" });
+    assert.equal((await runGit(other, ["symbolic-ref", "HEAD"])).stdout.trim(), ref);
+    assert.equal(gc.status, "pending_manual");
+    assert.equal(await headOid(other), tip);
+    assert.equal(await headOid(repo), tip);
+  });
+
   it("never removes a live checkout under the wrong managed name", async () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
