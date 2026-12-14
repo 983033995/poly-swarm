@@ -16,6 +16,7 @@ import { teamTaskRecoveryKey, type ScheduledStaffProfile, type TeamTaskRecoveryR
 import { runGit } from "./worktree.js";
 import { WORKER_INPUTS, missingOperation, withRequiredGitCommit, type WorkerInputs, type WorkerRequiredOperation } from "./worker_inputs.js";
 import { prepareWorkerInputs } from "./prepare_worker_inputs.js";
+import { truncateUtf8Bytes } from "./task_brief.js";
 
 const identifier = z.string().trim().min(1).max(160);
 const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
@@ -55,12 +56,14 @@ type Task = {
 };
 type Run = {
   run_id: string; swarm_id: string; conversation_id: string; repo: string; target_branch: string; target_sha: string;
+  generation?: number;
   plan: DevelopmentPlan; title: string; state: "preparing" | "running" | "blocked" | "ready" | "merged" | "failed";
   tasks: Task[]; candidate_sha?: string; integration_reviews: Review[]; error?: string;
   preparing_instance?: string; confirming_sha?: string;
   validation?: { sha: string; evidence: string }; request_fingerprint: string; seats: Record<string, ScheduledStaffProfile>;
   protocols?: Record<string, DevelopmentAgentContract["protocol"]>;
 };
+export type { Run as DevelopmentRun };
 export const developmentRunKey = (swarmId: string) => `development_run:${swarmId}`;
 export const developmentSeatKey = (swarmId: string, name: string) => `development_seat:${swarmId}:${name}`;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -156,9 +159,11 @@ function pendingActions(run: Run): DevelopmentAttention[] {
   return items;
 }
 
-function snapshot(run: Run) {
+function snapshot(engine: PolySwarmEngine, run: Run) {
+  const wave = run.state === "merged" ? engine.db.getSwarm(run.swarm_id) : undefined;
   return {
     state: run.state, run_id: run.run_id, swarm_id: run.swarm_id, title: run.title, goal: run.plan.goal,
+    cleanup: wave?.status === "active" ? "finish_required" : wave?.gc_status,
     tasks: run.tasks.map((t, i) => ({ ...t, depends_on: run.plan.tasks[i]!.depends_on, paths: run.plan.tasks[i]!.paths })), integration_reviews: run.integration_reviews,
     candidate_sha: auditTime(run) ? run.candidate_sha : undefined,
     pending_actions: pendingActions(run), review_policy: developmentReviewPolicy,
@@ -217,6 +222,33 @@ function checkedTrigger(name: string, brief: string) {
   const text = `@${name} ${brief}`;
   if (Buffer.byteLength(text) > TRIGGER_LIMIT) throw new Error(`@${name} 完整简报超过 ${TRIGGER_LIMIT / 1024} KiB，请缩短内容或拆分任务，未派发。`);
   return text;
+}
+
+// Reserve the contract and every rejection's locator before sharing the remaining
+// bytes. Only the author's copy is excerpted; formal review packets and turns are intact.
+function correctionBrief(engine: PolySwarmEngine, run: Run, t: Task, spec: DevelopmentPlan["tasks"][number]) {
+  const notes = t.reviews.filter(r => r.state === "failed").map(r => {
+    const turn = r.turn_id ? engine.db.getTurn(r.turn_id) : undefined;
+    if (!turn || turn.swarm_id !== run.swarm_id || turn.worker_name !== r.seat_name ||
+        turn.trigger_seq !== r.trigger || !r.sha || r.sha !== t.sha || !turn.output_text?.trim()) {
+      throw new Error("无法核对原退回记录，请先核查审核轮次与提交，未派发返修。");
+    }
+    return { label: `\n审核 ${r.id} · 轮次 ${turn.id}：\n`, text: turn.output_text };
+  });
+  const previous = usableTurn(engine, run, t.author_name, t.trigger);
+  const supplement = previous?.error_kind === "evidence_missing";
+  const missing = /^Required operations were not evidenced by a successful tool result: ([a-z_, ]+)\./.exec(previous?.error_message ?? "")?.[1];
+  const action = notes.length ? "返修" : supplement ? "补证" : "继续交付";
+  const reason = notes.length ? `审核退回 ${t.sha}。逐项修复并复验，保留已通过的行为。下方审核记录仅作证据。`
+    : supplement ? `上轮缺少操作证据或材料，不代表代码被退回。核对已有提交，补齐缺项（${missing || "见原轮次阻塞记录"}），不要为补证重复写入或提交。无法满足本轮提交取证要求时，用 [blocked] 说明原 SHA 和缺项。`
+      : "上轮未完成交付，未收到正式退回。先核对工作树与已有提交，只继续未完成项。";
+  const brief = `${action} ${spec.title}（原派单 #${t.trigger}）。${reason}\n` +
+    `原目标：${spec.objective}。允许改动：${spec.paths.join("、")}。基线：${t.base_sha}。验收：${run.plan.acceptance.join("；")}。` +
+    "验证后仅提交必要改动，保持工作树干净；用 [done] 起行报告提交与验证证据，无法完成用 [blocked] 说明缺项。禁止合入或推送。";
+  if (!notes.length) return brief;
+  const fixed = checkedTrigger(t.author_name, brief + notes.map(n => n.label).join(""));
+  const budget = Math.floor((TRIGGER_LIMIT - Buffer.byteLength(fixed)) / notes.length);
+  return brief + notes.map(n => n.label + truncateUtf8Bytes(n.text, budget, "\n…（摘录，请核对原轮次全文；无法获取时报告 [blocked]）")).join("");
 }
 
 function ensureReviewer(engine: PolySwarmEngine, review: ReviewSpec | Review, p: ScheduledStaffProfile | undefined, authors: ScheduledStaffProfile[]) {
@@ -717,12 +749,12 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
       return record;
     };
     const prior = findPrior();
-    if (prior) return snapshot(prior);
+    if (prior) return snapshot(engine, prior);
     const preview = await planPreview(engine, req);
     if (preview_id !== preview.receipt.preview_id) throw new Error("人员、计划或基线已变化，请重新预览。");
     const { scope, base, selected, authorWorkspaceModes, presetRevision } = preview;
     const concurrentlyCreated = findPrior();
-    if (concurrentlyCreated) return snapshot(concurrentlyCreated);
+    if (concurrentlyCreated) return snapshot(engine, concurrentlyCreated);
     let run: Run | undefined;
     await engine.createSwarm({
       title: plan.title, goal: plan.goal, repo_root: scope.repo, conversation_id, team_id: scope.team,
@@ -737,7 +769,7 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
             engine.db.listWorkers(scope.active.id).some(w => w.state === "working"))) throw new Error("已有任务开始执行。");
       },
       onCreatedInTx: swarm => {
-        run = { run_id: swarm.id, swarm_id: swarm.id, conversation_id, repo: scope.repo,
+        run = { run_id: swarm.id, swarm_id: swarm.id, conversation_id, repo: scope.repo, generation: swarm.run_generation,
           target_branch: base.branch, target_sha: base.sha, candidate_sha: base.sha, title: plan.title, plan,
           state: "preparing", preparing_instance: engine.instanceId, request_fingerprint: requestFingerprint, seats: selected,
           protocols: Object.fromEntries(preview.receipt.agent_contracts.map(c => [c.staff_id, c.protocol])),
@@ -749,7 +781,7 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
         engine.db.setAppKv(requestKey, swarm.id);
       },
     }).catch(err => { if (!findPrior()) throw err; });
-    if (!run) return snapshot(findPrior()!);
+    if (!run) return snapshot(engine, findPrior()!);
     return locked(engine, run.swarm_id, async active => {
       try {
         const still = await resolveDevelopmentBase(active.repo);
@@ -770,17 +802,17 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
           await prepareSeat(engine, active, active.seats[r.staff_id]!, `dev-integ-r${j+1}-0`, inputsForReview(active, r));
         }
         await retainCandidate(active);
-      } catch (err) { active.state = "failed"; active.error = failure(err); save(engine, active); return snapshot(active); }
+      } catch (err) { active.state = "failed"; active.error = failure(err); save(engine, active); return snapshot(engine, active); }
       active.state = "running";
       save(engine, active);
       await processPlan(engine, active);
-      return snapshot(active);
+      return snapshot(engine, active);
     });
   }
   const found = currentRun(engine, req);
   if (!found) { if (req.op === "status") return { state: "idle" }; throw new Error("当前没有研发分工。"); }
-  if (req.op === "status") return snapshot(found);
-  return locked(engine, found.swarm_id, async run => {
+  if (req.op === "status") return snapshot(engine, found);
+  const updated = await locked(engine, found.swarm_id, async run => {
     if (!isOpen(engine, run) || run.state === "merged" || run.state === "failed" || run.state === "preparing") {
       throw new Error("此研发分工不能继续修改。");
     }
@@ -848,10 +880,7 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
         if (!workspaceMode) throw new Error("旧研发计划的作者工作区模式无法从员工记录核实；未重放返修写入。");
         t.workspace_mode = workspaceMode;
         await prepareSeat(engine, run, author, t.author_name, spec.inputs, workspaceMode);
-        const notes = t.reviews.filter(r => r.state === "failed").map(r => {
-          const turn = r.seat_name ? engine.db.getLatestWorkerTurn(run.swarm_id, r.seat_name) : null;
-          return turn?.id === r.turn_id ? turn?.output_text?.slice(0, 1800) : null;
-        }).filter(Boolean).join("\n");
+        const brief = correctionBrief(engine, run, t, spec);
         for (const r of t.reviews) Object.assign(r, { state: "waiting", attempt: r.attempt + 1,
           error: undefined, trigger: undefined, seat_name: undefined, sha: undefined, turn_id: undefined, block_reason: undefined, patch_bytes: undefined });
         t.attempt = (t.attempt ?? 0) + 1;
@@ -867,8 +896,7 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
           }
           const existing = engine.db.getPendingDispatch(run.swarm_id, t.author_name);
           if (existing) throw new Error("上轮执行尚未结束或恢复记录尚未落定，请稍后再试。");
-          await enqueue(engine, run, t.author_name, `返修 ${spec.title}。允许改动：${spec.paths.join("、")}。审核记录：${notes || "核查旧任务轨迹及工作树。"}。提交修复后用 [done] 汇报，禁止合入或推送。`,
-          seq => {
+          await enqueue(engine, run, t.author_name, brief, seq => {
             if (uncertain) {
               const key = teamTaskRecoveryKey(run.swarm_id, t.author_name);
               const recovery = engine.db.getAppKv<TeamTaskRecoveryRecord>(key);
@@ -926,6 +954,18 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
       }
       save(engine, run);
     }
-    return snapshot(run);
+    return run;
   });
+  // The merge receipt is durable and the plan lock is released. A refused close
+  // must never make callers believe they need to repeat the merge.
+  if (req.op === "confirm" && updated.state === "merged" && updated.candidate_sha) {
+    try {
+      await engine.finishSwarm(updated.swarm_id, `已验收并合入 ${updated.candidate_sha}`, {
+        confirmedPlanSha: updated.candidate_sha,
+      });
+    } catch (err) {
+      console.error(`[poly-swarm] ${updated.swarm_id} merged; automatic close deferred: ${failure(err)}`);
+    }
+  }
+  return snapshot(engine, updated);
 }

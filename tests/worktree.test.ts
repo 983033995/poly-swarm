@@ -152,13 +152,15 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
     assert.equal(await headOid(workspacePath), sourceOid);
   });
 
-  it("refreshes a clone branch that already exists in the destination repository", async () => {
+  it("merges successive clone tips without creating or overwriting a same-named primary branch", async () => {
     const repo = await initTempRepo();
     const wm = new WorkspaceManager();
     const prep = await wm.prepareWorkspace(repo, "sw-clone-refresh", "seat", "branch");
     await configureFixtureAuthor(prep.workspacePath);
     const branch = prep.worktreeBranch!;
+    const initial = await headOid(repo);
     for (const file of ["first.txt", "second.txt"]) {
+      if (file === "second.txt") await runGit(repo, ["branch", branch, initial]);
       fs.writeFileSync(path.join(prep.workspacePath, file), `${file}\n`);
       await wm.commitAllIfDirty(prep.workspacePath, `add ${file}`);
       const source = await headOid(prep.workspacePath);
@@ -166,6 +168,8 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
       assert.equal(result.ok, true, result.message);
       assert.equal(result.parent2_oid, source);
       assert.equal(fs.readFileSync(path.join(repo, file), "utf8"), `${file}\n`);
+      assert.equal((await runGit(repo, ["branch", "--list", "--format=%(objectname)", branch])).stdout.trim(),
+        file === "first.txt" ? "" : initial);
     }
   });
 
@@ -562,6 +566,99 @@ describe("WorkspaceManager (git worktree & readonly guard)", () => {
       () => false,
     );
     assert.equal(branchStillExists, false);
+  });
+
+  it("retries a pinned merged seat ref after checkout removal, never pruning unrelated registrations", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const seat = await wm.prepareWorkspace(repo, "sw-retry", "dev", "share");
+    const params = { repoRoot: repo, workspacePath: seat.workspacePath, mode: "share" as const,
+      expectedBranch: seat.worktreeBranch!, expectedHeadOid: await headOid(repo), targetRef: "main" };
+    const other = path.join(repo, "outside");
+    await runGit(repo, ["worktree", "add", "--detach", other, "main"]);
+    fs.rmSync(other, { recursive: true });
+    await runGit(repo, ["worktree", "remove", seat.workspacePath]);
+    const ref = `refs/heads/${params.expectedBranch}`;
+    const result = await wm.safeGcWorktree(params);
+    assert.equal(result.status, "clean", result.reason);
+    assert.equal((await runGit(repo, ["branch", "--list", params.expectedBranch])).stdout, "");
+    assert.ok((await runGit(repo, ["worktree", "list", "--porcelain"])).stdout.includes("/outside\n"));
+    assert.equal((await wm.safeGcWorktree(params)).status, "clean");
+    await runGit(repo, ["branch", params.expectedBranch, "main"]);
+    for (const overrides of [{ expectedHeadOid: null }, { expectedHeadOid: "1".repeat(40) },
+      { targetRef: "missing" }, { expectedBranch: "main" }, { workspacePath: `${seat.workspacePath}-other` }]) {
+      assert.equal((await wm.safeGcWorktree({ ...params, ...overrides })).status, "pending_manual");
+    }
+    const occupied = path.join(repo, "occupied");
+    await runGit(repo, ["worktree", "add", occupied, params.expectedBranch]);
+    assert.equal((await wm.safeGcWorktree(params)).status, "pending_manual");
+    await runGit(repo, ["worktree", "remove", occupied]);
+    const raced = await wm.safeGcWorktree({ ...params, beforeRefDelete: () => {
+      execFileSync("git", ["worktree", "add", "-q", occupied, params.expectedBranch], { cwd: repo });
+    } });
+    assert.equal(raced.status, "pending_manual", "a new checkout must protect the branch");
+    assert.equal(await headOid(occupied), params.expectedHeadOid);
+    await runGit(repo, ["worktree", "remove", occupied]);
+    await runGit(repo, ["symbolic-ref", ref, "refs/heads/main"]);
+    assert.equal((await wm.safeGcWorktree(params)).status, "pending_manual");
+    assert.equal(await headOid(repo), params.expectedHeadOid);
+    assert.equal((await runGit(repo, ["symbolic-ref", ref])).stdout.trim(), "refs/heads/main");
+  });
+
+  it("restores the exact seat tip if another checkout takes it during the ref transaction", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const seat = await wm.prepareWorkspace(repo, "sw-race", "dev", "share");
+    const tip = await headOid(repo);
+    const ref = `refs/heads/${seat.worktreeBranch}`;
+    const other = path.join(repo, "other");
+    await runGit(repo, ["worktree", "add", "--detach", other, "main"]);
+    // Move a real linked HEAD after the final worktree scan, while Git holds the ref locks.
+    const hook = path.join(repo, ".git", "hooks", "reference-transaction");
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.writeFileSync(hook, `#!/bin/sh
+if test "$1" = prepared && grep -q ' ${"0".repeat(tip.length)} ${ref}$'; then
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+  git -C other -c core.hooksPath=/dev/null symbolic-ref HEAD ${ref}
+fi
+`, { mode: 0o755 });
+    const gc = await wm.safeGcWorktree({ repoRoot: repo, mode: "share", workspacePath: seat.workspacePath,
+      expectedBranch: seat.worktreeBranch, expectedHeadOid: tip, targetRef: "main" });
+    assert.equal((await runGit(other, ["symbolic-ref", "HEAD"])).stdout.trim(), ref);
+    assert.equal(gc.status, "pending_manual");
+    assert.equal(await headOid(other), tip);
+    assert.equal(await headOid(repo), tip);
+  });
+
+  it("never removes a live checkout under the wrong managed name", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const seat = await wm.prepareWorkspace(repo, "sw-owned", "author", "share");
+    const moved = `${seat.workspacePath}-other`;
+    await runGit(repo, ["worktree", "move", seat.workspacePath, moved]);
+    const gc = await wm.safeGcWorktree({ repoRoot: repo, mode: "share", workspacePath: moved,
+      expectedBranch: seat.worktreeBranch, expectedHeadOid: await headOid(repo), targetRef: "main" });
+    assert.equal(gc.status, "pending_manual");
+    assert.equal(fs.existsSync(moved), true);
+  });
+
+  it("retains unmerged orphan refs and never deletes a primary ref owned outside a clone", async () => {
+    const repo = await initTempRepo();
+    const wm = new WorkspaceManager();
+    const share = await wm.prepareWorkspace(repo, "sw-orphan", "dev", "share");
+    fs.writeFileSync(path.join(share.workspacePath, "private.txt"), "not merged");
+    await wm.commitAllIfDirty(share.workspacePath, "not merged");
+    const oid = await headOid(share.workspacePath);
+    await runGit(repo, ["worktree", "remove", share.workspacePath]);
+    assert.equal((await wm.safeGcWorktree({ repoRoot: repo, mode: "share", workspacePath: share.workspacePath,
+      expectedBranch: share.worktreeBranch, expectedHeadOid: oid, targetRef: "main" })).status, "pending_manual");
+    assert.equal((await runGit(repo, ["rev-parse", share.worktreeBranch!])).stdout.trim(), oid);
+    const clone = await wm.prepareWorkspace(repo, "sw-orphan", "other", "branch");
+    await runGit(repo, ["branch", clone.worktreeBranch!, "main"]);
+    const result = await wm.safeGcWorktree({ repoRoot: repo, mode: "branch", workspacePath: clone.workspacePath,
+      expectedBranch: clone.worktreeBranch, expectedHeadOid: await headOid(repo), targetRef: "main" });
+    assert.equal(result.status, "clean", result.reason);
+    assert.equal((await runGit(repo, ["rev-parse", clone.worktreeBranch!])).stdout.trim(), await headOid(repo));
   });
 
   it("keeps the seat intact when ignored secrets, unknown files, escaping symlinks, or a drifted HEAD are present", async () => {

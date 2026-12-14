@@ -153,3 +153,15 @@ New and existing installations default to requiring independently reviewed code 
 The gate confirms recorded review provenance and Git identity; it does not guarantee reviewer correctness or replace tests. Reviews must carry the full 40/64-character SHA. Vendor-family identification follows the configured/reported model heuristic; unknown models and automatic routing aliases cannot prove independence. The latest review and author state are checked again synchronously immediately before Git starts merging. A review withdrawn after Git starts is outside this gate's authorization boundary. For legacy manual workflows only, a human can explicitly set `"requireIndependentReviewForMerge": false` in the service's `backends.json` and restart. This restores the previous merge path; use the default for safety.
 
 Formal Grok and AGY reviews receive the complete Git diff for the pinned revision (up to 24 KiB). If Poly Swarm cannot produce the complete diff, the review is blocked. Grok formal reviews turn off the CLI's built-in memory and web search and are instructed to use the supplied evidence. External MCP servers may still be visible in Grok; the CLI's `dontAsk` policy still governs access. Author-reported test results are not treated as independently verified evidence.
+
+## Seat branches and cleanup
+
+A worker’s `[done]` is a delivery, not permission to merge. Ordinary waves can reuse an author for several deliveries. Review and merge the approved SHA into the wave’s **actual target branch**, then call `finish` after the last delivery. Clean worktrees are collected by default. `skip_gc` defers cleanup; it does not authorize discarding changes.
+
+`poly_development_plan` runs have a dedicated wave. Only after verification and explicit confirmation of the candidate does the engine persist `merged`, release the plan lock, and attempt to close that wave. It checks the wave generation, candidate, author tips, seat bindings and outstanding work again. It never cancels a concurrent task to collect a workspace. The receipt distinguishes merge success from cleanup:
+
+- `clean`: the isolated workspaces were collected; the candidate ref and review history remain.
+- `finish_required`: the wave is still open. Inspect outstanding work before explicitly finishing; do not repeat the merge.
+- `pending_manual`: inspect `swarm.gc_pending_json`, resolve the reported blocker, then use the workbench’s **安全清理工作区** or `poly_swarm(action="gc", swarm_id=..., name=...)` for a single seat. GC is not a merge or a discard.
+
+A linked checkout and its branch are separate Git resources. A retry without a checkout requires a previously recorded tip, a matching managed path, no conflicting registration, and proof of containment in the target (or an explicit discard of that tip). A changed tip or a lock leaves a pending receipt. No repository-wide worktree pruning is performed. An isolated clone transfers commits, not branch ownership: cleanup does not remove a same-named primary branch.

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import { installWorkbuddyPlugin } from "../scripts/install-workbuddy-plugin.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
@@ -16,6 +18,61 @@ const PROXY = "http://127.0.0.1:7897";
 const withProxy = { HTTPS_PROXY: PROXY, NO_PROXY: "localhost,127.0.0.1,::1" };
 
 describe("WorkBuddy 宿主适配配置", () => {
+  it("安装前完整预检，保留旧包、配置和运行中的服务", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ps-wb-install-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const root = path.join(dir, "project");
+    const home = path.join(dir, "home");
+    const base = path.join(home, ".poly-swarm", "workbuddy");
+    const runtime = path.join(base, "runtime");
+    const market = path.join(base, "workbuddy-marketplace", "poly-swarm");
+    const source = path.join(root, "plugin-workbuddy");
+    const dist = path.join(root, "dist");
+    fs.cpSync(path.resolve(import.meta.dirname, "../plugin-workbuddy"), source, { recursive: true });
+    for (const folder of [runtime, dist]) fs.mkdirSync(folder, { recursive: true });
+    const manifest = path.join(source, ".codebuddy-plugin", "plugin.json");
+    const original = fs.readFileSync(manifest);
+    const server = path.join(runtime, "server.mjs");
+    const config = path.join(base, "backends.json");
+    const commands: string[] = [];
+    const install = () => installWorkbuddyPlugin({ root, home, platform: "darwin", log: () => {},
+      runCommand: (bin, args) => { commands.push(`${bin} ${args[0]}`); } });
+    fs.writeFileSync(server, "old");
+    fs.writeFileSync(path.join(dist, "server.mjs"), "new");
+    await assert.rejects(install(), /dashboard.html/);
+    assert.equal(fs.readFileSync(server, "utf8"), "old");
+    assert.equal(fs.existsSync(config), false);
+    for (const name of ["dashboard.html", "inline-nodes.html", "hook.mjs"]) fs.writeFileSync(path.join(dist, name), name);
+    fs.writeFileSync(manifest, JSON.stringify({ name: "other" }));
+    await assert.rejects(install(), /plugin.json/);
+    fs.writeFileSync(manifest, original);
+    fs.symlinkSync(server, path.join(runtime, "hook.mjs.next"));
+    await assert.rejects(install(), /hook.mjs.next/);
+    fs.unlinkSync(path.join(runtime, "hook.mjs.next"));
+    assert.equal(fs.readFileSync(server, "utf8"), "old");
+    assert.equal(fs.existsSync(config), false);
+    const existingManifest = path.join(market, ".codebuddy-plugin/plugin.json");
+    fs.mkdirSync(path.dirname(existingManifest), { recursive: true });
+    await assert.rejects(install(), /目标目录/);
+    fs.writeFileSync(existingManifest, '{"name":"foreign"}');
+    await assert.rejects(install(), /目标目录/);
+    assert.equal(fs.readFileSync(server, "utf8"), "old");
+    assert.equal(fs.readFileSync(existingManifest, "utf8"), '{"name":"foreign"}');
+    fs.writeFileSync(existingManifest, original);
+    fs.writeFileSync(config, '{ "backends": {}, "routes": {} }\n');
+    const before = fs.readFileSync(config);
+    await install();
+    await install();
+    assert.deepEqual(fs.readFileSync(config), before);
+    assert.equal(fs.readFileSync(server, "utf8"), "new");
+    const bridge = JSON.parse(fs.readFileSync(path.join(market, ".mcp.json"), "utf8"));
+    assert.deepEqual(bridge.mcpServers["poly-swarm"].args, [server, "--mcp-connect", path.join(base, "mcp.sock")]);
+    const plist = fs.readFileSync(path.join(home, "Library/LaunchAgents/com.poly-swarm.workbuddy.plist"), "utf8");
+    assert.match(plist, /--http-port.*18801.*--share-talent.*--host.*workbuddy/);
+    assert.ok(commands.every(cmd => cmd === "launchctl print" || cmd === "plutil -lint"));
+    assert.equal(commands.filter(cmd => cmd === "plutil -lint").length, 2);
+  });
+
   it("从环境推导完整代理 env，且无代理时不写入", () => {
     const env = deriveProxyEnv(withProxy);
     assert.equal(env.HTTP_PROXY, PROXY);

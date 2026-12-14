@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import net from "node:net";
+import { pathToFileURL } from "node:url";
 import { readHostBackendsConfig, writeInitialHostBackendsConfig } from "./host-install-config.mjs";
 import os from "node:os";
 import path from "node:path";
@@ -55,21 +56,6 @@ function canonicalizeBackends(current) {
  * 若服务已在运行，新代码在下次重启后生效（与 install-codex-plugin.mjs 一致）。
  */
 
-const ROOT = path.resolve(import.meta.dirname, "..");
-const WORKSPACE = path.join(ROOT, "plugin-workbuddy");
-const home = os.homedir();
-const base = path.join(home, ".poly-swarm", "workbuddy");
-const runtime = path.join(base, "runtime");
-const marketRoot = path.join(base, "workbuddy-marketplace");
-const pluginDir = path.join(marketRoot, "poly-swarm");
-const launchAgents = path.join(home, "Library", "LaunchAgents");
-const label = "com.poly-swarm.workbuddy";
-const plist = path.join(launchAgents, `${label}.plist`);
-const domain = `gui/${process.getuid?.()}`;
-const socket = path.join(base, "mcp.sock");
-const bundle = path.join(runtime, "server.mjs");
-const port = "18801"; // 独立端口，避开 Codex 的 18799；--mcp-socket 必须配 --http-port。
-
 const DIST_FILES = ["server.mjs", "dashboard.html", "inline-nodes.html", "hook.mjs"];
 
 const json = (file, value) => fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
@@ -86,7 +72,7 @@ function isListening(address) {
 }
 
 /** 生成 server 的 LaunchAgent plist：关键是 --share-talent。 */
-function writePlist(argv) {
+function writePlist({ launchAgents, plist, label, base }, argv, runCommand) {
   fs.mkdirSync(launchAgents, { recursive: true });
   const body = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -100,20 +86,69 @@ function writePlist(argv) {
 <key>StandardErrorPath</key><string>${xml(path.join(base, "service.log"))}</string>
 </dict></plist>\n`;
   fs.writeFileSync(plist, body, { mode: 0o600 });
-  command("plutil", ["-lint", plist]);
+  runCommand("plutil", ["-lint", plist]);
 }
 
-function assemble() {
-  fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
-  for (const file of DIST_FILES) {
-    const from = path.join(ROOT, "dist", file);
-    if (!fs.existsSync(from)) throw new Error(`缺少构建产物 ${path.relative(ROOT, from)}，请先 pnpm run build`);
-    const to = path.join(runtime, file);
-    fs.copyFileSync(from, `${to}.next`);
-    fs.renameSync(`${to}.next`, to);
+// Validate the complete package and every destination before writing even the
+// initial config. Existing host state and unrelated marketplace files stay put.
+function preflight({ root, home, runtime, pluginDir, marketRoot, plist, configPath }) {
+  function check(base, file, source) {
+    let current = base;
+    for (const part of path.relative(base, file).split(path.sep)) {
+      current = path.join(current, part);
+      const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (!stat && !source) return;
+      if (!stat || (current === file ? !stat.isFile() || (source ? !stat.size : stat.nlink > 1) : !stat.isDirectory())) {
+        throw new Error(`安装预检失败：${file} 缺失、为空或路径不是普通文件/目录。请检查安装路径和构建产物。`);
+      }
+    }
+    if (source) fs.accessSync(file, fs.constants.R_OK);
   }
-  fs.mkdirSync(path.dirname(pluginDir), { recursive: true });
-  fs.cpSync(WORKSPACE, pluginDir, { recursive: true, force: true });
+  const copies = [];
+  for (const name of DIST_FILES) copies.push([path.join(root, "dist", name), path.join(runtime, name)]);
+  const sourceDir = path.join(root, "plugin-workbuddy");
+  for (const name of [".codebuddy-plugin/plugin.json", "skills/poly-swarm/SKILL.md", "README.md"]) {
+    copies.push([path.join(sourceDir, name), path.join(pluginDir, name)]);
+  }
+  for (const [from, to] of copies) {
+    check(root, from, true);
+    check(home, to, false);
+    check(home, `${to}.next`, false);
+    if (fs.existsSync(`${to}.next`)) throw new Error(`安装暂存文件已存在：${to}.next`);
+  }
+  for (const file of [configPath, plist, path.join(pluginDir, ".mcp.json"), path.join(marketRoot, ".codebuddy-plugin/marketplace.json")]) {
+    check(home, file, false);
+  }
+  const manifest = JSON.parse(fs.readFileSync(path.join(sourceDir, ".codebuddy-plugin/plugin.json"), "utf8"));
+  if (manifest?.name !== "poly-swarm" || manifest.mcpServers !== "./.mcp.json" || manifest.skills !== "./skills/") {
+    throw new Error("WorkBuddy plugin.json 与本地插件入口不匹配。");
+  }
+  if (fs.existsSync(pluginDir) && fs.readdirSync(pluginDir).length) {
+    const existing = path.join(pluginDir, ".codebuddy-plugin/plugin.json");
+    if (!fs.existsSync(existing) || JSON.parse(fs.readFileSync(existing, "utf8"))?.name !== "poly-swarm") {
+      throw new Error(`目标目录不是已知的 Poly Swarm 插件，已中止：${pluginDir}`);
+    }
+  }
+  return copies;
+}
+
+function assemble({ copies, runtime, pluginDir, marketRoot, bundle, socket }) {
+  fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  const staged = [];
+  try {
+    for (const [from, to] of copies) {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(from, `${to}.next`, fs.constants.COPYFILE_EXCL);
+      staged.push(to);
+    }
+    while (staged.length) {
+      const to = staged[0];
+      fs.renameSync(`${to}.next`, to);
+      staged.shift();
+    }
+  } finally {
+    for (const to of staged) fs.rmSync(`${to}.next`, { force: true });
+  }
   json(path.join(pluginDir, ".mcp.json"), {
     mcpServers: { "poly-swarm": { command: process.execPath, args: [bundle, "--mcp-connect", socket] } },
   });
@@ -129,18 +164,36 @@ function assemble() {
   });
 }
 
-async function main() {
-  if (process.platform !== "darwin") throw new Error("WorkBuddy LaunchAgent installation requires macOS.");
+export async function installWorkbuddyPlugin(options) {
+  if (!options?.home || !path.isAbsolute(options.home)) throw new Error("An explicit absolute installation home is required.");
+  if ((options.platform ?? process.platform) !== "darwin") throw new Error("WorkBuddy LaunchAgent installation requires macOS.");
+  const runCommand = options.runCommand ?? command;
+  const log = options.log ?? console.error;
+  const root = path.resolve(options.root ?? path.resolve(import.meta.dirname, ".."));
+  const home = options.home;
+  const base = path.join(home, ".poly-swarm", "workbuddy");
+  const runtime = path.join(base, "runtime");
+  const marketRoot = path.join(base, "workbuddy-marketplace");
+  const pluginDir = path.join(marketRoot, "poly-swarm");
+  const launchAgents = path.join(home, "Library", "LaunchAgents");
+  const label = "com.poly-swarm.workbuddy";
+  const plist = path.join(launchAgents, `${label}.plist`);
+  const domain = `gui/${process.getuid?.()}`;
+  const socket = path.join(base, "mcp.sock");
+  const bundle = path.join(runtime, "server.mjs");
+  const port = "18801"; // 独立端口，避开 Codex 的 18799；--mcp-socket 必须配 --http-port。
+
   let running = false;
-  try { command("launchctl", ["print", `${domain}/${label}`]); running = true; } catch (err) {
+  try { runCommand("launchctl", ["print", `${domain}/${label}`]); running = true; } catch (err) {
     if (err.status === null) throw err;
   }
 
   const configPath = path.join(base, "backends.json");
+  const copies = preflight({ root, home, runtime, pluginDir, marketRoot, plist, configPath });
   const config = readHostBackendsConfig(configPath, canonicalizeBackends);
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   if (config.needsWrite) writeInitialHostBackendsConfig(configPath, config.config);
-  assemble();
+  assemble({ copies, runtime, pluginDir, marketRoot, bundle, socket });
 
   // parseCliFlags 要求 --mcp-socket 必须配 --http-port；显式传入 --host workbuddy 区分 Codex 宿主。
   // --share-talent 让 server 打开共享 talent.db，三端花名册一致。
@@ -148,26 +201,30 @@ async function main() {
     node: process.execPath, bundle,
     socket, dataDir: path.join(base, "data"), configPath, httpPort: Number(port),
   });
-  writePlist(argv);
+  writePlist({ launchAgents, plist, label, base }, argv, runCommand);
 
   // 不自动重启正在运行的宿主服务：kickstart 不重载已改 plist，且会中断会话与在跑成员。
   // 与 install-codex-plugin.mjs 一致，仅在新装时 bootstrap；已运行则提示手动重载。
   if (!running) {
-    command("launchctl", ["bootstrap", domain, plist]);
+    runCommand("launchctl", ["bootstrap", domain, plist]);
     for (let attempt = 0; !(await isListening(socket)); attempt += 1) {
       if (attempt >= 30) throw new Error(`Poly Swarm did not start; inspect ${path.join(base, "service.log")}`);
       await delay(200);
     }
   }
 
-  console.error(`[poly-swarm] WorkBuddy marketplace: ${marketRoot}`);
-  console.error("[poly-swarm] shared talent: enabled (--share-talent)");
+  log(`[poly-swarm] WorkBuddy marketplace: ${marketRoot}`);
+  log("[poly-swarm] shared talent: enabled (--share-talent)");
   if (running) {
-    console.error("[poly-swarm] 检测到服务已在运行；新 plist 已写入但未自动重启。");
-    console.error(`[poly-swarm] 请在维护窗口手动执行以加载新参数（会中断当前会话）：`);
-    console.error(`  launchctl bootout ${domain}/${label} && launchctl bootstrap ${domain} ${plist}`);
+    log("[poly-swarm] 检测到服务已在运行；新 plist 已写入但未自动重启。");
+    log(`[poly-swarm] 请在维护窗口手动执行以加载新参数（会中断当前会话）：`);
+    log(`  launchctl bootout ${domain}/${label} && launchctl bootstrap ${domain} ${plist}`);
   }
-  console.error("[poly-swarm] 在 WorkBuddy 插件管理中添加本地市场并启用 poly-swarm。");
+  log("[poly-swarm] 在 WorkBuddy 插件管理中添加本地市场并启用 poly-swarm。");
 }
 
-main().catch((err) => { console.error(err.message); process.exitCode = 1; });
+const directEntry = process.argv[1] && path.basename(process.argv[1]) === "install-workbuddy-plugin.mjs" &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (directEntry && !process.env.NODE_TEST_CONTEXT) {
+  installWorkbuddyPlugin({ home: os.homedir() }).catch((err) => { console.error(err.message); process.exitCode = 1; });
+}

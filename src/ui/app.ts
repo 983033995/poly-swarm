@@ -142,6 +142,7 @@ import {
   canRespondApproval,
   getChatEventsForTurn,
   renderBlackboardPanel,
+  canRetryClosedWaveGc,
   renderCompanyOverview,
   renderEmployeeDetail,
   renderDeliverablesPanel,
@@ -1112,6 +1113,7 @@ function computeRenderDigest(): string {
     snap.swarm?.id ?? "",
     snap.swarm?.title ?? "",
     snap.swarm?.status ?? "",
+    snap.swarm?.closing_state, snap.swarm?.gc_status,
     snap.swarm?.plan_json ?? "",
     snap.plan?.goal.line,
     teamTaskRenderDigest(snap.team_task),
@@ -1470,6 +1472,7 @@ async function selectAndLoadTurn(turnId: string, detailViewMode?: "trace"): Prom
 function isWorkbenchHidden(): boolean {
   if (workbenchDisposed) return true;
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return true;
+  if (isMcpMode && !embeddedSwarmId && typeof window !== "undefined" && (window.innerWidth === 0 || window.innerHeight === 0)) return true;
   if (embeddedSwarmId && document.getElementById(dashboardRootId)?.hidden) return true;
   return false;
 }
@@ -2284,7 +2287,7 @@ async function runSwarmAction(
 ): Promise<void> {
   const swarmId = state.snapshot?.swarm?.id;
   if (!swarmId || state.actionInFlight) return;
-  if (isReadOnly() && action !== "gc") {
+  if (isReadOnly() && !(action === "gc" && state.snapshot && canRetryClosedWaveGc(state.snapshot, canManageCurrentTeam(state.snapshot)))) {
     showToast(t("readonly"));
     return;
   }
@@ -2294,6 +2297,8 @@ async function runSwarmAction(
     const result = await callBackendTool<{
       ok?: boolean;
       finish_blocked?: FinishBlockItem[];
+      status?: string;
+      gc_status?: string;
       error?: string;
       message?: string;
     }>(request.tool, request.args, request.http);
@@ -2309,7 +2314,9 @@ async function runSwarmAction(
     }
     state.finishBlockedItems = [];
     state.finishDiscardMode = false;
-    showToast(t("actionComplete"));
+    showToast((result?.gc_status ?? result?.status) === "pending_manual"
+      ? (getLanguage() === "en" ? "Some workspaces were retained. Check blockers before retrying cleanup." : "部分工位已保留，请核对原因后重试安全清理。")
+      : t("actionComplete"));
     await refreshDashboard();
   } catch (err) {
     const blocked = parseFinishBlockedError(err);
@@ -3331,6 +3338,7 @@ function renderTaskWorkflow(): string {
     return `<div class="dev-plan-workflow">${routeContext}<div class="dev-plan-mode-toolbar">${returnToExisting}</div>${renderDevelopmentPlan({
       draft: state.developmentPlanDraft,
       receipt: state.developmentPlanReceipt,
+      wave: snap?.swarm,
       staff: snap?.staff_roster ?? [],
       loading: state.developmentPlanLoading,
       busy: state.developmentPlanBusy,
@@ -7533,6 +7541,7 @@ export function disposeEmbeddedWorkbench(): void {
   cleanupGraphObservers();
   if (visibilityListener) {
     document.removeEventListener("visibilitychange", visibilityListener);
+    window.removeEventListener("resize", visibilityListener);
     visibilityListener = null;
   }
   if (dashboardKeydownListener) {
@@ -7646,13 +7655,17 @@ export async function startDashboard(embedded?: EmbeddedWorkbench, injectedMcpAp
   workbenchDisposed = false;
   applyPreferences();
   if (!visibilityListener) {
+    let lastHidden = isWorkbenchHidden();
     visibilityListener = () => {
       if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
       const hidden = isWorkbenchHidden();
+      if (isMcpMode && !embedded && hidden === lastHidden) return;
+      lastHidden = hidden;
       if (hidden) cleanupGraphObservers();
       pollScheduler.setHidden(hidden);
     };
     document.addEventListener("visibilitychange", visibilityListener);
+    if (isMcpMode && !embedded) window.addEventListener("resize", visibilityListener);
   }
   if (!dashboardKeydownListener) {
     dashboardKeydownListener = (event) => {

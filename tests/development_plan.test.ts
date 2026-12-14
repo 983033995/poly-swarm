@@ -51,6 +51,8 @@ class LocalRegistry extends AdapterRegistry {
         this.calls.push({ id, input, release: pending.release });
         const { text, actualModel } = await pending.result;
         const mock = await this.mock.runTurn({ ...input, prompt: `[MOCK:${JSON.stringify({ text })}]` });
+        if (text === "[blocked] missing shell receipt") return { ...mock, ok: false, errorKind: "evidence_missing",
+          errorMessage: "Required operations were not evidenced by a successful tool result: workspace_shell." };
         return { ...mock, finalReply: text, actualModel };
       },
     };
@@ -333,8 +335,10 @@ it("runs independent authors and review obligations concurrently and gates an ex
     await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "passed") || undefined, "Expected first individual pass");
     assert.equal((await status()).tasks[2]?.state, "waiting");
     assert.equal(await git(repo, "rev-parse", developmentCandidateRef(run.swarm_id)), base);
-    checkB.release(`[review_fail] commit: ${aSha}\nDoes not meet the [review_pass] conditions`);
+    const rejection = `[review_fail] commit: ${aSha}\nDoes not meet the [review_pass] conditions\n${"检查🧪".repeat(3400)}end of report`;
+    checkB.release(rejection);
     await waitFor(async () => (await status()).tasks[0]?.reviews.some(r => r.state === "failed") || undefined, "Expected first submission rejected");
+    const failedReview = (await status()).tasks[0]!.reviews.find(r => r.state === "failed")!;
     assert.ok((await status()).pending_actions.some(a => a.next === "revise" && a.owner === "author" && a.sha === aSha));
     await assert.rejects(call("advance", { task_id: "first", review_id: "first-compatibility", replacement_staff_id: "review-a" }),
       /该版本被退回/);
@@ -343,6 +347,13 @@ it("runs independent authors and review obligations concurrently and gates an ex
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
     }, "Expected correction after rejected submission");
     const repaired = await take("返修 First");
+    const correction = repaired.input.prompt.split("Current Trigger Message").at(-1)!;
+    assert.ok(correction.includes(aSha) && correction.includes("Does not meet the [review_pass] conditions"));
+    assert.match(correction, /原目标：.*验收：/);
+    assert.ok(correction.includes(failedReview.id) && correction.includes(failedReview.turn_id!));
+    assert.match(correction, /摘录/);
+    assert.doesNotMatch(correction, /�|trigger message truncated|end of report/);
+    assert.equal(db.getTurn(failedReview.turn_id!)?.output_text, rejection);
     const aNew = await commit(repaired.input, "first.txt", "second revision");
     assert.notEqual(aNew, aSha);
     repaired.release("[done] fixed first");
@@ -427,8 +438,16 @@ it("runs independent authors and review obligations concurrently and gates an ex
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
     }, "Expected validation receipt");
     assert.deepEqual((await status()).pending_actions, [{ next: "confirm", owner: "user", sha: candidate }]);
+    const authors = db.listWorkers(run.swarm_id).filter(w => w.workspace_mode === "branch");
+    assert.equal(authors.length, 3);
+    for (const author of authors) await fs.access(author.workspace_path);
     const merged = await call("confirm", { expected_sha: candidate });
     assert.equal(merged.state, "merged");
+    assert.equal(db.getSwarm(run.swarm_id)?.status, "done");
+    assert.equal(db.getSwarm(run.swarm_id)?.gc_status, "clean");
+    for (const author of authors) await assert.rejects(fs.access(author.workspace_path), { code: "ENOENT" });
+    assert.equal((await status()).state, "merged");
+    assert.equal(await git(repo, "rev-parse", developmentCandidateRef(run.swarm_id)), candidate);
     assert.equal(await head(repo), candidate);
     assert.equal(await git(repo, "status", "--porcelain"), "");
   } finally {
@@ -508,11 +527,22 @@ it("inspects uncertain writes once and blocks a cumulative patch even when each 
     assert.equal(registry.calls.length, 1);
     await fs.unlink(dirty);
     await call("advance", { ...retry, inspected_trigger: trigger });
-    const repair = await take("返修 first");
+    const repair = await take("继续交付 first");
+    const resumed = repair.input.prompt.split("Current Trigger Message").at(-1)!;
+    assert.ok(resumed.includes(`原派单 #${trigger}`));
+    assert.match(resumed, /未收到正式退回.*只继续未完成项/);
+    assert.match(resumed, /Write first.txt.*Both reviewed/);
     assert.equal(db.getAppKv<{ resolved_seq: number }>(key)?.resolved_seq, (await status()).tasks[0]!.trigger);
     await assert.rejects(call("advance", { ...retry, inspected_trigger: trigger }), /不能返修|尝试已变化/);
+    repair.release("[blocked] missing shell receipt");
+    await waitFor(async () => (await status()).tasks[0]?.state === "blocked", "Missing receipt should block delivery");
+    await call("advance", { task_id: "first" });
+    const supplement = await take("补证 first");
+    const evidenceBrief = supplement.input.prompt.split("Current Trigger Message").at(-1)!;
+    assert.match(evidenceBrief, /workspace_shell.*不要为补证重复写入或提交/);
+    assert.doesNotMatch(evidenceBrief, /审核退回|提交修复后/);
     for (const id of ["first", "second"]) {
-      const writer = id === "first" ? repair : await take("执行子任务：second");
+      const writer = id === "first" ? supplement : await take("执行子任务：second");
       const sha = await commitWorkerFile(writer.input, `${id}.txt`, "中".repeat(4800) + "\n");
       writer.release(`[done] ${id}`);
       const reviewer = await take(`核对固定提交 ${sha}`);
@@ -669,7 +699,10 @@ it("blocks required task and integration reviews on shared branch drift and audi
       conversation_id: "dev-audit-calibration" });
     await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author-a");
     const preview = await call("preview", { plan }) as { preview_id: string };
-    const run = await call("start", { plan, preview_id: preview.preview_id, request_id: "dev-audit-req" }) as { swarm_id: string };
+    engine.hasGitCommitQualification = async input => input.workspaceMode === "share";
+    const shared = await call("preview", { plan }) as { preview_id: string };
+    assert.notEqual(preview.preview_id, shared.preview_id);
+    const run = await call("start", { plan, preview_id: shared.preview_id, request_id: "dev-audit-req" }) as { swarm_id: string };
     const status = async () => {
       const value = await call("status");
       if (!("swarm_id" in value)) throw new Error("Missing run");
@@ -773,6 +806,11 @@ it("blocks required task and integration reviews on shared branch drift and audi
     assert.equal(merged.state, "merged");
     assert.equal(await head(repo), candidate);
     assert.equal(await fs.readFile(path.join(repo, "task.txt"), "utf8"), "task v1\n");
+    const author = db.getWorker(run.swarm_id, "dev-1")!;
+    assert.equal(author.workspace_mode, "share");
+    assert.equal(db.getSwarm(run.swarm_id)?.gc_status, "clean");
+    await assert.rejects(fs.access(author.workspace_path), { code: "ENOENT" });
+    assert.equal(await git(repo, "branch", "--list", author.worktree_branch!), "");
   } finally {
     for (const fixture of registry.calls) fixture.release("[blocked] fixture concluded");
     engine.shutdown();
@@ -993,8 +1031,16 @@ it("blocks required development-plan reviews on unreadable dirty snapshots and p
       try { return await call("verify", { expected_sha: candidate, evidence: "verified task.txt blob" }); }
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
     }, "Expected verify receipt");
+    const wave = (await status()).swarm_id;
+    const extra = db.addWorker({ swarm_id: wave, name: "other", role: "verifier", capability: "verifier",
+      backend: "mock", workspace_mode: "inherit", workspace_path: repo, worktree_branch: null });
+    db.enqueuePendingDispatch(wave, extra.name, 123);
     const merged = await call("confirm", { expected_sha: candidate });
     assert.equal(merged.state, "merged");
+    assert.equal(db.getSwarm(wave)?.status, "active", "must not abort someone else's work on confirm");
+    assert.equal(db.getPendingDispatch(wave, extra.name)?.trigger_seq, 123);
+    assert.equal((merged as { cleanup?: string }).cleanup, "finish_required");
+    await fs.access(db.getWorker(wave, "dev-1")!.workspace_path);
     assert.equal(await head(repo), candidate);
     assert.equal(await fs.readFile(path.join(repo, "task.txt"), "utf8"), "task v1\n");
   } finally {

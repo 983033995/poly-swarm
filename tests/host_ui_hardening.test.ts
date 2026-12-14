@@ -214,6 +214,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       { stdio: ["ignore", "ignore", "pipe"] },
     );
     let client: MiniMcpClient | null = null;
+    let second: MiniMcpClient | null = null;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5000);
@@ -260,7 +261,18 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       assert.equal(wbUrl.pathname, "/");
       assert.ok(wbUrl.searchParams.get("swarm_id"));
       assert.equal(wbUrl.hash, "", "native WorkBuddy tools must not publish HTTP write credentials in chat");
+      second = new MiniMcpClient(bundle, ["--mcp-connect", socket]);
+      await second.request("initialize", { protocolVersion: "2024-11-05", capabilities: {},
+        clientInfo: { name: "workbuddy-second", version: "1.0.0" } });
+      second.notify("notifications/initialized");
+      await client.close();
+      client = null;
+      const id = wbUrl.searchParams.get("swarm_id")!;
+      const result = await second.request("tools/call", { name: "poly_swarm",
+        arguments: { action: "status", swarm_id: id, conversation_id: "wb-chat-1" } }) as { isError?: boolean; structuredContent?: unknown };
+      assert.ok(!result.isError && JSON.stringify(result.structuredContent).includes(id), "second bridge retains the same wave");
     } finally {
+      await second?.close();
       await client?.close();
       if (daemon.exitCode === null && daemon.signalCode === null) {
         const exited = once(daemon, "exit");
@@ -876,6 +888,20 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       assert.equal(appBDashboardCalls, 2);
       assert.ok(mockRoot.innerHTML.includes("MCP Session B Poll 2"));
 
+      const resize = async (width: number, height: number) => {
+        Object.assign(mockWindow, { innerWidth: width, innerHeight: height });
+        for (const fn of windowListeners.get("resize") ?? []) (fn as () => void)();
+        await flushMicrotasks();
+      };
+      await resize(0, 480);
+      await resize(320, 0);
+      assert.equal(timers.size, 0, "zero-sized MCP panel should not poll even if visible");
+      assert.equal(appBDashboardCalls, 2);
+      await resize(320, 480);
+      await resize(321, 481);
+      assert.equal(appBDashboardCalls, 3, "resume once, not on every resize");
+      assert.equal(timers.size, 1);
+
       await t.test("a late plan start cannot override a wave selected before its snapshot arrives", async () => {
         const targets: string[] = [];
         const starts: Array<(id: string) => void> = [];
@@ -930,6 +956,9 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
 
       // B's own teardown cleanly disposes B.
       await appB.onteardown?.();
+      assert.equal(windowListeners.get("resize")?.size ?? 0, 0);
+      await resize(0, 0);
+      await resize(400, 600);
       assert.equal(timers.size, 0);
       assert.equal(docListeners.get("visibilitychange")?.length ?? 0, 0);
       assert.equal(docListeners.get("keydown")?.length ?? 0, 0);

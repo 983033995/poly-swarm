@@ -273,6 +273,87 @@ describe("Lifecycle engine: review_of wake, finish/GC, merge ledger, diff replay
     }
   });
 
+  it("reports a failed seat ref deletion and retries the pinned SHA after the directory is gone", async () => {
+    const repo = await initTempRepo();
+    const db = new PolySwarmDB(makeTempDir("poly-lifecycle-gc-retry-"));
+    const wm = new WorkspaceManager();
+    const engine = new PolySwarmEngine({ db, workspace: wm, config: loadPolySwarmConfig("/nonexistent-path") });
+    try {
+      const swarm = await engine.createSwarm({ title: "retry", repo_root: repo, base_branch: "main" });
+      const seat = await wm.prepareWorkspace(repo, swarm.id, "dev", "share");
+      db.addWorker({ swarm_id: swarm.id, name: "dev", role: "author", capability: "author", backend: "mock",
+        workspace_mode: "share", workspace_path: seat.workspacePath, worktree_branch: seat.worktreeBranch });
+      const ref = `refs/heads/${seat.worktreeBranch}`;
+      const head = (await runGit(repo, ["rev-parse", ref])).stdout.trim();
+      const lock = path.join(repo, ".git", `${ref}.lock`);
+      fs.writeFileSync(lock, "busy");
+      await engine.finishSwarm(swarm.id);
+      assert.equal(db.getSwarm(swarm.id)?.gc_status, "pending_manual");
+      assert.equal(fs.existsSync(seat.workspacePath), false);
+      assert.equal((await runGit(repo, ["rev-parse", ref])).stdout.trim(), head);
+      fs.unlinkSync(lock);
+      fs.writeFileSync(path.join(repo, "new.txt"), "newer, also merged");
+      await wm.commitAllIfDirty(repo, "newer");
+      await runGit(repo, ["update-ref", ref, "HEAD"]);
+      assert.equal((await engine.gcSwarm(swarm.id)).status, "pending_manual", "must not adopt a new tip on retry");
+      await runGit(repo, ["update-ref", ref, head]);
+      assert.equal((await engine.reconcileAndGcHistoricalSwarms(repo)).gc[swarm.id], "clean");
+      assert.equal((await runGit(repo, ["branch", "--list", seat.worktreeBranch!])).stdout, "");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("recovers the last explicit discard pin after deferred GC loses the checkout", async () => {
+    const repo = await initTempRepo();
+    const db = new PolySwarmDB(makeTempDir("poly-discard-retry-"));
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig("/nonexistent-path") });
+    try {
+      const swarm = await engine.createSwarm({ title: "defer", repo_root: repo, base_branch: "main" });
+      const seat = await engine.workspace.prepareWorkspace(repo, swarm.id, "dev", "share");
+      db.addWorker({ swarm_id: swarm.id, name: "dev", role: "author", capability: "author", backend: "mock",
+        workspace_mode: "share", workspace_path: seat.workspacePath, worktree_branch: seat.worktreeBranch });
+      fs.writeFileSync(path.join(seat.workspacePath, "draft.txt"), "unmerged");
+      await engine.workspace.commitAllIfDirty(seat.workspacePath, "draft");
+      const tip = (await runGit(seat.workspacePath, ["rev-parse", "HEAD"])).stdout.trim();
+      await engine.finishSwarm(swarm.id, { skipGc: true,
+        discardUnmerged: [{ worker_name: "dev", expected_head: tip, reason: "discard this revision" }] });
+      await runGit(repo, ["worktree", "remove", seat.workspacePath]);
+      const ref = `refs/heads/${seat.worktreeBranch}`;
+      await runGit(repo, ["update-ref", ref, "main"]);
+      assert.equal((await engine.gcSwarm(swarm.id)).status, "pending_manual", "never adopt a replacement tip");
+      await runGit(repo, ["update-ref", ref, tip]);
+      assert.equal((await engine.gcSwarm(swarm.id)).status, "clean");
+      assert.equal((await runGit(repo, ["branch", "--list", seat.worktreeBranch!])).stdout, "");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("uses the same safe cleanup when releasing a seat with a dirty checkout", async () => {
+    const repo = await initTempRepo();
+    const db = new PolySwarmDB(makeTempDir("poly-release-"));
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig("/nonexistent-path") });
+    try {
+      const swarm = await engine.createSwarm({ title: "release", repo_root: repo, base_branch: "main" });
+      const seat = await engine.workspace.prepareWorkspace(repo, swarm.id, "dev", "share");
+      db.addWorker({ swarm_id: swarm.id, name: "dev", role: "author", capability: "author", backend: "mock",
+        workspace_mode: "share", workspace_path: seat.workspacePath, worktree_branch: seat.worktreeBranch });
+      const draft = path.join(seat.workspacePath, "draft.txt");
+      fs.writeFileSync(draft, "keep");
+      await engine.killWorker(swarm.id, "dev", true);
+      assert.equal(db.getSwarm(swarm.id)?.gc_status, "pending_manual");
+      assert.equal(fs.readFileSync(draft, "utf8"), "keep");
+      fs.unlinkSync(draft);
+      assert.equal((await engine.gcSwarm(swarm.id, "dev")).status, "clean");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
   it("limits historical cleanup to its own managed worktree and preserves unmerged killed seats", async () => {
     const repo = await initTempRepo();
     const db = new PolySwarmDB(makeTempDir("poly-lifecycle-history-"));
@@ -635,6 +716,7 @@ describe("Lifecycle engine: review_of wake, finish/GC, merge ledger, diff replay
         discard_unmerged: [{ worker_name: "dev", expected_head: head, reason: "http discard" }],
       });
       assert.equal(discarded.status, 200);
+      assert.equal(discarded.json.gc_status, "clean");
       assert.equal(db.getSwarm(swarm.id)?.status, "done");
 
       const gc = await post({ action: "gc", swarm_id: swarm.id });
@@ -696,6 +778,7 @@ describe("Lifecycle engine: review_of wake, finish/GC, merge ledger, diff replay
         discard_unmerged: [{ worker_name: "isolated", expected_head: head, reason: "mcp explicit discard" }],
       });
       assert.ok(!finish.isError, finish.content[0]?.text);
+      assert.match(finish.content[0]!.text, /skipped/);
       assert.equal(db.getSwarm(swarm.id)?.status, "done");
       assert.equal(fs.existsSync(work.workspacePath), true, "skip_gc keeps the worktree");
       const cleanup = await invoke({ action: "gc", swarm_id: swarm.id, name: "isolated" });
