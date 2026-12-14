@@ -1470,6 +1470,7 @@ async function selectAndLoadTurn(turnId: string, detailViewMode?: "trace"): Prom
 function isWorkbenchHidden(): boolean {
   if (workbenchDisposed) return true;
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return true;
+  if (isMcpMode && !embeddedSwarmId && typeof window !== "undefined" && (window.innerWidth === 0 || window.innerHeight === 0)) return true;
   if (embeddedSwarmId && document.getElementById(dashboardRootId)?.hidden) return true;
   return false;
 }
@@ -7537,6 +7538,7 @@ export function disposeEmbeddedWorkbench(): void {
   cleanupGraphObservers();
   if (visibilityListener) {
     document.removeEventListener("visibilitychange", visibilityListener);
+    window.removeEventListener("resize", visibilityListener);
     visibilityListener = null;
   }
   if (dashboardKeydownListener) {
@@ -7650,13 +7652,17 @@ export async function startDashboard(embedded?: EmbeddedWorkbench, injectedMcpAp
   workbenchDisposed = false;
   applyPreferences();
   if (!visibilityListener) {
+    let lastHidden = isWorkbenchHidden();
     visibilityListener = () => {
       if (workbenchDisposed || sessionEpoch !== workbenchEpoch) return;
       const hidden = isWorkbenchHidden();
+      if (isMcpMode && !embedded && hidden === lastHidden) return;
+      lastHidden = hidden;
       if (hidden) cleanupGraphObservers();
       pollScheduler.setHidden(hidden);
     };
     document.addEventListener("visibilitychange", visibilityListener);
+    if (isMcpMode && !embedded) window.addEventListener("resize", visibilityListener);
   }
   if (!dashboardKeydownListener) {
     dashboardKeydownListener = (event) => {
