@@ -41,6 +41,7 @@ export interface DevelopmentTaskReceipt {
 }
 export interface DevelopmentPlanReceipt {
   state: string; run_id?: string; swarm_id?: string; preview_id?: string; title?: string;
+  cleanup?: string;
   preview_seats?: DevelopmentPreviewSeat[];
   agent_contracts?: DevelopmentAgentContract[]; review_policy?: typeof developmentReviewPolicy;
   pending_actions?: DevelopmentAttention[];
@@ -453,6 +454,9 @@ export function renderDevelopmentPlan(options: DevelopmentPlanOptions): string {
       ${(receipt.state === "running" && !awaitingVerification) || receipt.state === "blocked" ? `<button type="button" class="btn" data-action="dev-plan-advance" ${disabled ? "disabled" : ""}>${tr("继续调度已就绪任务", "Advance ready tasks")}</button>` : ""}
       ${evidenceBox}
       ${receipt.state === "merged" ? `<p class="dev-plan-success" role="status">${tr("多人研发计划已按已验收 SHA 合入目标分支。", "The multi-seat plan was merged using the verified SHA.")}</p>` : ""}
+      ${receipt.state !== "merged" ? "" : receipt.cleanup === "clean" ? `<p class="muted">${tr("隔离工位已清理。", "Isolated workspaces cleaned up.")}</p>`
+        : receipt.cleanup === "finish_required" ? `<p class="status-risk">${tr("波次尚未关闭。请核对剩余工作，空闲后结束波次，无需重复合入。", "Check remaining work and finish the wave when idle. Do not merge again.")}</p>`
+        : receipt.cleanup === "pending_manual" ? `<p class="status-risk">${tr("请检查保留的工位，处理阻塞后重试清理。", "Inspect retained workspaces and retry cleanup after resolving the blockers.")}</p>` : ""}
     </section>` : ""}
   </section>`;
 }

@@ -427,8 +427,16 @@ it("runs independent authors and review obligations concurrently and gates an ex
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
     }, "Expected validation receipt");
     assert.deepEqual((await status()).pending_actions, [{ next: "confirm", owner: "user", sha: candidate }]);
+    const authors = db.listWorkers(run.swarm_id).filter(w => w.workspace_mode === "branch");
+    assert.equal(authors.length, 3);
+    for (const author of authors) await fs.access(author.workspace_path);
     const merged = await call("confirm", { expected_sha: candidate });
     assert.equal(merged.state, "merged");
+    assert.equal(db.getSwarm(run.swarm_id)?.status, "done");
+    assert.equal(db.getSwarm(run.swarm_id)?.gc_status, "clean");
+    for (const author of authors) await assert.rejects(fs.access(author.workspace_path), { code: "ENOENT" });
+    assert.equal((await status()).state, "merged");
+    assert.equal(await git(repo, "rev-parse", developmentCandidateRef(run.swarm_id)), candidate);
     assert.equal(await head(repo), candidate);
     assert.equal(await git(repo, "status", "--porcelain"), "");
   } finally {
@@ -669,7 +677,10 @@ it("blocks required task and integration reviews on shared branch drift and audi
       conversation_id: "dev-audit-calibration" });
     await qualifyAuthor(engine, registry, config, repo, calibrationSwarm.id, "author-a");
     const preview = await call("preview", { plan }) as { preview_id: string };
-    const run = await call("start", { plan, preview_id: preview.preview_id, request_id: "dev-audit-req" }) as { swarm_id: string };
+    engine.hasGitCommitQualification = async input => input.workspaceMode === "share";
+    const shared = await call("preview", { plan }) as { preview_id: string };
+    assert.notEqual(preview.preview_id, shared.preview_id);
+    const run = await call("start", { plan, preview_id: shared.preview_id, request_id: "dev-audit-req" }) as { swarm_id: string };
     const status = async () => {
       const value = await call("status");
       if (!("swarm_id" in value)) throw new Error("Missing run");
@@ -773,6 +784,11 @@ it("blocks required task and integration reviews on shared branch drift and audi
     assert.equal(merged.state, "merged");
     assert.equal(await head(repo), candidate);
     assert.equal(await fs.readFile(path.join(repo, "task.txt"), "utf8"), "task v1\n");
+    const author = db.getWorker(run.swarm_id, "dev-1")!;
+    assert.equal(author.workspace_mode, "share");
+    assert.equal(db.getSwarm(run.swarm_id)?.gc_status, "clean");
+    await assert.rejects(fs.access(author.workspace_path), { code: "ENOENT" });
+    assert.equal(await git(repo, "branch", "--list", author.worktree_branch!), "");
   } finally {
     for (const fixture of registry.calls) fixture.release("[blocked] fixture concluded");
     engine.shutdown();
@@ -993,8 +1009,16 @@ it("blocks required development-plan reviews on unreadable dirty snapshots and p
       try { return await call("verify", { expected_sha: candidate, evidence: "verified task.txt blob" }); }
       catch (err) { if (String(err).includes("正在更新")) return; throw err; }
     }, "Expected verify receipt");
+    const wave = (await status()).swarm_id;
+    const extra = db.addWorker({ swarm_id: wave, name: "other", role: "verifier", capability: "verifier",
+      backend: "mock", workspace_mode: "inherit", workspace_path: repo, worktree_branch: null });
+    db.enqueuePendingDispatch(wave, extra.name, 123);
     const merged = await call("confirm", { expected_sha: candidate });
     assert.equal(merged.state, "merged");
+    assert.equal(db.getSwarm(wave)?.status, "active", "must not abort someone else's work on confirm");
+    assert.equal(db.getPendingDispatch(wave, extra.name)?.trigger_seq, 123);
+    assert.equal((merged as { cleanup?: string }).cleanup, "finish_required");
+    await fs.access(db.getWorker(wave, "dev-1")!.workspace_path);
     assert.equal(await head(repo), candidate);
     assert.equal(await fs.readFile(path.join(repo, "task.txt"), "utf8"), "task v1\n");
   } finally {

@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import pkg from "../../package.json";
-import { developmentMutationActive, developmentRunKey, developmentSeatKey, followDevelopmentTurn } from "./development_plan.js";
+import { developmentMutationActive, developmentRunKey, developmentSeatKey, followDevelopmentTurn, type DevelopmentRun } from "./development_plan.js";
 import type {
   ActiveRiskItem,
   AgyCompany,
@@ -235,6 +235,7 @@ import {
 import {
   runGit,
   WorkspaceManager,
+  scopedGitEnv,
   type MergeReceiptInput,
   type MergeResult,
 } from "./worktree.js";
@@ -594,22 +595,6 @@ const ALLOWED_SWARM_MEDIA_MIMES: Readonly<Record<string, string>> = {
 
 function isPathContainedInRoot(target: string, root: string): boolean {
   return target === root || target.startsWith(root + path.sep);
-}
-
-function scopedGitEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|QUARANTINE_PATH|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+|CONFIG_PARAMETERS)$/i.test(key)) {
-      delete env[key];
-    }
-  }
-  Object.assign(env, overrides);
-  env.GIT_NO_REPLACE_OBJECTS = "1";
-  env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
-  env.GIT_CONFIG_SYSTEM = process.platform === "win32" ? "NUL" : "/dev/null";
-  env.GIT_CONFIG_NOSYSTEM = "1";
-  env.GIT_TERMINAL_PROMPT = "0";
-  return env;
 }
 
 export class PolySwarmEngine extends EventEmitter {
@@ -1698,10 +1683,37 @@ export class PolySwarmEngine extends EventEmitter {
     });
   }
 
+  // Unlike an explicit finish, post-confirm cleanup may never cancel a task,
+  // touch a different wave, or accept a newer author tip, even if merged too.
+  private assertPlanReadyToClose(swarm: SwarmRecord, candidate: string, heads: Map<string, string | null>) {
+    const id = swarm.id;
+    const run = this.db.getAppKv<DevelopmentRun>(developmentRunKey(id));
+    if (!run || run.state !== "merged" || run.swarm_id !== id || run.candidate_sha !== candidate ||
+        run.validation?.sha !== candidate || (run.generation ?? 1) !== swarm.run_generation ||
+        run.target_branch !== swarm.base_branch || run.repo !== swarm.repo_root || !this.repoContainsHead(swarm, candidate) ||
+        this.db.listPendingDispatches(undefined, id).length || this.db.listSwarmApprovals(id, { status: "pending" }).length ||
+        this.db.listSwarmAssignments(id, { state: "active" }).length || this.db.listWorkflows(id, -1).some(w => w.status === "running")) {
+      throw new Error("Development wave changed or has unfinished work.");
+    }
+    if (heads.size !== run.tasks.length) throw new Error("Development author seats changed.");
+    for (const w of this.db.listWorkers(id)) {
+      const trigger = this.db.getAppKv<number>(developmentSeatKey(id, w.name));
+      const turn = this.db.getLatestWorkerTurn(id, w.name);
+      const task = run.tasks.find(t => t.author_name === w.name);
+      if (!trigger || !turn || turn.trigger_seq !== trigger || turn.status === "running" || w.state === "working" ||
+          this.activeTurnPromises.has(this.workerKey(id, w.name)) || this.workspaceWriteLocks.has(normalizeLockPath(w.workspace_path)) ||
+          (task ? task.trigger !== trigger || task.author_staff_id !== w.staff_id || !task.sha || task.sha !== heads.get(w.name) ||
+            (task.workspace_mode && task.workspace_mode !== w.workspace_mode) || !this.isManagedSeatPath(swarm, w)
+            : w.role !== "verifier" || w.workspace_mode !== "inherit")) {
+        throw new Error(`Development seat @${w.name} changed or is still busy.`);
+      }
+    }
+  }
+
   async finishSwarm(
     swarmId: string,
     summaryOrOpts?: string | FinishSwarmOptions,
-    maybeOpts?: FinishSwarmOptions,
+    maybeOpts?: FinishSwarmOptions & { confirmedPlanSha?: string },
   ): Promise<void> {
     const swarm = this.assertSwarmWritable(swarmId);
     const summary = typeof summaryOrOpts === "string" ? summaryOrOpts : undefined;
@@ -1744,13 +1756,14 @@ export class PolySwarmEngine extends EventEmitter {
           throw new Error(`Cannot finish while @${worker.name} has an isolated turn owned by another engine.`);
         }
       }
+      if (maybeOpts?.confirmedPlanSha) this.assertPlanReadyToClose(current, maybeOpts.confirmedPlanSha, approvedHeads);
       this.db.setSwarmClosingState(swarmId, "closing");
     });
 
     let inflight: Promise<void>[] = [];
     let finished = false;
     try {
-      inflight = this.abortSwarmRuns(swarmId);
+      if (!maybeOpts?.confirmedPlanSha) inflight = this.abortSwarmRuns(swarmId);
       let settledHeads = approvedHeads;
       if (isolated.length) {
         // A cancelled adapter may still write as it unwinds. Wait for its
@@ -1760,6 +1773,7 @@ export class PolySwarmEngine extends EventEmitter {
       }
 
       const message = this.db.transaction(() => {
+        if (maybeOpts?.confirmedPlanSha) this.assertPlanReadyToClose(this.db.getSwarm(swarmId)!, maybeOpts.confirmedPlanSha, settledHeads);
         for (const worker of isolated) {
           const discard = discards.get(worker.name);
           if (discard) this.recordDiscard(worker, swarm, discard.reason, approvedHeads.get(worker.name) ?? null);
@@ -8472,14 +8486,7 @@ export class PolySwarmEngine extends EventEmitter {
     this.handleSeatRemovedReviewSlots(swarmId, worker);
     clearRepeatedFindingRepairGate(this.db, swarmId, worker.name);
     clearFormalReviewBlock(this.db, swarmId, worker.name);
-    if (cleanupWorkspace) {
-      await this.workspace.cleanupWorkspace(
-        swarm.repo_root,
-        worker.workspace_path,
-        worker.workspace_mode,
-        worker.worktree_branch,
-      );
-    }
+    if (cleanupWorkspace) await this.gcSwarm(swarm.id, name);
     return this.db.getWorker(swarmId, name)!;
   }
 
@@ -8631,10 +8638,10 @@ export class PolySwarmEngine extends EventEmitter {
     approvedHeads?: Map<string, string | null>,
     preserveOtherPending = false,
   ) {
-    const previous: Array<{ worker_name: string; reason: string }> = preserveOtherPending && swarm.gc_pending_json
+    const previous: Array<{ worker_name: string; reason: string; expected_head?: string }> = preserveOtherPending && swarm.gc_pending_json
       ? JSON.parse(swarm.gc_pending_json)
       : [];
-    const pending: Array<{ worker_name: string; reason: string; unknown_ignored?: string[]; dirty_files?: string[]; unmerged_commits?: number }> =
+    const pending: Array<{ worker_name: string; reason: string; expected_head?: string; unknown_ignored?: string[]; dirty_files?: string[]; unmerged_commits?: number }> =
       previous.filter((item) => !workers.some((worker) => worker.name === item.worker_name));
     const results: Record<string, WorktreeGcStatus> = {};
     for (const worker of workers) {
@@ -8653,9 +8660,11 @@ export class PolySwarmEngine extends EventEmitter {
         pending.push({ worker_name: worker.name, reason: "Workspace is outside the managed seat path" });
         continue;
       }
-      if (this.workspaceWriteLocks.has(normalizeLockPath(worker.workspace_path)) ||
-          this.db.getPendingDispatch(swarm.id, worker.name)?.status === "claimed" ||
-          this.db.getLatestWorkerTurn(swarm.id, worker.name)?.status === "running") {
+      const busy = () => this.workspaceWriteLocks.has(normalizeLockPath(worker.workspace_path)) ||
+        this.activeTurnPromises.has(this.workerKey(swarm.id, worker.name)) ||
+        this.db.getPendingDispatch(swarm.id, worker.name) ||
+        this.db.getLatestWorkerTurn(swarm.id, worker.name)?.status === "running";
+      if (busy()) {
         results[worker.name] = "pending_manual";
         pending.push({ worker_name: worker.name, reason: "Workspace has a running or queued writer" });
         continue;
@@ -8663,7 +8672,8 @@ export class PolySwarmEngine extends EventEmitter {
       const existing = fs.existsSync(worker.workspace_path);
       const expectedHead = approvedHeads?.has(worker.name)
         ? approvedHeads.get(worker.name) ?? null
-        : this.resolveHeadOidSync(worker.workspace_path);
+        : existing ? this.resolveHeadOidSync(worker.workspace_path)
+          : previous.find(row => row.worker_name === worker.name)?.expected_head ?? this.db.getLatestMergedDeliverable(worker.id)?.source_oid ?? null;
       const disposed = this.discardMatchesHead(worker.id, expectedHead);
       let ignoredBefore = "";
       let cloneRefsBefore = "";
@@ -8680,19 +8690,25 @@ export class PolySwarmEngine extends EventEmitter {
           continue;
         }
       }
+      const assertSeatUnchanged = () => {
+        const currentSwarm = this.db.getSwarm(swarm.id);
+        const currentWorker = this.db.getWorker(swarm.id, worker.name);
+        if (!currentSwarm || !currentWorker || currentWorker.id !== worker.id || currentWorker.workspace_path !== worker.workspace_path ||
+            currentWorker.worktree_branch !== worker.worktree_branch || currentWorker.workspace_mode !== worker.workspace_mode ||
+            currentSwarm.run_generation !== swarm.run_generation || currentSwarm.base_branch !== swarm.base_branch || busy() ||
+            (swarm.status === "active" && preserveOtherPending
+              ? currentSwarm.status !== "active" || currentSwarm.closing_state === "closing" || this.isSeatActive(currentWorker)
+              : currentSwarm.closing_state !== "closing")) {
+          throw new Error("Seat lifecycle changed during GC.");
+        }
+      };
       const result = await this.workspace.safeGcWorktree({
         repoRoot: swarm.repo_root, workspacePath: worker.workspace_path, mode: worker.workspace_mode,
         expectedBranch: worker.worktree_branch, targetRef: swarm.base_branch, expectedHeadOid: expectedHead,
         allowUnmergedDisposed: disposed,
+        beforeRefDelete: assertSeatUnchanged,
         beforeDelete: () => {
-          const currentSwarm = this.db.getSwarm(swarm.id);
-          const currentWorker = this.db.getWorker(swarm.id, worker.name);
-          if (!currentSwarm || !currentWorker || currentSwarm.run_generation !== swarm.run_generation ||
-              (swarm.status === "active" && preserveOtherPending
-                ? currentSwarm.status !== "active" || this.isSeatActive(currentWorker)
-                : currentSwarm.closing_state !== "closing")) {
-            throw new Error("Seat lifecycle changed during GC.");
-          }
+          assertSeatUnchanged();
           const branch = execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
             cwd: worker.workspace_path, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
           }).trim();
@@ -8700,8 +8716,7 @@ export class PolySwarmEngine extends EventEmitter {
               branch !== worker.worktree_branch || this.isWorktreeDirtySync(worker.workspace_path) ||
               this.listIgnoredFilesSync(worker.workspace_path) !== ignoredBefore ||
               (worker.workspace_mode === "branch" && readCloneRefs() !== cloneRefsBefore) ||
-              (!disposed && !this.repoContainsHead(swarm, expectedHead)) ||
-              this.workspaceWriteLocks.has(normalizeLockPath(worker.workspace_path))) {
+              (!disposed && !this.repoContainsHead(swarm, expectedHead))) {
             throw new Error("Workspace changed while preparing GC; retry after inspecting it.");
           }
         },
@@ -8714,6 +8729,7 @@ export class PolySwarmEngine extends EventEmitter {
       if (result.status === "pending_manual") {
         pending.push({
           worker_name: worker.name, reason: result.reason ?? "manual cleanup required",
+          expected_head: expectedHead ?? undefined,
           unknown_ignored: result.unknownIgnored, dirty_files: result.dirtyFiles, unmerged_commits: result.unmergedCommits,
         });
       }
@@ -8741,7 +8757,7 @@ export class PolySwarmEngine extends EventEmitter {
       }
       const workers = this.db.listWorkers(swarm.id).filter((worker) =>
         swarm.id.startsWith("sw-") && worker.workspace_mode === "share" &&
-        this.isManagedSeatPath(swarm, worker) && fs.existsSync(worker.workspace_path));
+        this.isManagedSeatPath(swarm, worker));
       gc[swarm.id] = workers.length ? (await this.runManualGc(swarm, workers)).status : swarm.gc_status ?? "none";
     }
 

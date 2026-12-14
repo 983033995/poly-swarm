@@ -48,6 +48,10 @@ You orchestrate heterogeneous CLI worker agents (`agy`, `cursor`, `grok`, `openc
    - Call `poly_swarm_recap(swarm_id=..., conversation_id=..., finish=true, summary="...")` when done (instead of headless `poly_swarm(action="finish")`) so the swarm is marked `done` and a compact collapsed team-members pill (`N 位团队成员 ⌄`) stays pinned at the end of the conversation for instant replay and inspection.
    - Mid-conversation or in long threads, call `poly_swarm_recap(swarm_id=..., conversation_id=..., finish=false)` anytime to re-surface the compact pill without altering swarm status. Note that the side workbench also shows a persistent floating team dock at its bottom edge, and a `PostInvocation` hook acts as an automatic zero-token fallback if `poly_swarm_recap` was skipped.
 
+## 合入与回收
+
+`[done]` 仅表示员工交付。普通波次按授权、审核结论和固定 SHA 合入指定目标，全部交付处理完再 `finish`；不要把关停当作合入。多人研发计划经用户确认合入后，空闲专属波次自动收尾。检查 `cleanup` / `swarm.gc_status`：`finish_required` 先核对剩余工作再结束波次，`pending_manual` 先核对保留原因再用 `poly_swarm(action="gc", swarm_id=...)`。不要重放合入、强删或代替用户废弃未合入的工作。
+
 ## Batch Fan-Out (`poly_workflow`)
 
 For homogeneous parallel reviews, multi-model cross-checks, or strict JSON Schema pipelines across files/modules, prefer `poly_workflow` (`parallel` / `pipeline` phases + `{{step_id}}` interpolation + `json_schema`). In v0.5, all `poly_workflow` steps execute strictly in readonly mode through the global concurrency pool (explicit `readonly: false` write steps are rejected — use `poly_swarm_dispatch` with `role="author"` and `workspace_mode="share"` for code edits).

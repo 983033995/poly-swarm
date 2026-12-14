@@ -206,4 +206,11 @@ it("only enables candidate verification and confirmation at their respective rev
   assert.match(afterVerification, new RegExp(candidate));
   const historical = actionButton(renderDevelopmentPlan({ ...options, receipt: ready, readOnly: true }), "dev-plan-confirm");
   assert.ok(!historical || historical.includes("disabled"));
+  for (const [cleanup, hint] of [["clean", /隔离工位已清理/], ["pending_manual", /检查保留的工位/],
+    ["finish_required", /结束波次/]] as const) {
+    const done = renderDevelopmentPlan({ ...options, receipt: { ...ready, state: "merged", cleanup } });
+    assert.match(done, /合入目标分支/);
+    assert.match(done, hint);
+    assert.equal(actionButton(done, "dev-plan-confirm"), undefined);
+  }
 });

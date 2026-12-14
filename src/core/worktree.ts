@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -124,6 +124,22 @@ export interface ExecGitResult {
   stderr: string;
 }
 
+export function scopedGitEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|QUARANTINE_PATH|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+|CONFIG_PARAMETERS)$/i.test(key)) {
+      delete env[key];
+    }
+  }
+  Object.assign(env, overrides);
+  env.GIT_NO_REPLACE_OBJECTS = "1";
+  env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
+  env.GIT_CONFIG_SYSTEM = process.platform === "win32" ? "NUL" : "/dev/null";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+
 export async function runGit(cwd: string, args: string[]): Promise<ExecGitResult> {
   const { stdout, stderr } = await execFileAsync("git", args, {
     cwd,
@@ -233,11 +249,10 @@ export interface SafeGcParams {
   expectedHeadOid?: string | null;
   targetRef?: string | null;
   allowUnmergedDisposed?: boolean;
-  /**
-   * Optional observability/test seam invoked after all asynchronous preflight
-   * and immediately before the first deletion. Production callers leave unset.
-   */
+  /** Recheck the live checkout after all asynchronous preflight. */
   beforeDelete?: () => void | Promise<void>;
+  /** Fence the separate ref transaction, including retries without a checkout. */
+  beforeRefDelete?: () => void;
 }
 
 export interface ReopenWorktreeParams {
@@ -1603,6 +1618,48 @@ export class WorkspaceManager {
     return clone;
   }
 
+  // Removing a linked checkout and deleting its ref are separate Git operations.
+  // The second one can fail (e.g. a lock file); retry only the original, pinned tip.
+  private collectSeatRef(params: SafeGcParams, repo: string, workspace: string): SafeGcResult {
+    params.beforeRefDelete?.();
+    const gate = this.validatePolySwarmBoundary(repo, workspace, { mustExist: false, action: "Refusing to GC seat ref" });
+    if (!gate.ok || gate.realWorkspace || fs.existsSync(workspace)) {
+      return { status: "pending_manual", reason: gate.ok ? "Workspace reappeared during GC" : gate.reason };
+    }
+    const git = (args: string[], input?: string) => execFileSync("git", args, {
+      cwd: repo, env: scopedGitEnv(), encoding: "utf8", stdio: "pipe", input,
+    });
+    const root = fs.realpathSync(repo);
+    if (fs.realpathSync(git(["rev-parse", "--show-toplevel"]).trim()) !== root) {
+      return { status: "pending_manual", reason: "GC repository is not the checkout root" };
+    }
+    const ref = `refs/heads/${params.expectedBranch}`;
+    git(["check-ref-format", ref]);
+    const read = () => git(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref])
+      .split("\n").map(row => row.split("\0")).find(([name]) => name === ref);
+    const current = read();
+    const expected = params.expectedHeadOid?.toLowerCase();
+    if (current && (!expected || current[1] !== expected || current[2])) {
+      return { status: "pending_manual", reason: "Seat ref is symbolic, unpinned or differs from the approved HEAD" };
+    }
+    const registrations = git(["worktree", "list", "--porcelain", "-z"]).split("\0");
+    if (registrations.includes(`branch ${ref}`) ||
+        registrations.includes(`worktree ${path.join(root, path.relative(repo, workspace))}`)) {
+      return { status: "pending_manual", reason: "Seat branch or path still has a registered worktree" };
+    }
+    if (!current || !expected) return { status: "clean" };
+    const base = params.targetRef;
+    const target = !base || base === "HEAD" ? git(["symbolic-ref", "HEAD"]).trim()
+      : base.startsWith("refs/heads/") ? base : `refs/heads/${base}`;
+    git(["check-ref-format", target]);
+    if (target === ref) return { status: "pending_manual", reason: "Seat branch is the integration target" };
+    const targetOid = git(["rev-parse", "--verify", `${target}^{commit}`]).trim();
+    if (!params.allowUnmergedDisposed) git(["merge-base", "--is-ancestor", expected, targetOid]);
+    git(["update-ref", "--no-deref", "--stdin", "-z"], `verify ${target}\0${targetOid}\0delete ${ref}\0${expected}\0`);
+    if (read()) return { status: "pending_manual", reason: "Seat ref still present after GC" };
+    return { status: "clean" };
+  }
+
   async safeGcWorktree(params: SafeGcParams): Promise<SafeGcResult> {
     if (params.mode === "inherit") return { status: "none" };
 
@@ -1617,19 +1674,25 @@ export class WorkspaceManager {
       return { status: "pending_manual", reason: boundary.reason };
     }
 
-    if (!fs.existsSync(workspacePath)) {
-      if (params.mode === "share") {
-        await runGit(repoRoot, ["worktree", "prune"]).catch(() => {});
-      }
-      return { status: "clean" };
-    }
-    const realWorkspace = boundary.realWorkspace!;
-
     try {
+      const kind = params.mode === "share" ? "worktrees" : "clones";
+      const parts = path.relative(path.join(repoRoot, ".poly-swarm", kind), workspacePath).split(path.sep);
+      const [group, worker] = parts;
+      const branch = `poly-swarm/${group}/${worker}`;
+      if (parts.length !== 2 || !group || !/^[a-zA-Z0-9_-]{1,16}$/.test(group) || !worker ||
+          (params.expectedBranch && params.expectedBranch !== branch)) {
+        return { status: "pending_manual", reason: "Cannot establish managed worktree branch ownership" };
+      }
+      if (!fs.existsSync(workspacePath)) {
+        if (params.mode === "share" && !params.expectedBranch) return { status: "pending_manual", reason: "Missing seat branch binding" };
+        return params.mode === "share" ? this.collectSeatRef(params, repoRoot, workspacePath) : { status: "clean" };
+      }
+      if (params.mode === "branch") this.verifiedManagedClone(repoRoot, group, worker, workspacePath);
+      const realWorkspace = boundary.realWorkspace!;
       const inspection = await this.inspectWorktreeForClose({
         repoRoot,
         workspacePath,
-        expectedBranch: params.expectedBranch ?? null,
+        expectedBranch: branch,
         targetRef: params.targetRef ?? null,
       });
 
@@ -1645,10 +1708,10 @@ export class WorkspaceManager {
           reason: "Worktree does not belong to the repository root (git common-dir mismatch)",
         };
       }
-      if (params.expectedBranch && inspection.branch !== params.expectedBranch) {
+      if (inspection.branch !== branch) {
         return {
           status: "pending_manual",
-          reason: `Branch '${inspection.branch ?? "(detached)"}' drifted from expected '${params.expectedBranch}'`,
+          reason: `Branch '${inspection.branch ?? "(detached)"}' drifted from expected '${branch}'`,
         };
       }
       if (params.expectedHeadOid) {
@@ -1909,23 +1972,10 @@ export class WorkspaceManager {
 
       if (params.mode === "share") {
         await runGit(repoRoot, ["worktree", "remove", workspacePath]);
-      } else {
-        fs.rmSync(workspacePath, { recursive: true, force: true });
-        await runGit(repoRoot, ["worktree", "prune"]).catch(() => {});
+        return this.collectSeatRef({ ...params, expectedBranch: branch, expectedHeadOid: params.expectedHeadOid ?? headOid }, repoRoot, workspacePath);
       }
-
-      if (params.expectedBranch && params.expectedHeadOid) {
-        const ref = `refs/heads/${params.expectedBranch}`;
-        const expected = params.expectedHeadOid.toLowerCase();
-        const current = await runGit(repoRoot, ["rev-parse", "--verify", `${ref}^{commit}`]).then(
-          (r) => r.stdout.trim().toLowerCase(),
-          () => null,
-        );
-        if (current === expected) {
-          await runGit(repoRoot, ["update-ref", "-d", ref, current]).catch(() => {});
-        }
-      }
-
+      // An isolated clone owns its own refs, not a same-named ref in the primary checkout.
+      fs.rmSync(workspacePath, { recursive: true, force: true });
       return { status: "clean" };
     } catch (err) {
       return {
@@ -2141,10 +2191,13 @@ export class WorkspaceManager {
       if (workspaceExists) {
         markGitMutation();
         await this.commitAllIfDirty(workerWorkspace, `poly-swarm: commit changes on ${branchName}`);
-        // A clone's branch can advance independently of the local ref. Linked
-        // worktrees already share refs with the target, so only clones fetch.
+        // A clone owns its branch. Fetch only the pinned commit, never a second
+        // local branch that might already belong to another checkout.
         if (await this.getGitCommonDir(workerWorkspace) !== commonDir) {
-          await runGit(repoRoot, ["fetch", "--no-tags", workerWorkspace, `${branchRef}:${branchRef}`]);
+          const source = await this.resolveOid(workerWorkspace, branchRef);
+          if (!source) return reject(`Cannot resolve clone branch '${branchName}'.`);
+          await runGit(repoRoot, ["fetch", "--no-tags", workerWorkspace, source]);
+          mergeRef = source;
         }
       }
     }
@@ -2306,29 +2359,7 @@ export class WorkspaceManager {
     mode: WorkspaceMode,
     worktreeBranch?: string | null,
   ): Promise<void> {
-    if (mode === "inherit") return;
-    const allowedParent = path.resolve(repoRoot, ".poly-swarm");
-    const resolvedTarget = path.resolve(workspacePath);
-    if (!resolvedTarget.startsWith(allowedParent + path.sep)) {
-      throw new Error(`Refusing to delete workspace outside .poly-swarm: ${resolvedTarget}`);
-    }
-
-    if (mode === "share") {
-      try {
-        await runGit(repoRoot, ["worktree", "remove", "--force", resolvedTarget]);
-      } catch {
-        fs.rmSync(resolvedTarget, { recursive: true, force: true });
-        await runGit(repoRoot, ["worktree", "prune"]).catch(() => {});
-      }
-      if (worktreeBranch) {
-        await runGit(repoRoot, ["branch", "-D", worktreeBranch]).catch(() => {});
-      }
-      return;
-    }
-
-    fs.rmSync(resolvedTarget, { recursive: true, force: true });
-    if (worktreeBranch) {
-      await runGit(repoRoot, ["branch", "-D", worktreeBranch]).catch(() => {});
-    }
+    const result = await this.safeGcWorktree({ repoRoot, workspacePath, mode, expectedBranch: worktreeBranch });
+    if (result.status === "pending_manual") throw new Error(result.reason ?? "Manual cleanup required");
   }
 }

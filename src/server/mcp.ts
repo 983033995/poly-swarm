@@ -444,6 +444,9 @@ function formatSwarmRosterReceipt(
       `- ${formatWorkerReceiptLabel(w)} · ${w.backend}${w.model ? `/${w.model}` : ""} · ${w.identity_id ?? w.role} · ${w.state} · ${w.usage.total_tokens} tokens`,
   );
   const parts = [header];
+  if (snapshot.swarm.gc_status === "pending_manual") {
+    parts.push(opts.codex ? "部分工位已保留，请核对原因后重试安全清理。" : "Some workspaces were retained. Check blockers before retrying GC.");
+  }
   if (opts.summary?.trim()) parts.push(opts.summary.trim());
   if (lines.length > 0) parts.push(lines.join("\n"));
   if (opts.workbenchUrl) {
@@ -528,6 +531,7 @@ export function createPolySwarmMcpServer(
         receipt.state,
         "title" in receipt && receipt.title ? `· ${receipt.title}` : "",
         "candidate_sha" in receipt && receipt.candidate_sha ? `· ${receipt.candidate_sha}` : "",
+        "cleanup" in receipt && receipt.cleanup ? `· cleanup: ${receipt.cleanup}` : "",
         "error" in receipt && receipt.error ? `· ${receipt.error}` : "",
       ].filter(Boolean).join(" "),
     };
@@ -1521,7 +1525,7 @@ export function createPolySwarmMcpServer(
             return okJson(
               codex
                 ? formatSwarmRosterReceipt(snap, { codex: true, workbenchUrl, summary: args.summary })
-                : `Swarm ${args.swarm_id} marked done.${workbenchUrl ? `\nLocal workbench: ${workbenchUrl}` : ""}`,
+                : `Swarm ${args.swarm_id} marked done. Cleanup: ${snap.swarm?.gc_status ?? "none"}.${workbenchUrl ? `\nLocal workbench: ${workbenchUrl}` : ""}`,
               {
                 ...(snap as unknown as Record<string, unknown>),
                 ...(workbenchUrl ? { workbench_url: workbenchUrl } : {}),
@@ -2313,7 +2317,8 @@ export function createPolySwarmMcpServer(
             discardUnmerged: args.discard_unmerged,
             skipGc: args.skip_gc,
           });
-          return okJson("Swarm finished.", { ok: true });
+          const gc_status = args.skip_gc ? "skipped" : engine.db.getSwarm(args.swarm_id)?.gc_status;
+          return okJson(`Swarm finished. Cleanup: ${gc_status}.`, { ok: true, gc_status });
         }
         if (args.action === "gc") {
           if (!args.swarm_id) return errJson("swarm_id is required for gc.");

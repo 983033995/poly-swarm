@@ -2294,6 +2294,8 @@ async function runSwarmAction(
     const result = await callBackendTool<{
       ok?: boolean;
       finish_blocked?: FinishBlockItem[];
+      status?: string;
+      gc_status?: string;
       error?: string;
       message?: string;
     }>(request.tool, request.args, request.http);
@@ -2309,7 +2311,9 @@ async function runSwarmAction(
     }
     state.finishBlockedItems = [];
     state.finishDiscardMode = false;
-    showToast(t("actionComplete"));
+    showToast((result?.gc_status ?? result?.status) === "pending_manual"
+      ? (getLanguage() === "en" ? "Some workspaces were retained. Check blockers before retrying cleanup." : "部分工位已保留，请核对原因后重试安全清理。")
+      : t("actionComplete"));
     await refreshDashboard();
   } catch (err) {
     const blocked = parseFinishBlockedError(err);

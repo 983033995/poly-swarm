@@ -656,7 +656,7 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
               discardUnmerged: parsed.data.discard_unmerged,
               skipGc: parsed.data.skip_gc,
             });
-            sendJson(res, 200, { ok: true });
+            sendJson(res, 200, { ok: true, gc_status: parsed.data.skip_gc ? "skipped" : engine.db.getSwarm(swarmId)?.gc_status });
             return;
           }
           if (action === "gc") {
