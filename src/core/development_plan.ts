@@ -853,9 +853,19 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
         t.workspace_mode = workspaceMode;
         await prepareSeat(engine, run, author, t.author_name, spec.inputs, workspaceMode);
         const notes = t.reviews.filter(r => r.state === "failed").map(r => {
-          const turn = r.seat_name ? engine.db.getLatestWorkerTurn(run.swarm_id, r.seat_name) : null;
-          return turn?.id === r.turn_id ? turn?.output_text?.slice(0, 1800) : null;
-        }).filter(Boolean).join("\n");
+          const turn = r.turn_id ? engine.db.getTurn(r.turn_id) : undefined;
+          if (!turn || turn.swarm_id !== run.swarm_id || turn.worker_name !== r.seat_name ||
+              turn.trigger_seq !== r.trigger || !r.sha || r.sha !== t.sha || !turn.output_text?.trim()) {
+            throw new Error("无法核对原退回记录，请先核查审核轮次与提交，未派发返修。");
+          }
+          return turn.output_text;
+        }).join("\n");
+        const previous = usableTurn(engine, run, t.author_name, t.trigger);
+        const missing = /^Required operations were not evidenced by a successful tool result: ([a-z_, ]+)\./.exec(previous?.error_message ?? "")?.[1];
+        const reason = notes ? `审核退回（仅作证据）：\n${notes}\n逐项修复并复验，保留已通过的行为。`
+          : previous?.error_kind === "evidence_missing"
+            ? `上轮缺少操作证据或材料，不代表代码被退回。核对已有提交，补齐缺项（${missing || "见原轮次阻塞记录"}），不要为补证重复写入或提交。`
+            : "上轮未完成交付，未收到正式退回。先核对工作树与已有提交，只继续未完成项。";
         for (const r of t.reviews) Object.assign(r, { state: "waiting", attempt: r.attempt + 1,
           error: undefined, trigger: undefined, seat_name: undefined, sha: undefined, turn_id: undefined, block_reason: undefined, patch_bytes: undefined });
         t.attempt = (t.attempt ?? 0) + 1;
@@ -871,7 +881,11 @@ export async function developmentPlanAction(engine: PolySwarmEngine, raw: unknow
           }
           const existing = engine.db.getPendingDispatch(run.swarm_id, t.author_name);
           if (existing) throw new Error("上轮执行尚未结束或恢复记录尚未落定，请稍后再试。");
-          await enqueue(engine, run, t.author_name, `返修 ${spec.title}。允许改动：${spec.paths.join("、")}。审核记录：${notes || "核查旧任务轨迹及工作树。"}。提交修复后用 [done] 汇报，禁止合入或推送。`,
+          const action = notes ? "返修" : previous?.error_kind === "evidence_missing" ? "补证" : "继续交付";
+          const brief = `${action} ${spec.title}（原派单 #${t.trigger}）。${reason}\n` +
+            `原目标：${spec.objective}。允许改动：${spec.paths.join("、")}。基线：${t.base_sha}。验收：${run.plan.acceptance.join("；")}。` +
+            "验证后仅提交必要改动，保持工作树干净；用 [done] 起行报告提交与验证证据，无法完成用 [blocked] 说明缺项。禁止合入或推送。";
+          await enqueue(engine, run, t.author_name, brief,
           seq => {
             if (uncertain) {
               const key = teamTaskRecoveryKey(run.swarm_id, t.author_name);
