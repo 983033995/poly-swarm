@@ -148,18 +148,23 @@ async function main(): Promise<void> {
   const config = loadPolySwarmConfig(flags.configPath);
   const home = os.homedir();
   const codexHome = process.env.CODEX_HOME || path.join(home, ".codex");
+  const nativePeers = {
+    codex: path.join(codexHome, "poly-swarm", "data", "poly-swarm.db"),
+    antigravity: path.join(home, ".gemini", "antigravity", "plugin_data", "poly-swarm", "poly-swarm.db"),
+    workbuddy: path.join(home, ".poly-swarm", "workbuddy", "data", "poly-swarm.db"),
+    "gemini-app": path.join(home, ".poly-swarm", "gemini-app", "data", "poly-swarm.db"),
+  };
   const db = new PolySwarmDB(flags.dataDir, flags.shareTalent ? {
     file: path.join(home, ".poly-swarm", "talent.db"),
     legacyFiles: [
-      path.join(codexHome, "poly-swarm", "data", "poly-swarm.db"),
-      path.join(home, ".gemini", "antigravity", "plugin_data", "poly-swarm", "poly-swarm.db"),
+      nativePeers.codex, nativePeers.antigravity,
       // WorkBuddy 与 Gemini App 宿主独立 data-dir 里的花名册也纳入导入，保证多端名册一致。
       // openSharedTalent 内部对路径去重，且 staff_roster 只在初次导入时合并（见 db.ts）。
-      path.join(home, ".poly-swarm", "workbuddy", "data", "poly-swarm.db"),
-      path.join(home, ".poly-swarm", "gemini-app", "data", "poly-swarm.db"),
+      nativePeers.workbuddy, nativePeers["gemini-app"],
     ],
   } : undefined);
-  const engine = new PolySwarmEngine({ db, config, explicitHost: flags.explicitHost });
+  const engine = new PolySwarmEngine({ db, config, explicitHost: flags.explicitHost,
+    nativePeers: flags.shareTalent ? nativePeers : undefined });
   const watchdog = new StallWatchdog(engine);
   watchdog.start();
 

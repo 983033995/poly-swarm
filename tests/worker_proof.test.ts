@@ -1,3 +1,4 @@
+import { requiredOperationPrompt } from "../src/core/prepare_worker_inputs.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -139,4 +140,29 @@ describe("AGY run_command receipts", () => {
       [start, { ...done, kind: "error" as const }], [start, { ...done, meta: { status: "completed", callId: "unmatched" } }],
     ]) assert.deepEqual(missingRequiredWorkerEvidence(["workspace_shell"], events), ["workspace_shell"]);
   });
+});
+
+
+it("distinguishes CLI execution from native write proof before a side effect", () => {
+  const prompt = requiredOperationPrompt({ requires: ["workspace_write", "workspace_shell"] });
+  assert.match(prompt, /native file-edit event.*CLI changes.*\[blocked\] before making changes/);
+  assert.doesNotMatch(requiredOperationPrompt({ requires: ["workspace_shell"] }), /native file-edit event/);
+  const events = [call("skill-hub update example"), result(0)];
+  assert.deepEqual(missingRequiredWorkerEvidence(["workspace_shell", "workspace_write"], events), ["workspace_write"]);
+  assert.deepEqual(missingRequiredWorkerEvidence(["workspace_write"], [
+    { ...call("{}"), title: "apply_patch" }, { ...result(0), title: "apply_patch" },
+  ]), []);
+});
+
+it("counts a verified compound shell receipt without crediting its individual commands", () => {
+  const start = call("cd demo && git add -- a && git commit -m fix && git show HEAD && rg -F example .");
+  const done = { ...result(0), meta: { callId: "call-1", status: "completed", exitCode: 0 } };
+  const tracker = createWorkerOperationProofTracker(["workspace_shell", "git_commit", "text_search", "git_read", "workspace_write"]);
+  for (const event of [start, done]) trackWorkerOperationProof(tracker, event);
+  assert.deepEqual([...tracker.satisfied], ["workspace_shell"]);
+  assert.equal(tracker.gitCommitCommandsSucceeded, 0);
+  assert.equal(tracker.gitAddCommandSucceeded, false);
+  for (const meta of [{ exitCode: 1 }, { callId: "another" }, { sandboxDenied: true }, { status: "failed" }, { unverified: true }]) {
+    assert.deepEqual(missingRequiredWorkerEvidence(["workspace_shell"], [start, { ...done, meta: { ...done.meta, ...meta } }]), ["workspace_shell"]);
+  }
 });

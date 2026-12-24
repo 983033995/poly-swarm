@@ -52,7 +52,8 @@ export function nextPollDelay(
     return POLL_ACTIVE_WORKING_MS;
   }
   if (snapshot.swarm.status === "archived") return null;
-  const hasWorkingWorker = snapshot.workers.some((w) => w.state === "working");
+  const hasWorkingWorker = snapshot.workers.some((w) => w.state === "working") ||
+    snapshot.native?.executions.some((x) => x.origin !== "main" && x.state === "running");
   const hasPendingApproval =
     (snapshot.pending_approval_count ?? 0) > 0 ||
     snapshot.pending_approvals?.some((a) => a.status === "pending") ||

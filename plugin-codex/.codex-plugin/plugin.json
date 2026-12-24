@@ -1,7 +1,8 @@
 {
   "name": "poly-swarm",
   "version": "0.6.0",
-  "description": "在 Codex 聊天中调度本机 CLI 成员，并打开实时工作台或全局总控。",
+  "description": "在 Codex 聊天中统一观测原生子 Agent、调度外部 CLI，并打开 Poly Swarm 工作台。",
+  "hooks": "./hooks/hooks.json",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {

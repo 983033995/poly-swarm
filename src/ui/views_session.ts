@@ -18,9 +18,12 @@ import type {
   WorkerSummary,
   WorkspaceDiffResult,
 } from "../shared/types.js";
+import { nativeHostLabel, type NativeExecution } from "../shared/native.js";
 import { BACKEND_COLORS, renderChatIdentityAvatar, renderEmployeeAvatarSvg, renderMiniOfficeSvg } from "./avatars_3d.js";
 import { getLanguage, getPreferences, t } from "./i18n.js";
-import { esc, renderMarkdown } from "./markdown.js";
+import { esc } from "./markdown.js";
+import { renderChatPrompt, renderChatText } from "./chat_bubbles.js";
+import { nativeMembers, nativeStateLabel, nativeUsageLabel, renderNativeExecutions } from "./native_view.js";
 import {
   actorDisplayName,
   buildMentionLabelMap,
@@ -424,15 +427,84 @@ function renderEmployeeCard(worker: WorkerSummary, snap: DashboardSnapshot, anim
   const resolvedDups = dups ?? duplicateWorkerDisplayNames(snap.workers, snap.staff_roster);
   const heading = workerHeadingLabel(worker, snap.staff_roster, resolvedDups);
   const seatTitle = workerTitleWithSeat(worker, snap.staff_roster);
-  return `<button type="button" class="employee-card st-${group}${selected ? " is-selected" : ""}"${selected ? ` aria-current="true"` : ""} style="--company:${color(worker.backend)}" data-action="open-worker-detail" data-worker="${esc(worker.name)}" title="${esc(seatTitle)}">
+  return `<button type="button" class="employee-card st-${group}${selected ? " is-selected" : ""}"${selected ? ` aria-current="true"` : ""} style="--company:${color(worker.backend)}" data-seat-source="external" data-action="open-worker-detail" data-worker="${esc(worker.name)}" title="${esc(seatTitle)}">
 ${avatar(worker, 52, animated, snap.staff_roster)}
 <span class="employee-card-copy">
-<span class="employee-name-row"><strong>${esc(heading)}</strong>${renderLifecycleBadge(worker, snap)}${pendingBadge(worker.pending_approval_count)}${worker.needs_handoff ? `<span class="badge badge-warn">${label("reassigning")}</span>` : ""}</span>
+<span class="employee-name-row"><strong>${esc(heading)}</strong><span class="badge">${words("外部 CLI", "External CLI")}</span>${renderLifecycleBadge(worker, snap)}${pendingBadge(worker.pending_approval_count)}${worker.needs_handoff ? `<span class="badge badge-warn">${label("reassigning")}</span>` : ""}</span>
 <span class="employee-model" title="${esc(model)}">${esc(worker.backend)} · ${esc(model)}${effort ? ` / ${esc(effort)}` : ""}</span><span class="employee-role">${esc(worker.identity_id || worker.role)}</span>
 <span class="employee-activity muted">${getLanguage() === "en" ? esc(worker.latest_event?.title ?? t(statusKeys[worker.state])) : esc(formatWorkerActivity(worker))}</span>
 </span>
 <span aria-hidden="true">›</span>
 </button>`;
+}
+
+function nativeBackend(host: NativeExecution["host"]): string {
+  return host === "antigravity" || host === "gemini-app" ? "agy" : host;
+}
+
+function nativeSourceLabel(execution: NativeExecution): string {
+  const source = execution.source === "host_hook" ? "Hook" : words("主 Agent 自报", "Host report");
+  const origin = execution.origin === "delegated" ? words("Poly Swarm 委派", "Poly Swarm delegated") : words("宿主发现", "Host observed");
+  return `${source} · ${origin}`;
+}
+
+function nativeDisplayName(execution: NativeExecution): string {
+  return execution.name.trim() || execution.agent_id || words("未命名原生子席", "Unnamed native seat");
+}
+
+function nativeTask(execution: NativeExecution): string {
+  const selfReport = [...(execution.highlights ?? []), ...execution.events]
+    .reverse()
+    .find((event) => event.source === "self_report" && event.summary?.trim());
+  if (selfReport?.summary) return selfReport.summary;
+  const highlighted = [...(execution.highlights ?? [])].reverse().find((event) => event.summary?.trim());
+  if (highlighted?.summary) return highlighted.summary;
+  const latest = [...execution.events].reverse().find((event) => event.summary?.trim());
+  if (latest?.summary) return latest.summary;
+  const withTool = [...execution.events].reverse().find((event) => event.tool);
+  return withTool?.tool || words("任务内容未回报", "Task not reported");
+}
+
+function nativeCardStatusClass(state: NativeExecution["state"]): "running" | "todo" | "risk" | "idle" {
+  if (state === "running") return "running";
+  if (state === "reserved") return "todo";
+  if (state === "failed" || state === "disconnected" || state === "unconfirmed") return "risk";
+  return "idle";
+}
+
+function nativeFilterForState(state: NativeExecution["state"]): WorkbenchStatusFilter | null {
+  if (state === "completed" || state === "cancelled") return null;
+  return state === "running" ? "running" : state === "reserved" ? "todo"
+    : state === "failed" || state === "disconnected" || state === "unconfirmed" ? "risk" : "idle";
+}
+
+function nativeMatchesFilter(execution: NativeExecution, filter: WorkbenchStatusFilter): boolean {
+  const status = nativeFilterForState(execution.state);
+  return status !== null && (filter === "all" || status === filter);
+}
+
+function renderNativeSeatCard(execution: NativeExecution, compact = false): string {
+  const name = nativeDisplayName(execution);
+  const host = nativeHostLabel(execution.host);
+  const source = nativeSourceLabel(execution);
+  const actual = execution.actual_model || words("未知", "unknown");
+  const requested = execution.requested_model || words("未知", "unknown");
+  const task = nativeTask(execution);
+  const status = nativeStateLabel(execution.state);
+  const usage = nativeUsageLabel(execution);
+  const sourceLine = `${host} · ${source}`;
+  if (compact) {
+    return `<button ${buttonAttrs("open-native-detail", "compact-staff-row")} data-seat-source="native" data-seat-id="native:${esc(execution.id)}" data-native-id="${esc(execution.id)}" title="${esc(name)}">
+${renderEmployeeAvatarSvg({ backend: nativeBackend(execution.host), model: execution.actual_model || execution.requested_model || undefined, name, size: 42 })}<span><strong>${esc(name)}</strong><small>${esc(sourceLine)}</small><small>${words("状态", "Status")}: ${status} · ${words("实际模型", "Actual model")}: ${esc(actual)} · ${words("请求模型", "Requested model")}: ${esc(requested)}</small><small title="${esc(task)}">${words("摘要", "Summary")}: ${esc(task)}</small></span>
+<span class="staff-bill"><small>${esc(usage)}</small></span>
+</button>`;
+  }
+  return `<button type="button" class="employee-card native-seat-card st-${nativeCardStatusClass(execution.state)}" style="--company:${color(nativeBackend(execution.host))}" data-seat-source="native" data-seat-id="native:${esc(execution.id)}" data-action="open-native-detail" data-native-id="${esc(execution.id)}" title="${esc(name)} · ${esc(sourceLine)}">
+${renderEmployeeAvatarSvg({ backend: nativeBackend(execution.host), model: execution.actual_model || execution.requested_model || undefined, name, size: 52 })}
+<span class="employee-card-copy"><span class="employee-name-row"><strong>${esc(name)}</strong><span class="badge">${words("原生子席", "Native child")}</span><span class="badge native-state">${status}</span>${execution.message_count ? `<span class="badge">${label("conversation")} · ${esc(execution.message_count)}</span>` : ""}</span>
+<span class="employee-model">${esc(sourceLine)}</span><span class="employee-role">${words("实际模型", "Actual model")}: ${esc(actual)} · ${words("请求模型", "Requested model")}: ${esc(requested)}</span>
+<span class="employee-activity muted" title="${esc(task)}">${words("摘要", "Summary")}: ${esc(task)}</span><span class="employee-activity muted">${esc(usage)}</span></span>
+<span aria-hidden="true">›</span></button>`;
 }
 
 export function renderOkrPanel(snap: DashboardSnapshot): string {
@@ -715,6 +787,7 @@ export function renderCompanyOverview(snap: DashboardSnapshot, options: {
   reviewTab?: ReviewTab; finishBlocked?: FinishBlockItem[]; finishDiscardMode?: boolean; canManageTeam?: boolean;
 }): string {
   const live = snap.workers.filter((w) => w.state !== "killed");
+  const nativeSeats = nativeMembers(snap);
   const activeSwarm = snap.swarm?.status === "active";
   const risks = buildSwarmRiskSummary(snap);
   const dups = duplicateWorkerDisplayNames(snap.workers, snap.staff_roster);
@@ -728,8 +801,8 @@ export function renderCompanyOverview(snap: DashboardSnapshot, options: {
   const waveTag = snap.swarm?.wave_index ? `#${snap.swarm.wave_index}` : "";
   const peeked = options.studioPeekWorker ? live.find((w) => w.name === options.studioPeekWorker) ?? null : null;
   const office = options.showOffice ? `<section class="panel-card office-panel">
-<button ${buttonAttrs("toggle-office", "office-heading")} aria-expanded="${options.officeExpanded}"><span><strong>${esc(snap.team?.name || snap.swarm?.title || t("sessionProject"))}</strong>${waveTag ? `<small class="badge office-wave-tag">${esc(waveTag)}</small>` : ""}${matchKey ? `<small class="badge badge-info office-match-pill">${label(matchKey)}</small>` : ""}<small>${esc(live.length)} ${label("headcount")}</small></span><span>${options.officeExpanded ? "⌃" : "⌄"}</span></button>
-${options.officeExpanded ? `<div class="office-scene">${renderMiniOfficeSvg(live, { compact: true, animated: options.animated, selectedName: peeked?.name ?? options.selectedName, staffRoster: snap.staff_roster, statusTexts: Object.fromEntries(live.map((w) => [w.name, t(statusKeys[w.state])])) })}${peeked ? renderStudioWorkerPopover(peeked, snap) : ""}</div>` : ""}
+<button ${buttonAttrs("toggle-office", "office-heading")} aria-expanded="${options.officeExpanded}"><span><strong>${esc(snap.team?.name || snap.swarm?.title || t("sessionProject"))}</strong>${waveTag ? `<small class="badge office-wave-tag">${esc(waveTag)}</small>` : ""}${matchKey ? `<small class="badge badge-info office-match-pill">${label(matchKey)}</small>` : ""}<small>${esc(live.length + nativeSeats.length)} ${words("位参与成员", "participants")}</small></span><span>${options.officeExpanded ? "⌃" : "⌄"}</span></button>
+${options.officeExpanded ? `<div class="office-scene">${renderMiniOfficeSvg(live, { compact: true, animated: options.animated, nativeExecutions: nativeSeats, selectedName: peeked?.name ?? options.selectedName, staffRoster: snap.staff_roster, statusTexts: Object.fromEntries(live.map((w) => [w.name, t(statusKeys[w.state])])) })}${peeked ? renderStudioWorkerPopover(peeked, snap) : ""}</div>` : ""}
 </section>` : "";
 
   if (!activeSwarm) {
@@ -742,8 +815,12 @@ ${options.officeExpanded ? `<div class="office-scene">${renderMiniOfficeSvg(live
       { id: "retired", zh: "淘汰/异常", en: "Retired / Issues" },
     ];
     const rows = filterWorkersForReviewTab(snap.workers, tab, snap);
+    const nativeForTab = (category: ReviewTab) => category === "all" ? nativeSeats : category === "retired"
+      ? nativeSeats.filter((execution) => ["stopped", "cancelled", "failed", "disconnected", "unconfirmed"].includes(execution.state))
+      : [];
     return `<div class="tab-scroll-pane company-overview review-mode">
 ${office}
+${renderNativeExecutions(snap, { controls: true, readonly: options.readOnly || !activeSwarm, overviewOnly: true })}
 ${renderDeliveryOverview(snap)}
 <section class="review-banner">
 <div><strong>${words("本轮已结束 · 只读复盘", "Wave finished · read-only review")}</strong>
@@ -756,16 +833,18 @@ ${renderDeliveryOverview(snap)}
 </section>
 ${riskBanner}
 <nav class="review-tabs" role="tablist" aria-label="${words("复盘分类", "Review categories")}">
-${tabs.map((entry) => `<button type="button" class="filter-pill review-tab ${tab === entry.id ? "active" : ""}" role="tab" aria-selected="${tab === entry.id}" data-action="set-review-tab" data-review-tab="${entry.id}"><span>${words(entry.zh, entry.en)}</span><strong>${esc(filterWorkersForReviewTab(snap.workers, entry.id, snap).length)}</strong></button>`).join("")}
+${tabs.map((entry) => `<button type="button" class="filter-pill review-tab ${tab === entry.id ? "active" : ""}" role="tab" aria-selected="${tab === entry.id}" data-action="set-review-tab" data-review-tab="${entry.id}"><span>${words(entry.zh, entry.en)}</span><strong>${esc(filterWorkersForReviewTab(snap.workers, entry.id, snap).length + nativeForTab(entry.id).length)}</strong></button>`).join("")}
 </nav>
-<section class="employee-grid">${rows.map((worker) => renderEmployeeCard(worker, snap, options.animated, worker.name === options.selectedName, dups)).join("") || `<p class="muted">${label("noRecords")}</p>`}</section>
+<section class="employee-grid">${rows.map((worker) => renderEmployeeCard(worker, snap, options.animated, worker.name === options.selectedName, dups)).join("")}${nativeForTab(tab).map((execution) => renderNativeSeatCard(execution)).join("") || (!rows.length ? `<p class="muted">${label("noRecords")}</p>` : "")}</section>
 </div>`;
   }
 
   const activeSeats = live.filter((worker) => !workerSeatFinished(worker, snap));
   const finishedSeats = live.filter((worker) => workerSeatFinished(worker, snap));
+  const nativeActiveSeats = nativeSeats.filter((execution) => nativeFilterForState(execution.state) !== null);
+  const finishedNativeSeats = nativeSeats.filter((execution) => execution.state === "completed" || execution.state === "cancelled");
   const filters = ["running", "todo", "risk", "idle"] as const;
-  const filterBar = `<div class="filter-pills workbench-counts">${filters.map((id) => `<button type="button" class="filter-pill count-${id} ${options.filter === id ? "active" : ""}" aria-pressed="${options.filter === id}" data-action="set-workbench-filter" data-filter="${id}"><i></i><span>${label(id)}</span><strong>${esc(activeSeats.filter((worker) => workerMatchesFilter(worker, id, snap)).length)}</strong></button>`).join("")}</div>`;
+  const filterBar = `<div class="filter-pills workbench-counts">${filters.map((id) => `<button type="button" class="filter-pill count-${id} ${options.filter === id ? "active" : ""}" aria-pressed="${options.filter === id}" data-action="set-workbench-filter" data-filter="${id}"><i></i><span>${label(id)}</span><strong>${esc(activeSeats.filter((worker) => workerMatchesFilter(worker, id, snap)).length + nativeActiveSeats.filter((execution) => nativeFilterForState(execution.state) === id).length)}</strong></button>`).join("")}</div>`;
   const finishPanel = options.readOnly ? "" : `<details class="swarm-close-panel"${(options.finishBlocked?.length ?? 0) > 0 || options.finishDiscardMode ? " open" : ""}>
 <summary>${words("收尾与清理", "Close & clean up")}</summary>
 <p class="muted">${words("关停会阻断存在未合入提交或脏文件的隔离工位；可先合入、或显式废弃未合入改动。", "Closing is blocked by unmerged commits or dirty isolated worktrees. Merge first, or explicitly discard unmerged work.")}</p>
@@ -778,12 +857,13 @@ ${renderFinishBlocked(options.finishBlocked, options.finishDiscardMode, snap)}
 </details>`;
   return `<div class="tab-scroll-pane company-overview">
 ${office}
+${renderNativeExecutions(snap, { controls: true, readonly: options.readOnly || !activeSwarm, overviewOnly: true })}
 ${renderDeliveryOverview(snap)}
 ${filterBar}
 ${riskBanner}
-<section class="employee-grid">${filterWorkersByStatus(activeSeats, options.filter, snap).map((worker) => renderEmployeeCard(worker, snap, options.animated, worker.name === options.selectedName, dups)).join("") || `<p class="muted">${label("noRecords")}</p>`}</section>
-${finishedSeats.length ? `<details class="finished-seats"><summary>${words("已完成 / 已归档", "Finished / Archived")} (${esc(finishedSeats.length)})</summary>
-<div class="employee-grid">${finishedSeats.map((worker) => renderEmployeeCard(worker, snap, options.animated, worker.name === options.selectedName, dups)).join("")}</div>
+<section class="employee-grid">${filterWorkersByStatus(activeSeats, options.filter, snap).map((worker) => renderEmployeeCard(worker, snap, options.animated, worker.name === options.selectedName, dups)).join("")}${nativeActiveSeats.filter((execution) => nativeMatchesFilter(execution, options.filter)).map((execution) => renderNativeSeatCard(execution)).join("") || (!filterWorkersByStatus(activeSeats, options.filter, snap).length ? `<p class="muted">${label("noRecords")}</p>` : "")}</section>
+${finishedSeats.length || finishedNativeSeats.length ? `<details class="finished-seats"><summary>${words("已完成 / 已归档", "Finished / Archived")} (${esc(finishedSeats.length + finishedNativeSeats.length)})</summary>
+<div class="employee-grid">${finishedSeats.map((worker) => renderEmployeeCard(worker, snap, options.animated, worker.name === options.selectedName, dups)).join("")}${finishedNativeSeats.map((execution) => renderNativeSeatCard(execution)).join("")}</div>
 </details>` : ""}
 ${finishPanel}
 </div>`;
@@ -802,7 +882,7 @@ export function boardMessageLabel(tag: BoardMessage["tag"]): { label: string; to
   }
 }
 
-export function boardSenderLabel(sender: string, snap?: Pick<DashboardSnapshot, "workers" | "staff_roster"> | null): string {
+export function boardSenderLabel(sender: string, snap?: Pick<DashboardSnapshot, "workers" | "staff_roster" | "native"> | null): string {
   return esc(actorDisplayName(sender, snap, { selfAsYou: true }));
 }
 
@@ -1010,8 +1090,9 @@ ${costText}
     .join("")}</div>`;
 }
 
-export function renderSessionPeople(snap: DashboardSnapshot): string {
+export function renderSessionPeople(snap: DashboardSnapshot, readOnly = false): string {
   const workers = snap.workers;
+  const nativeSeats = nativeMembers(snap);
   const dups = duplicateWorkerDisplayNames(workers, snap.staff_roster);
   const totals = snap.usage_totals;
   const waveBreakdown = snap.session_usage_breakdown;
@@ -1025,23 +1106,25 @@ export function renderSessionPeople(snap: DashboardSnapshot): string {
 
   return `<div class="tab-scroll-pane people-pane">
 <div class="page-intro"><h2>${label("people")}</h2><p class="muted">${words("会话席位、当前一轮消耗明细与借调记录", "Session seats, current wave usage & reassignments")}</p></div>
+${renderNativeExecutions(snap, { controls: true, readonly: readOnly || Boolean(snap.read_only_reason) || snap.swarm?.status !== "active", overviewOnly: true })}
 <div class="people-metrics">
-<div class="panel-card metric"><span class="muted">${label("headcount")}</span><strong>${esc(workers.filter((w) => w.state !== "killed").length)}</strong></div>
+<div class="panel-card metric"><span class="muted">${words("参与人数", "Participants")}</span><strong>${esc(workers.filter((w) => w.state !== "killed").length + nativeSeats.length)}</strong></div>
 <div class="panel-card metric">
-<span class="muted">${label("knownCost")}</span>
+<span class="muted">${nativeSeats.length ? "CLI · " : ""}${label("knownCost")}</span>
 <strong>${esc(!totals.priced_turns || totals.known_cost_usd === undefined ? "—" : money(totals.known_cost_usd))}</strong>
 ${waveBreakdown && waveBreakdown.estimated_cost_usd > 0 ? `<small class="metric-sub archive-est-chip">≈${esc(money(waveBreakdown.estimated_cost_usd))} ${words("参考估算", "est.")}</small>` : ""}
 </div>
 <div class="panel-card metric">
-<span class="muted">${label("unpricedTurns")}</span>
+<span class="muted">${nativeSeats.length ? "CLI · " : ""}${label("unpricedTurns")}</span>
 <strong>${esc(totals.unpriced_turns ?? "—")}</strong>
 ${waveBreakdown && waveBreakdown.cache_hit_rate !== null ? `<small class="metric-sub">${label("archiveCacheHit")} ${esc(Math.round(waveBreakdown.cache_hit_rate * 100))}%</small>` : ""}
 </div>
 </div>
 ${hasWaveTelemetry && waveBreakdown ? renderWaveTelemetryCards(waveBreakdown) : ""}
-<section class="panel-card"><div class="section-head"><h2 class="section-title">${label("people")} · tokens</h2><button ${buttonAttrs("go-global-rules")}>${label("goGlobalRules")}</button></div>
+<section class="panel-card"><div class="section-head"><h2 class="section-title">${words("成员与用量", "Members and usage")}</h2><button ${buttonAttrs("go-global-rules")}>${label("goGlobalRules")}</button></div>
 ${byCompany.length ? `<div class="usage-stack">${byCompany.map((u) => `<span style="--company:${color(u.key)};flex-grow:${esc(u.total_tokens)}" title="${esc(u.key)} · ${esc(u.total_tokens)}"></span>`).join("")}</div>` : ""}
 <div class="pill-row usage-legend">${byCompany.map((u) => `<span><i style="background:${color(u.key)}"></i> ${esc(u.key)} · ${esc(new Intl.NumberFormat(getLanguage(), { style: "percent", maximumFractionDigits: 1 }).format(u.total_tokens / tokens))}</span>`).join("")}</div>
+${byCompany.length ? `<p class="muted">${words("柱图仅统计外部 CLI。", "Bars show external CLI usage only.")}</p>` : ""}
 <div class="compact-staff-list">${workers.map((w) => {
         const u = byWorker.get(w.name) ?? w.usage;
         const wb = workerBreakdowns[w.name];
@@ -1056,7 +1139,7 @@ ${avatar(w, 42, false, snap.staff_roster)}<span><strong>${esc(workerHeadingLabel
 ${wb && wb.estimated_cost_usd > 0 ? `<small class="archive-est-chip" style="padding:0 5px;border-radius:4px;">≈${esc(money(wb.estimated_cost_usd))}</small>` : ""}
 <small class="muted">${[u.exact_turns && `${words("精确", "Exact")} ${esc(u.exact_turns)}`, u.hook_turns && `Hook ${esc(u.hook_turns)}`, u.estimated_turns && `${words("估算", "Estimated")} ${esc(u.estimated_turns)}`].filter(Boolean).join(" · ")}</small></span>
 </button>`;
-      }).join("") || `<p class="muted">${label("noRecords")}</p>`}</div>
+      }).join("")}${nativeSeats.map((execution) => renderNativeSeatCard(execution, true)).join("") || (!workers.length ? `<p class="muted">${label("noRecords")}</p>` : "")}</div>
 </section>
 ${turnUsages.length > 0 ? `<section class="panel-card"><div class="section-head"><h2 class="section-title">${label("peopleTurnHistory")}</h2><span class="badge">${esc(turnUsages.length)}</span></div>${renderSessionTurnUsageRows(turnUsages, snap)}</section>` : ""}
 <section class="panel-card"><h2 class="section-title">${label("secondments")}</h2>
@@ -1301,14 +1384,7 @@ ${expanded ? `<div class="tool-group-list">${activity.map((block) => block.type 
       continue;
     }
     const key = `collapse:${block.key}`;
-    const expanded = !state.expandedKeys.has(key);
-    const action = expanded ? tr("收起文字", "Collapse text") : tr("展开文字", "Expand text");
-    parts.push(`<div class="chat-text-block">
-<button ${buttonAttrs("toggle-expand", "link-btn chat-text-toggle")} data-key="${esc(key)}" aria-expanded="${expanded}" aria-label="${action}">
-${expanded ? `<span aria-hidden="true">⌃</span>` : `<span>${action} ⌄</span>`}
-</button>
-${expanded ? `<div class="chat-prose md-body">${renderMarkdown(block.text, { mentionLabels })}</div>` : ""}
-</div>`);
+    parts.push(renderChatText(block.text, key, !state.expandedKeys.has(key), mentionLabels));
   }
   flush();
   return parts.join("");
@@ -1345,12 +1421,6 @@ function renderChatView(
           : undefined;
       const promptInfo = extractTurnPrompt(turn, triggerMsg, w.name);
       const promptKey = `prompt:${turn.id}`;
-      const promptLong = promptInfo.body.length > 260;
-      const promptExpanded = state.expandedKeys.has(promptKey);
-      const shownPrompt =
-        promptLong && !promptExpanded
-          ? `${promptInfo.body.slice(0, 260)}...`
-          : promptInfo.body;
 
       const page = state.chatEventPages.get(turn.id);
       const reachedEnd = page ? (page.reachedEnd ?? page.complete) : false;
@@ -1397,14 +1467,8 @@ function renderChatView(
       const st = turnStatusMeta(turn.status,turn.error_kind);
 
       return `<div class="chat-turn">
-<div class="chat-prompt-wrap">
-<div class="chat-prompt-label">任务指令 #${idx + 1} · ${esc(promptInfo.label)} · ${fmtTime(turn.started_at)}</div>
-<div class="chat-prompt-bubble md-body">${renderMarkdown(shownPrompt, { mentionLabels })}${
-            promptLong
-              ? `<div style="margin-top:4px;"><button class="link-btn" data-action="toggle-expand" data-key="${esc(promptKey)}">${promptExpanded ? "收起" : "展开全文"}</button></div>`
-              : ""
-          }</div>
-</div>
+${renderChatPrompt(`${tr("任务指令", "Task")} #${idx + 1} · ${promptInfo.label} · ${fmtTime(turn.started_at)}`,
+        promptInfo.body, promptKey, state.expandedKeys.has(promptKey), mentionLabels)}
 
 <div class="chat-reply-card">
 <div class="chat-reply-head">
@@ -1689,7 +1753,7 @@ ${current ? `<div><span class="team-kicker">${roundNumber(current)}</span><stron
       : `<span class="muted">${words("尚未开启轮次", "No wave yet")}</span>`}
 </div>
 <div class="team-current-stats">
-${current ? `<span>${opts.history ? words("该轮", "This wave") : words("本轮", "This wave")} <b>${esc(snap.workers.length)}</b> ${words("席", "seats")}</span>` : ""}
+${current ? `<span>${opts.history ? words("该轮", "This wave") : words("本轮", "This wave")} <b>${esc(snap.workers.length + nativeMembers(snap).length)}</b> ${words("席", "seats")}</span>` : ""}
 <span><b>${esc(waves.length)}</b> ${words("轮", "waves")}</span>
 ${seatAssignments !== undefined ? `<span>${words("历史累计", "All waves")} <b>${esc(seatAssignments)}</b> ${words("席次", "seat assignments")}</span>` : ""}
 </div>

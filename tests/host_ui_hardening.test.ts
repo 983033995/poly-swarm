@@ -369,7 +369,8 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
       for (const k of [...mockButtons.keys()]) if (k.startsWith(`${attr}:`)) mockButtons.delete(k);
       return [...html.matchAll(new RegExp(`<button\\b([^>]*)${attr}="([^"]+)"([^>]*)>`, "g"))].map((m) => {
         const attrs = `${m[1]} ${m[3]}`, val = m[2]!, dataset: Record<string, string> = { [key]: val };
-        for (const [a, k] of [["data-swarm-id", "swarmId"], ["data-team-id", "teamId"], ["data-conv-id", "convId"], ["data-section", "section"]] as const) {
+        for (const [a, k] of [["data-swarm-id", "swarmId"], ["data-team-id", "teamId"], ["data-conv-id", "convId"], ["data-section", "section"],
+          ["data-native-id", "nativeId"], ["data-mode", "mode"], ["data-turn", "turn"]] as const) {
           const hit = attrs.match(new RegExp(`${a}="([^"]+)"`));
           if (hit) dataset[k] = hit[1]!;
         }
@@ -378,6 +379,7 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
         const click = async () => { for (const fn of fns) await fn({ target: btn }); };
         if (!mockButtons.has(`${attr}:${val}`)) mockButtons.set(`${attr}:${val}`, click);
         if (dataset.section) mockButtons.set(`${attr}:${val}:${dataset.section}`, click);
+        if (dataset.mode) mockButtons.set(`${attr}:${val}:${dataset.mode}`, click);
         return btn;
       });
     };
@@ -952,6 +954,63 @@ describe("Stage 0 Wave 2 host & UI hardening", () => {
         starts[1]!("sw-current");
         await current;
         assert.equal(targets.at(-1), "sw-current");
+      });
+
+      await t.test("loads native messages only on demand and discards late pages on close or wave switch", async () => {
+        const pending: Array<(text: string) => void> = [];
+        const reply = (structuredContent: unknown) => ({ isError: false, content: [], structuredContent });
+        let count = 1;
+        let wave = "sw-current";
+        const dashboard = () => reply(makeDummySnapshot({
+          surface: "workbench", active_conversation_id: "conv-active-B", swarm: mkSwarm(wave, "active"),
+          native: { host: "codex", observing: true, can_manage: false, truncated: false,
+            totals: { executions: 1, known_tokens: null, unknown_exec_count: 1, exact_exec_count: 0, reported_tokens: null },
+            executions: [{ id: "native-exec", name: "Native reader", agent_id: "reader", host: "codex", parent_agent_id: null,
+              staff_id: null, origin: "delegated", state: "running", source: "self_report", requested_model: null, actual_model: null,
+              started_at: 1000, updated_at: 2000, ended_at: null, model_requests: 0, tool_calls: 0, events: [], controls: [],
+              usage: { known_tokens: null, reported_tokens: null, inclusive_tokens: null, accuracy: "unknown" }, message_count: count }],
+          },
+        }));
+        appB.callServerTool = async ({ name, arguments: args }) => {
+          if (name === "app_get_dashboard") return dashboard();
+          if (name === "app_native_messages") {
+            assert.deepEqual(args, { swarm_id: wave, execution_id: "native-exec" });
+            return new Promise(resolve => pending.push(text => resolve(reply({ next_before: null, messages: [
+              { row_id: 1, event_id: "e", turn_id: "t", kind: "reply", source: "self_report", created_at: 1000, text },
+            ] }))));
+          }
+          return reply({});
+        };
+        const refresh = async () => {
+          appB.ontoolinput?.({ arguments: { swarm_id: wave, tab: "overview" } });
+          appB.ontoolresult?.(dashboard());
+          await flushMicrotasks();
+        };
+        await refresh();
+        assert.equal(pending.length, 0);
+        await clickRendered("data-action", "open-native-detail");
+        assert.equal(pending.length, 1);
+        await clickRendered("data-action", "close-native-detail");
+        await clickRendered("data-action", "open-native-detail");
+        pending[0]!("stale body");
+        pending[1]!("current body");
+        await flushMicrotasks();
+        assert.match(mockRoot.innerHTML, /current body/);
+        assert.doesNotMatch(mockRoot.innerHTML, /stale body/);
+        await clickRendered("data-action", "native-tab:trace");
+        assert.doesNotMatch(mockRoot.innerHTML, /current body/);
+        await clickRendered("data-action", "native-tab:chat");
+        assert.match(mockRoot.innerHTML, /current body/);
+        assert.equal(pending.length, 2, "tab switching must not fetch the same page twice");
+        count++;
+        await refresh();
+        assert.equal(pending.length, 3, "a new message refreshes the open conversation");
+        wave = "sw-after-native";
+        await refresh();
+        pending[2]!("late prior wave");
+        await flushMicrotasks();
+        assert.doesNotMatch(mockRoot.innerHTML, /late prior wave|current body|native-detail-scrim/);
+        assert.equal(pending.length, 3);
       });
 
       // B's own teardown cleanly disposes B.

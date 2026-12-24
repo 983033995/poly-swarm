@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { persistentNodePath } from "./host-install-config.mjs";
 
 const root = path.join(import.meta.dirname, "..");
 const home = os.homedir();
@@ -54,8 +55,12 @@ async function main() {
   }
   fs.mkdirSync(path.dirname(plugin), { recursive: true });
   fs.cpSync(path.join(root, "plugin-codex"), plugin, { recursive: true });
+  fs.mkdirSync(path.join(plugin, "dist"), { recursive: true, mode: 0o700 });
+  fs.copyFileSync(path.join(root, "dist", "hook.mjs"), path.join(plugin, "dist", "hook.mjs"));
+  fs.chmodSync(path.join(plugin, "hooks", "run-native-hook.sh"), 0o755);
+  const node = persistentNodePath();
   json(path.join(plugin, ".mcp.json"), {
-    mcpServers: { "poly-swarm-codex": { command: process.execPath, args: [bundle, "--mcp-connect", socket] } },
+    mcpServers: { "poly-swarm-codex": { command: node, args: [bundle, "--mcp-connect", socket] } },
   });
   fs.mkdirSync(path.join(plugin, "scripts"), { recursive: true });
   fs.copyFileSync(path.join(root, "scripts", "worker-source.mjs"), path.join(plugin, "scripts", "worker-source.mjs"));
@@ -70,8 +75,8 @@ async function main() {
     }],
   });
 
-  const argv = [process.execPath, bundle, "--mcp-socket", socket, "--http-port", port,
-    "--data-dir", path.join(base, "data"), "--config", path.join(base, "backends.json"), "--share-talent"];
+  const argv = [node, bundle, "--mcp-socket", socket, "--http-port", port,
+    "--data-dir", path.join(base, "data"), "--config", path.join(base, "backends.json"), "--share-talent", "--host", "codex"];
   fs.mkdirSync(launchAgents, { recursive: true });
   fs.writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

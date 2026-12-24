@@ -1,3 +1,4 @@
+import { NATIVE_ACTION, NATIVE_EVENTS_REQUEST, NATIVE_REQUEST, nativeAction, nativeEvents, nativeMessages, nativeRequest } from "./native_actions.js";
 import { accessDescription } from "../shared/worker_access.js";
 import {
   registerAppResource,
@@ -11,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { isValidBackendId } from "../core/config.js";
 import { STAFF_AVATAR_IDS } from "../shared/avatars.js";
+import { isNativeMember } from "../shared/native.js";
 import { parseMessageSignals } from "../core/db.js";
 import type { PolySwarmEngine } from "../core/engine.js";
 import {
@@ -83,12 +85,17 @@ import type {
   WorkerRole,
   WorkbenchTab,
   WorkflowDefinition,
+  WorkflowRecord,
   WorkspaceMode,
 } from "../shared/types.js";
 
 export const APP_URI = "ui://poly-swarm/dashboard.html";
 export const INLINE_APP_URI = "ui://poly-swarm/inline-nodes.html";
 const GEMINI_OPEN_DEDUPE_MS = 30_000;
+const GEMINI_WORKFLOW_WAIT_DEFAULT_MS = 10_000;
+const GEMINI_WORKFLOW_WAIT_MAX_MS = 12_000;
+const DEFAULT_WORKFLOW_WAIT_MS = 30_000;
+const MAX_WORKFLOW_WAIT_MS = 120_000;
 const recentGeminiWorkbenchOpens = new Map<string, number>();
 
 export type McpHostMode = "antigravity" | "gemini-app" | "codex" | "workbuddy" | "generic";
@@ -104,10 +111,12 @@ export function buildWorkbenchToolMeta(host: McpHostMode, surface: "workbench" |
 }
 
 export function instructionsForMcpHost(host: McpHostMode): string {
-  if (host === "gemini-app") return "In Gemini App, use poly_swarm_open or poly_swarm_hub to open the Poly Swarm workbench locally. The local browser action carries its authorization URL on this machine; never request or reproduce its action token in chat.";
-  return host === "workbuddy"
+  if (host === "gemini-app") return "Gemini App: if the connector omits conversation metadata, pass the verified current parent conversation_id and absolute repo_root for every poly_native call. Never guess either. Require a verified child delegation tool, a distinct child ID and independent task results. Agent mode and agy are not proof. Reserve before delegating; delegate once only on route=native and should_delegate=true. Replies are progress, not task success. No automatic hooks. Use poly_swarm_open or poly_swarm_hub to open the Poly Swarm workbench locally. The local browser action carries its authorization URL on this machine; never request or reproduce its action token in chat.";
+  const native = "For compatible same-host research and drafts prefer poly_native reserve, delegate only if route=native and should_delegate=true, then report. Keep named external accounts, isolation and formal delivery on external workflows. ";
+  if (host === "antigravity") return native + "Use poly_swarm_open with the explicit swarm_id to show this task in the side panel.";
+  return (host === "generic" ? "" : native) + (host === "workbuddy"
     ? "Poly Swarm renders an inline card in the conversation. Call poly_swarm_open with the explicit swarm_id to open that task in the WorkBuddy side panel. Pass an absolute repo_root when creating a task; never infer a repository or select the latest task."
-    : "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.";
+    : "In Codex desktop, when the user wants the workbench, open the returned workbench_url as a browser panel on the right using the host tool open_in_codex if available. Use the URL of the swarm just dispatched or explicitly selected.");
 }
 
 /** Accepts every builtin backend, `custom:<slug>`, and `mock` without pinning a static enum. */
@@ -386,6 +395,12 @@ function redactModelTeamResult(result: Record<string, unknown>): Record<string, 
   if (!snapshot || typeof snapshot !== "object") return result;
   const source = snapshot as DashboardSnapshot;
   const projected: DashboardSnapshot = { ...source };
+  if (source.native) {
+    projected.native = { ...source.native, executions: source.native.executions.map(({ highlights, next_before, event_count, message_calls, message_count, ...x }) =>
+      ({ ...x, events: [], controls: [] })) };
+  }
+  if (source.dispatch_graph) projected.dispatch_graph = { ...source.dispatch_graph,
+    timeline: source.dispatch_graph.timeline.filter((e) => !e.native_execution_id) };
   delete projected.pending_approvals;
   delete projected.ui_action_token;
   delete projected.companies;
@@ -429,21 +444,35 @@ function formatSwarmRosterReceipt(
   if (!snapshot.swarm) {
     return opts.codex ? "没有找到可展示的 Poly Swarm 任务。" : "No swarm found.";
   }
-  const workingCount = snapshot.workers.filter((w) => w.state === "working").length;
+  const workingCount = snapshot.workers.filter((w) => w.state === "working").length
+    + (snapshot.native?.executions.filter((x) => isNativeMember(x) && x.state === "running").length ?? 0);
   const statusLabel =
     snapshot.swarm.status === "done"
       ? opts.codex ? "已完成" : "done"
       : workingCount > 0
         ? opts.codex ? `${workingCount} 位运行中` : `${workingCount} working`
         : opts.codex ? "待命中" : snapshot.swarm.status;
-  const header = opts.codex
-    ? `「${snapshot.swarm.title}」（${snapshot.swarm.id}）· ${snapshot.workers.length} 位团队成员 · ${statusLabel} · ${snapshot.usage_totals.total_tokens} tokens`
-    : `Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}) [${statusLabel}] · ${snapshot.workers.length} team member(s) · ${snapshot.usage_totals.total_tokens} tokens`;
+  const header = snapshot.native
+    ? opts.codex
+      ? `「${snapshot.swarm.title}」（${snapshot.swarm.id}）· ${snapshot.workers.length} 位外部成员 · ${statusLabel} · ${snapshot.usage_totals.total_tokens} 外部 tokens`
+      : `Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}) [${statusLabel}] · ${snapshot.workers.length} external member(s) · ${snapshot.usage_totals.total_tokens} external tokens`
+    : opts.codex
+      ? `「${snapshot.swarm.title}」（${snapshot.swarm.id}）· ${snapshot.workers.length} 位团队成员 · ${statusLabel} · ${snapshot.usage_totals.total_tokens} tokens`
+      : `Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}) [${statusLabel}] · ${snapshot.workers.length} team member(s) · ${snapshot.usage_totals.total_tokens} tokens`;
   const lines = snapshot.workers.map(
     (w) =>
       `- ${formatWorkerReceiptLabel(w)} · ${w.backend}${w.model ? `/${w.model}` : ""} · ${w.identity_id ?? w.role} · ${w.state} · ${w.usage.total_tokens} tokens`,
   );
   const parts = [header];
+  const nativeSnapshot = snapshot.native;
+  const native = nativeSnapshot?.totals;
+  if (nativeSnapshot && native) {
+    const nativeSeats = nativeSnapshot.executions.filter(isNativeMember).length;
+    const knownTokens = native.known_tokens ?? (opts.codex ? "未知" : "unknown");
+    parts.push(opts.codex
+      ? `原生席位 ${nativeSeats} 位 · 原生已知 ${knownTokens} tokens · ${native.unknown_exec_count} 项用量未知`
+      : `Native seats: ${nativeSeats} · known native tokens: ${knownTokens} · unknown native usage: ${native.unknown_exec_count}`);
+  }
   if (snapshot.swarm.gc_status === "pending_manual") {
     parts.push(opts.codex ? "部分工位已保留，请核对原因后重试安全清理。" : "Some workspaces were retained. Check blockers before retrying GC.");
   }
@@ -627,8 +656,12 @@ export function createPolySwarmMcpServer(
           ...(args.tab !== undefined ? { tab: args.tab } : {}),
         });
       }
+      const nativeSeats = snapshot.native?.executions.filter(isNativeMember).length ?? 0;
+      const nativeKnownTokens = snapshot.native?.totals.known_tokens ?? "unknown";
       const summary = snapshot.swarm
-        ? `Opened Poly Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}): ${snapshot.workers.length} worker(s), ${snapshot.usage_totals.total_tokens} tokens.`
+        ? snapshot.native
+          ? `Opened Poly Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}): ${snapshot.workers.length} external member(s), ${snapshot.usage_totals.total_tokens} external tokens; ${nativeSeats} native seat(s), ${nativeKnownTokens} known native tokens, ${snapshot.native.totals.unknown_exec_count} with unknown usage.`
+          : `Opened Poly Swarm '${snapshot.swarm.title}' (${snapshot.swarm.id}): ${snapshot.workers.length} worker(s), ${snapshot.usage_totals.total_tokens} tokens.`
         : codex ? "没有找到这个 Codex 聊天的任务。请使用聊天中的派发记录，或打开 Poly Swarm 总控查看历史。"
           : `Poly Swarm ready. Select a team or swarm to continue. ${snapshot.backends.filter((b) => b.installed === 1).length} CLI backend(s) detected.`;
       const geminiApp = isGemini();
@@ -671,7 +704,8 @@ export function createPolySwarmMcpServer(
         bind: false,
       });
       const onlineCount = snapshot.backends.filter((b) => b.installed === 1).length;
-      const summary = `Poly Swarm Global HR Hub: ${onlineCount}/${snapshot.backends.length} CLI vendor(s) ready, ${(snapshot.teams ?? []).length} project team(s).`;
+      const summary = `Poly Swarm Global HR Hub: ${onlineCount}/${snapshot.backends.length} CLI vendor(s) ready, ${(snapshot.teams ?? []).length} project team(s).`
+        + (isGemini() ? ` Gemini App build ${snapshot.ui_build_id}; host conversation metadata: ${extractHostSessionHints(extra).conversationId ? "present" : "absent"}.` : "");
       const workbenchUrl = (codex || isGemini()) ? getWorkbenchUrl?.() : undefined;
       const workbenchOpen = await tryOpen(isGemini() ? getLocalWorkbenchUrl?.() : workbenchUrl);
       return okJson(workbenchUrl ? `${summary}\n[打开 Poly Swarm 总控](${workbenchUrl})` : summary, {
@@ -1366,8 +1400,13 @@ export function createPolySwarmMcpServer(
               (w) =>
                 `- ${formatWorkerReceiptLabel(w)} [${w.state}] backend=${w.backend}${w.model ? `/${w.model}` : ""} role=${w.role} tokens=${w.usage.total_tokens} turns=${w.usage.turns}${w.last_error ? ` err=${w.last_error}` : ""}${w.repeat_repair_gate ? ` repeat_gate=${w.repeat_repair_gate.status}(sha=${w.repeat_repair_gate.source_oid.slice(0, 8)},verdict=#${w.repeat_repair_gate.verdict_seq},findings=${w.repeat_repair_gate.finding_ids.join(",")})` : ""}`,
             );
+            const nativeSeats = snap.native?.executions.filter(isNativeMember).length ?? 0;
+            const nativeKnownTokens = snap.native?.totals.known_tokens ?? "unknown";
+            const rosterSummary = snap.native
+              ? `${snap.workers.length} external member(s) | external_tokens=${snap.usage_totals.total_tokens} | native_seats=${nativeSeats} | known_native_tokens=${nativeKnownTokens} | unknown_native_usage=${snap.native.totals.unknown_exec_count}`
+              : `total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)}`;
             return okJson(
-              `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | total_tokens=${snap.usage_totals.total_tokens} cost=$${snap.usage_totals.cost_usd.toFixed(4)} | pending_approvals=${snap.pending_approval_count ?? 0}\n${lines.join("\n") || "(no workers)"}`,
+              `Swarm '${snap.swarm.title}' (${snap.swarm.id}) [${snap.swarm.status}] | ${rosterSummary} | pending_approvals=${snap.pending_approval_count ?? 0}\n${lines.join("\n") || (snap.native ? "(no external workers)" : "(no workers)")}`,
               snap as unknown as Record<string, unknown>,
             );
           }
@@ -1459,7 +1498,7 @@ export function createPolySwarmMcpServer(
             if (!args.swarm_id) {
               return errJson("graph requires 'swarm_id'.");
             }
-            const graph = engine.getDispatchGraph(args.swarm_id);
+            const graph = engine.getDispatchGraph(args.swarm_id, "model");
             return okJson(formatDispatchGraphSummary(graph), {
               graph: graph as unknown as Record<string, unknown>,
             });
@@ -1878,9 +1917,11 @@ export function createPolySwarmMcpServer(
     {
       title: "Run Heterogeneous Workflow DAG",
       description:
-        "Execute a declarative multi-phase workflow (parallel/pipeline) across different CLI backends with {{step_id}} template interpolation and JSON Schema validation. Gemini App defaults to background execution; set background=false only for short synchronous calls.",
+        "Execute a declarative multi-phase workflow (parallel/pipeline) across different CLI backends with {{step_id}} template interpolation and JSON Schema validation, or pass workflow_id to wait/poll results. Gemini App defaults to background execution and immediately returns workflow_id; all Gemini waits and synchronous calls are capped at 12s and return running status with workflow_id on timeout to avoid CLIENT_TIMEOUT.",
       inputSchema: z.object({
-        description: z.string(),
+        workflow_id: z.string().optional(),
+        wait_ms: z.number().int().min(0).max(120000).optional(),
+        description: z.string().optional(),
         ...SESSION_FIELDS,
         background: z.boolean().optional(),
         phases: z.array(
@@ -1903,32 +1944,145 @@ export function createPolySwarmMcpServer(
               }),
             ),
           }),
-        ),
+        ).optional(),
       }),
     },
     async (raw, extra) => {
-      const args = withSessionHints(raw, extra, engine);
-      const def: WorkflowDefinition = {
-        description: args.description,
-        repo_root: args.repo_root,
-        swarm_id: args.swarm_id,
-        team_id: args.team_id,
-        conversation_id: args.conversation_id,
-        phases: args.phases,
-      };
-      if (args.background ?? isGemini()) {
-        const promise = workflowRunner.run(def);
-        void promise.catch((err) => console.error("[poly-swarm] background workflow failed:", err));
-        return okJson(`Started background workflow '${args.description}'. Watch progress in Poly Swarm dashboard.`);
+      try {
+        const formatWorkflowResult = (record: WorkflowRecord) => {
+          if (record.status === "failed") {
+            return errJson(`Workflow ${record.id} failed: ${record.error}`);
+          }
+          if (record.status === "completed") {
+            return okJson(
+              `Workflow ${record.id} completed.\nResults: ${record.results_json ?? "{}"}`,
+              {
+                workflow: record,
+                workflow_id: record.id,
+                swarm_id: record.swarm_id,
+                status: record.status,
+              },
+            );
+          }
+          const elapsedMs = Math.max(0, Date.now() - record.started_at);
+          let recentLogs: string[] = [];
+          try {
+            const parsedLogs = JSON.parse(record.logs_json || "[]");
+            if (Array.isArray(parsedLogs)) {
+              recentLogs = parsedLogs.filter((item): item is string => typeof item === "string").slice(-5);
+            }
+          } catch {
+            recentLogs = [];
+          }
+          const publicWorkbenchUrl = (codex || isGemini())
+            ? getWorkbenchUrl?.(record.swarm_id ?? undefined)
+            : undefined;
+          const logLines = recentLogs.length > 0 ? `\nRecent logs:\n${recentLogs.join("\n")}` : "";
+          const workbenchLine = publicWorkbenchUrl ? `\nWorkbench: ${publicWorkbenchUrl}` : "";
+          return okJson(
+            `Workflow ${record.id} is still running (swarm_id=${record.swarm_id ?? "none"}, elapsed=${elapsedMs}ms). Call poly_workflow(workflow_id="${record.id}") to wait for completion.${logLines}${workbenchLine}`,
+            {
+              workflow: record,
+              workflow_id: record.id,
+              swarm_id: record.swarm_id,
+              status: "running",
+              timed_out: true,
+              elapsed_ms: elapsedMs,
+              recent_logs: recentLogs,
+              ...(publicWorkbenchUrl ? { workbench_url: publicWorkbenchUrl } : {}),
+            },
+          );
+        };
+
+        const hints = extractHostSessionHints(extra);
+        const rawConvId = raw.conversation_id?.trim() || undefined;
+        if (hints.conversationId && rawConvId && hints.conversationId !== rawConvId) {
+          return errJson("This workflow belongs to a different conversation.");
+        }
+
+        const workflowId = raw.workflow_id?.trim();
+        if (workflowId) {
+          if (raw.phases?.length) {
+            return errJson("Cannot specify both workflow_id and phases in the same poly_workflow call.");
+          }
+          const existing = engine.db.getWorkflow(workflowId);
+          if (!existing) {
+            return errJson(`Workflow '${workflowId}' not found.`);
+          }
+          let storedDef: Partial<WorkflowDefinition> | null = null;
+          try {
+            storedDef = JSON.parse(existing.definition_json) as Partial<WorkflowDefinition>;
+          } catch {
+            storedDef = null;
+          }
+          if (storedDef?.phases?.some((phase) => phase.steps?.some((step) => Boolean(step.expected_company_id)))) {
+            return errJson("This workflow is managed by deliverable workflows; inspect it via poly_deliverable_workflow or the workbench.");
+          }
+          const callerConvId = hints.conversationId ?? rawConvId;
+          if (callerConvId && storedDef?.conversation_id && storedDef.conversation_id !== callerConvId) {
+            return errJson("This workflow belongs to a different conversation.");
+          }
+          if (raw.swarm_id && existing.swarm_id && raw.swarm_id !== existing.swarm_id) {
+            return errJson("This workflow belongs to a different swarm.");
+          }
+          const waitMs = isGemini()
+            ? Math.min(raw.wait_ms ?? GEMINI_WORKFLOW_WAIT_DEFAULT_MS, GEMINI_WORKFLOW_WAIT_MAX_MS)
+            : Math.min(raw.wait_ms ?? DEFAULT_WORKFLOW_WAIT_MS, MAX_WORKFLOW_WAIT_MS);
+          const record = (await engine.waitForWorkflow({ workflow_id: workflowId, timeout_ms: waitMs })) ?? existing;
+          return formatWorkflowResult(record);
+        }
+
+        const description = raw.description?.trim();
+        if (!description) {
+          return errJson("Workflow description is required when starting a new workflow.");
+        }
+        if (!raw.phases?.length) {
+          return errJson("Workflow phases are required when starting a new workflow.");
+        }
+
+        const args = withSessionHints(raw, extra, engine);
+        const def: WorkflowDefinition = {
+          description,
+          repo_root: args.repo_root,
+          swarm_id: args.swarm_id,
+          team_id: args.team_id,
+          conversation_id: args.conversation_id,
+          phases: raw.phases,
+        };
+        const { workflow, done } = await workflowRunner.start(def);
+        void done.catch((err) => console.error("[poly-swarm] background workflow failed:", err));
+
+        const publicWorkbenchUrl = (codex || isGemini())
+          ? getWorkbenchUrl?.(workflow.swarm_id ?? undefined)
+          : undefined;
+
+        if (args.background ?? isGemini()) {
+          const workbenchLine = publicWorkbenchUrl ? `\nWorkbench: ${publicWorkbenchUrl}` : "";
+          return okJson(
+            `Started background workflow '${description}' (workflow_id=${workflow.id}, swarm_id=${workflow.swarm_id ?? "none"}). Call poly_workflow(workflow_id="${workflow.id}") to wait/fetch results.${workbenchLine}`,
+            {
+              workflow_id: workflow.id,
+              swarm_id: workflow.swarm_id,
+              status: workflow.status,
+              background: true,
+              ...(publicWorkbenchUrl ? { workbench_url: publicWorkbenchUrl } : {}),
+            },
+          );
+        }
+
+        if (isGemini() || raw.wait_ms !== undefined) {
+          const waitMs = isGemini()
+            ? Math.min(raw.wait_ms ?? GEMINI_WORKFLOW_WAIT_MAX_MS, GEMINI_WORKFLOW_WAIT_MAX_MS)
+            : Math.min(raw.wait_ms!, MAX_WORKFLOW_WAIT_MS);
+          const record = (await engine.waitForWorkflow({ workflow_id: workflow.id, timeout_ms: waitMs })) ?? workflow;
+          return formatWorkflowResult(record);
+        }
+
+        const record = await done;
+        return formatWorkflowResult(record);
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
       }
-      const record = await workflowRunner.run(def);
-      if (record.status === "failed") {
-        return errJson(`Workflow ${record.id} failed: ${record.error}`);
-      }
-      return okJson(
-        `Workflow ${record.id} completed.\nResults: ${record.results_json ?? "{}"}`,
-        { workflow: record },
-      );
     },
   );
 
@@ -1991,6 +2145,46 @@ export function createPolySwarmMcpServer(
           decision: args.decision,
         });
         return okJson("ok", { approval: engine.approvals.toSummary(rec) });
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "poly_native",
+    {
+      title: "Coordinate host-native agents",
+      description: "For same-host research or drafts, reserve with the current swarm_id, conversation_id, stable request_id, name and verified native_available=true. Delegate once only if route=native and should_delegate=true. Report with the same request_id and stable event_id/agent_id. For authorized workbench replay include event.turn_id and event.message {kind,text,trigger_seq?}: task on started, follow_up/reply on progress, final on progress or termination. Only verbatim, user-visible task text and replies; never private context, secrets or tool payloads. Keep summaries separate. Gemini App: without host metadata also pass the verified parent conversation_id and absolute repo_root on every call; require a real child delegation tool and a distinct child ID, never substitute agy. WorkBuddy and Gemini App: a teammate message is progress + reply, NEVER task success. Wait for the same host task result. Only after confirmed success send a separate completed with event.status=host_completed, event.turn_id and no message; report failed/cancelled if interrupted. No result: do not claim success or redispatch. Check status and ack controls separately from execution. Acknowledging a recorded workbench message may include top-level turn_id only when the host confirms the association; do not report that prompt twice. Formal work stays external. Never replay unknown outcomes via CLI.",
+      inputSchema: NATIVE_REQUEST,
+      _meta: { ui: { visibility: ["model"] } },
+    },
+    async (args, extra) => {
+      try {
+        const receipt = nativeRequest(engine, args, { ...extractHostSessionHints(extra), clientName: detectedClientName() });
+        const text = "native" in receipt ? { native: {
+          totals: receipt.native.totals, observing: receipt.native.observing, capture_replies: receipt.native.capture_replies,
+          executions: receipt.native.executions.map(({ id, name, agent_id, state, controls }) =>
+            ({ id, name, agent_id, state, controls: controls.filter((c) => c.state === "requested") })),
+        } } : receipt;
+        return okJson(JSON.stringify(text), receipt);
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_native_action",
+    {
+      title: "App: Observe or request host-native actions",
+      description: "Opt this wave into host observation, separately allow Codex stop replies, or queue a stop/message request. No direct process control.",
+      inputSchema: NATIVE_ACTION,
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args, extra) => {
+      try {
+        return okJson("ok", nativeAction(engine, args, { ...extractHostSessionHints(extra), clientName: detectedClientName() }));
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
       }
@@ -2225,6 +2419,42 @@ export function createPolySwarmMcpServer(
     async (args) => {
       const data = engine.getTurnEvents(args.turn_id, args.after_event_id ?? 0);
       return okJson("ok", data as unknown as Record<string, unknown>);
+    },
+  );
+
+  server.registerTool(
+    "app_native_messages",
+    {
+      title: "App: Load Native Conversation",
+      description: "Read one page of user-visible messages for a single native child in this host and wave.",
+      inputSchema: NATIVE_EVENTS_REQUEST,
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args, extra) => {
+      try {
+        const page = nativeMessages(engine, args, { ...extractHostSessionHints(extra), clientName: detectedClientName() });
+        return okJson("ok", { ...page });
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_native_events",
+    {
+      title: "App: Load Native Execution History",
+      description: "Read a page of native event history for one execution in the selected wave. App-only and read-only.",
+      inputSchema: NATIVE_EVENTS_REQUEST,
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args, extra) => {
+      try {
+        const page = nativeEvents(engine, args, { ...extractHostSessionHints(extra), clientName: detectedClientName() });
+        return okJson("ok", page as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errJson(err instanceof Error ? err.message : String(err));
+      }
     },
   );
 

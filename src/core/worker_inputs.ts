@@ -13,9 +13,9 @@ const relativeFile = z.string().min(1).max(512).refine(p =>
   "Expected a workspace-relative file path");
 export const WORKER_INPUTS = z.strictObject({
   on_request: MATERIAL_GRANTS.optional().describe("Private read-only material grants for this seat, supplied only when requested. A local directory grant is limited to the specified commit; a source grant contains a preselected external excerpt."),
-  required_files: z.array(relativeFile).max(24).optional().describe("Files that must exist in the assigned checkout before launch."),
+  required_files: z.array(relativeFile).max(24).optional().describe("Required regular files in the assigned checkout, not symlinks. Declare every mandatory read here; paths in prose do not grant access."),
   requires: z.array(z.enum(["git_read", "git_commit", "workspace_shell", "workspace_write", "directory_list", "text_search"])).max(6).optional()
-    .describe("Operations the employee must personally perform; omit git_read when frozen excerpts suffice."),
+    .describe("Operations the employee must personally perform; omit git_read when frozen excerpts suffice. workspace_write requires a successful native file-edit event. For CLI-only changes require workspace_shell and separately verify the resulting state; shell success alone does not prove a write."),
   operation_scope: z.strictObject({
     text_search: z.strictObject({
       literal: z.string().min(1).max(200),
@@ -73,27 +73,42 @@ export function missingOperation(backend: string, readonly: boolean, inputs?: Wo
   }
   return null;
 }
+/** Stop before following even an intermediate symlink into another checkout. */
+export function requiredFileIssue(root: string, file: string): string | null {
+  if (!relativeFile.safeParse(file).success || /(?:^|\/)\.git(?:\/|$)/i.test(file)) return "invalid relative path";
+  let cursor = root;
+  try {
+    const parts = file.split("/");
+    for (const [i, part] of parts.entries()) {
+      cursor = path.join(cursor, part);
+      const entry = fs.lstatSync(cursor);
+      if (entry.isSymbolicLink()) return "symbolic link";
+      if (i === parts.length - 1 ? !entry.isFile() : !entry.isDirectory()) return "not a regular file path";
+    }
+    fs.accessSync(cursor, fs.constants.R_OK);
+    return null;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "file not found";
+    if (code === "EACCES" || code === "EPERM") return "access denied";
+    if (code === "ELOOP") return "symbolic link loop";
+    throw e;
+  }
+}
+
 export function checkRequiredFiles(repo: string, isolated: boolean, files: string[] = []) {
   if (!files.length) return;
   const root = fs.realpathSync(repo);
   for (const file of files) {
-    let found = false;
+    let issue: string | null;
     if (isolated) {
       // The worker receives a checkout of HEAD, not uncommitted source files.
       const entry = execFileSync("git", ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", file], { cwd: root, encoding: "utf8" });
-      found = /^100(?:644|755) blob /.test(entry);
+      issue = /^100(?:644|755) blob /.test(entry) ? null : "not a tracked regular file";
     } else {
-      try {
-        const abs = path.join(root, file);
-        if (fs.realpathSync(abs) === abs && fs.statSync(abs).isFile()) {
-          fs.accessSync(abs, fs.constants.R_OK);
-          found = true;
-        }
-      } catch (e) {
-        if (!["ENOENT", "EACCES", "ENOTDIR", "ELOOP"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
-      }
+      issue = requiredFileIssue(root, file);
     }
-    if (!found) throw new Error(`Required worker file unavailable in ${isolated ? "isolated HEAD" : "assigned workspace"}: ${file}. Correct the path or attach the authorized source excerpt before dispatch.`);
+    if (issue) throw new Error(`Required worker file unavailable in ${isolated ? "isolated HEAD" : "assigned workspace"}: ${file} (${issue}). Use a readable regular file without symlinks in the assigned checkout or attach the authorized source excerpt before dispatch.`);
   }
 }
 export function sourcePrompt(sources: NonNullable<WorkerInputs["sources"]>) {

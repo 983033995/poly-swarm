@@ -74,6 +74,9 @@ body {
   overflow-wrap: anywhere;
 }
 
+.native-panel { display:grid; gap:8px; margin:8px 0; padding:9px; border:1px solid var(--border); border-radius:11px; background:var(--card); }
+.native-panel-compact { overflow-wrap:anywhere; font-size:11px; }
+
 /* WorkBuddy reports a ceiling for inline cards; keep long teams scrollable within it. */
 :root[data-host="workbuddy"] .inline-shell {
   max-height: var(--workbuddy-inline-max-height, none);

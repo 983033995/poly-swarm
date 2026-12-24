@@ -19,7 +19,7 @@ rtk node scripts/task-timing-report.mjs --db /path/to/poly-swarm.db --json
 
 脚本按每个有派发边的 swarm 计算从首次协调者派发到已关闭 swarm 的最后一个 `done`、`review_pass` 或 `merged` 事件的墙钟时间；运行中的 swarm 即使某个 worker 已发 `[done]` 仍保持开放，已关闭但缺少末端事件时才使用 `swarms.updated_at`。turn 执行时间按数据库记录的 `duration_ms` 求和；同时报告 turn 时间窗并集和墙钟中未落在任何 turn 活动窗内的时间。审校执行时间是其中 verifier/reviewer turn 的求和，仍可能与作者执行重叠。
 
-有原始派单消息时，以消息时间为起点，派发边只用于确认发生过派发；边可能在首轮启动后才入账。缺原始消息的旧记录才回退到边的时间。
+有原始派单消息时，以消息时间为起点，派发边只用于确认发生过派发；边可能在首轮启动后才入账。无消息序号的工作流派发边若能按轮次 ID、团队和席位匹配，取该轮启动与边入账的较早时间，否则回退到边的时间。未关闭波次的观察截止点至少覆盖已记录的轮次活动，不据此推断任务完成。
 
 审校统计按证据分层：`worker_delivery_reviews` 中 `applied_to_state=1`、非 `backfill`、reviewer 独立角色、同一个已完成只读 turn、board verdict 与审查 SHA 相符的记录，才计入已应用的独立正式审校。没有应用账本但能从只读 verifier turn、审校员到作者的绑定关系和完整 SHA 复核的历史消息，会单独报告；它可以证明有独立审校活动，不能证明历史状态门禁已结算。其余 `review_pass` / `review_fail` 只算未核实标记，因此协调者手工审查不会冒充正式审校。
 

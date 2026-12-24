@@ -1,3 +1,4 @@
+import { initNativeTables } from "./native_store.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1337,6 +1338,7 @@ export class PolySwarmDB {
       CREATE INDEX IF NOT EXISTS idx_session_bindings_team ON session_bindings(team_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_session_bindings_repo ON session_bindings(repo_root, last_opened_at DESC);
     `);
+    initNativeTables(this.db);
     this.backfillLegacySwarmsToTeams();
   }
 
@@ -2153,16 +2155,21 @@ export class PolySwarmDB {
                SUM(CASE WHEN state <> 'killed' THEN 1 ELSE 0 END) AS active_worker_count,
                GROUP_CONCAT(DISTINCT backend ORDER BY backend) AS backends_csv
         FROM workers WHERE swarm_id IN (SELECT id FROM selected) GROUP BY swarm_id
+      ), native_seats AS (
+        SELECT swarm_id, COUNT(*) AS participants, SUM(state='running') AS running
+        FROM native_executions WHERE swarm_id IN (SELECT id FROM selected)
+          AND origin<>'main' AND agent_id IS NOT NULL AND agent_id NOT IN ('','__main__') GROUP BY swarm_id
       ), spend AS (
         SELECT swarm_id, SUM(cost_usd) AS known_cost_usd, COUNT(cost_usd) AS priced_turns,
                COUNT(*) - COUNT(cost_usd) AS unpriced_turns, SUM(total_tokens) AS total_tokens
         FROM usage_ledger WHERE swarm_id IN (SELECT id FROM selected) GROUP BY swarm_id
       )
-      SELECT id, COALESCE(worker_count, 0) AS worker_count,
-             COALESCE(active_worker_count, 0) AS active_worker_count, backends_csv,
+      SELECT id, COALESCE(worker_count, 0) + COALESCE(participants, 0) AS worker_count,
+             COALESCE(active_worker_count, 0) + COALESCE(running, 0) AS active_worker_count, backends_csv,
              COALESCE(known_cost_usd, 0) AS known_cost_usd, COALESCE(priced_turns, 0) AS priced_turns,
              COALESCE(unpriced_turns, 0) AS unpriced_turns, COALESCE(total_tokens, 0) AS total_tokens
-      FROM selected LEFT JOIN members ON members.swarm_id = id LEFT JOIN spend ON spend.swarm_id = id
+      FROM selected LEFT JOIN members ON members.swarm_id = id LEFT JOIN native_seats ON native_seats.swarm_id = id
+        LEFT JOIN spend ON spend.swarm_id = id
     `).all(...ids);
     return Object.fromEntries(
       normalizeRows<Omit<SwarmBriefSummary, "backends"> & { id: string; backends_csv: string | null }>(rows)

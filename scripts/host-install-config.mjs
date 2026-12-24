@@ -1,6 +1,18 @@
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 
+/** Keep the installer's own Node, but not Homebrew's disposable version directory. */
+export function persistentNodePath(execPath = process.execPath) {
+  const real = fs.realpathSync(execPath);
+  const brew = /^(.*)\/Cellar\/(node(?:@\d+)?)\/[^/]+\/bin\/node$/.exec(real);
+  if (brew) {
+    const [, prefix, formula] = brew;
+    const stable = formula === "node" ? `${prefix}/bin/node` : `${prefix}/opt/${formula}/bin/node`;
+    if (fs.existsSync(stable) && fs.realpathSync(stable) === real) return stable;
+  }
+  return execPath;
+}
+
 /** Preserve any existing valid config; only normalize defaults for a fresh install. */
 export function readHostBackendsConfig(target, initialize) {
   if (fs.existsSync(target)) {

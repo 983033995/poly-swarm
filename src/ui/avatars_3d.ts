@@ -4,9 +4,11 @@ import {
   type StudioClassicAvatarId,
 } from "../shared/avatars.js";
 import type { BackendId, StaffAvatarId, StaffRosterMember, WorkerRole, WorkerSummary } from "../shared/types.js";
+import { nativeHostLabel, type NativeExecution } from "../shared/native.js";
 import { BRAND_LOGO_URI } from "./assets_inline.generated.js";
 import { VENDOR_BUILDING_URIS } from "./assets_3d.generated.js";
 import { EAST_ASIAN_AVATAR_URIS } from "./avatars_east_asian.js";
+import { getLanguage } from "./i18n.js";
 import { esc } from "./markdown.js";
 import { duplicateWorkerDisplayNames, workerAvatarId, workerDisplayName, workerHeadingLabel, workerTitleWithSeat } from "./swarm_view_model.js";
 import coordinatorAvatarUri from "./assets/coordinator-avatar.webp";
@@ -322,22 +324,24 @@ function renderStatusBubble(state: WorkerSummary["state"], labelText: string): s
 
 export function renderMiniOfficeSvg(
   workers: Array<Pick<WorkerSummary, "name" | "backend" | "model" | "role" | "state" | "staff_id" | "display_name" | "staff_avatar"> & { needs_handoff?: number }>,
-  options: { empty?: boolean; compact?: boolean; animated?: boolean; statusTexts?: Record<string, string>; selectedName?: string | null; staffRoster?: readonly StaffRosterMember[] | null } = {},
+  options: { empty?: boolean; compact?: boolean; animated?: boolean; statusTexts?: Record<string, string>; selectedName?: string | null; selectedNativeId?: string | null; nativeExecutions?: readonly NativeExecution[]; staffRoster?: readonly StaffRosterMember[] | null } = {},
 ): string {
   const studio = registeredStudioAssets;
   const bgUri = studio?.bgUri || STUDIO_BG_FALLBACK_URI;
-  if (options.empty || workers.length === 0) {
+  // The studio has six desks. Keep both kinds visible; the list below holds every seat.
+  const nativeExecutions = (options.nativeExecutions ?? []).slice(0, 6 - Math.min(3, workers.length));
+  if (options.empty || (workers.length === 0 && nativeExecutions.length === 0)) {
     return `<div class="studio-stage is-empty" role="region" aria-label="Studio Workspace">
       <img class="studio-backdrop" src="${bgUri}" alt="Warm studio room" draggable="false" />
-      <div class="studio-empty-pill">尚无在岗成员 · 等待分配席位</div>
+      <div class="studio-empty-pill">${getLanguage() === "en" ? "No external or native seats in this session" : "当前会话没有外部或原生席位"}</div>
     </div>`;
   }
-  const people = workers.slice(0, 6);
-  const count = people.length;
+  const people = workers.slice(0, 6 - nativeExecutions.length);
+  const count = people.length + nativeExecutions.length;
   const usedChars = new Set<StudioClassicAvatarId>();
   const animated = options.animated !== false;
   const dups = duplicateWorkerDisplayNames(people, options.staffRoster);
-  const seats = people
+  const workerSeats = people
     .map((w, idx) => {
       const brand = color(w.backend);
       const disp = workerDisplayName(w, options.staffRoster);
@@ -369,15 +373,49 @@ export function renderMiniOfficeSvg(
       const stateLabel = options.statusTexts?.[w.name] ?? (w.state === "working" ? "执行中" : w.state === "error" ? "异常" : "待命");
       const activeCls = options.selectedName === w.name ? " is-selected" : "";
       const animCls = animated ? " is-animated" : "";
-      return `<button type="button" class="studio-seat is-${esc(w.state)}${activeCls}${animCls}" style="--brand:${brand};--seat-idx:${idx}" data-action="studio-peek-worker" data-worker="${esc(w.name)}" title="${esc(seatTitle)} · ${esc(w.backend)}">
+      return `<button type="button" class="studio-seat is-${esc(w.state)}${activeCls}${animCls}" style="--brand:${brand};--seat-idx:${idx}" data-seat-source="external" data-action="studio-peek-worker" data-worker="${esc(w.name)}" title="${esc(seatTitle)} · ${esc(w.backend)}">
         ${renderStatusBubble(w.state, stateLabel)}
         <span class="studio-desk-wrap"><img class="studio-desk-gif" src="${gifOrStaticUri}" alt="${esc(seatLabel)}" draggable="false" /></span>
         <span class="studio-seat-name"><em></em><span>${esc(seatLabel)}</span></span>
       </button>`;
     })
     .join("");
-  return `<div class="studio-stage count-${count}" role="group" aria-label="Studio Office">
+  const nativeSeats = nativeExecutions.map((execution, nativeIdx) => {
+    const backend = execution.host === "antigravity" || execution.host === "gemini-app" ? "agy" : execution.host;
+    const host = nativeHostLabel(execution.host);
+    const name = execution.name.trim() || execution.agent_id || (getLanguage() === "en" ? "Unnamed native seat" : "未命名原生子席");
+    const status = execution.state === "running" ? "working"
+      : execution.state === "reserved" ? "waiting"
+        : execution.state === "failed" || execution.state === "disconnected" ? "error" : "stopped";
+    const statusText = getLanguage() === "en"
+      ? ({ reserved: "Registered", running: "Running", stopped: "Stopped", completed: "Completed", cancelled: "Cancelled", failed: "Failed", disconnected: "Disconnected", unconfirmed: "Outcome unverified" } as const)[execution.state]
+      : ({ reserved: "已登记", running: "执行中", stopped: "已停止", completed: "已完成", cancelled: "已取消", failed: "失败", disconnected: "连接中断", unconfirmed: "结果未核实" } as const)[execution.state];
+    const origin = execution.origin === "delegated"
+      ? (getLanguage() === "en" ? "Poly Swarm delegated" : "Poly Swarm 委派")
+      : (getLanguage() === "en" ? "Host observed" : "宿主发现");
+    const source = execution.source === "host_hook" ? "Hook" : (getLanguage() === "en" ? "Host report" : "主 Agent 自报");
+    const charId = pickStudioCharId({ backend, model: execution.actual_model ?? execution.requested_model, name });
+    const uniqueCharId = usedChars.has(charId) && usedChars.size < STUDIO_CHAR_IDS.length
+      ? STUDIO_CHAR_IDS.find((candidate) => !usedChars.has(candidate)) ?? charId
+      : charId;
+    usedChars.add(uniqueCharId);
+    const deskUri = animated
+      ? (studio?.deskGifs[uniqueCharId] ?? studio?.deskStaticUris[uniqueCharId])
+      : (studio?.deskStaticUris[uniqueCharId] ?? studio?.deskGifs[uniqueCharId]);
+    const imageUri = deskUri ?? employeeAvatarDataUri({ backend, model: execution.actual_model ?? execution.requested_model, name });
+    const activeCls = options.selectedNativeId === execution.id ? " is-selected" : "";
+    const animCls = animated ? " is-animated" : "";
+    const idx = people.length + nativeIdx;
+    return `<button type="button" class="studio-seat native-studio-seat is-${status}${activeCls}${animCls}" style="--brand:${color(backend)};--seat-idx:${idx}" data-seat-source="native" data-seat-id="native:${esc(execution.id)}" data-action="open-native-detail" data-native-id="${esc(execution.id)}" title="${esc(name)} · ${esc(host)} · ${esc(source)} · ${esc(origin)} · ${esc(statusText)}">
+      ${execution.state === "unconfirmed" || execution.state === "cancelled" || execution.state === "stopped" || execution.state === "reserved"
+        ? `<span class="studio-bubble is-neutral" aria-label="${esc(statusText)}">${execution.state === "reserved" ? "…" : execution.state === "cancelled" ? "×" : "■"}</span>`
+        : renderStatusBubble(status, statusText)}
+<span class="studio-desk-wrap"><img class="studio-desk-gif" src="${imageUri}" alt="${esc(name)}" draggable="false" /></span>
+<span class="studio-seat-name"><em></em><span>${getLanguage() === "en" ? "Native" : "原生"} · ${esc(name)} · ${esc(host)}</span></span>
+</button>`;
+  }).join("");
+  return `<div class="studio-stage count-${Math.min(count, 6)}" role="group" aria-label="Studio Office">
     <img class="studio-backdrop" src="${bgUri}" alt="" aria-hidden="true" draggable="false" />
-    <div class="studio-seats">${seats}</div>
+    <div class="studio-seats">${workerSeats}${nativeSeats}</div>
   </div>`;
 }

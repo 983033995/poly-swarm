@@ -41,7 +41,9 @@ export class GrokAdapter extends BaseCliAdapter {
   buildCommand(input: AdapterRunInput): { args: string[] } {
     const args: string[] = [
       "-p",
-      input.prompt,
+      input.mode === "readonly"
+        ? "Headless read-only: no approval channel. Skip optional memory lookups, including agent-memory__memory_context, even if workspace guidance suggests them. If required evidence needs approval, report [blocked] and identify the gap; do not bypass a denial.\n\n" + input.prompt
+        : input.prompt,
       "--output-format",
       "streaming-json",
       "--cwd",

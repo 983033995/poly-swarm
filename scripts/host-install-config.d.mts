@@ -1,3 +1,4 @@
+export declare function persistentNodePath(execPath?: string): string;
 export declare function readHostBackendsConfig(
   target: string,
   initialize: (current: Record<string, unknown>) => Record<string, unknown>,

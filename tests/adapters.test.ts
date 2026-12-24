@@ -243,6 +243,53 @@ process.stdout.write(JSON.stringify({event:"result",result:{status:"success",res
     assert.equal(adapter.buildCommand({ ...input, mode: "write" }).args[1], input.prompt);
   });
 
+  it("removes out-of-workspace AGY read hints even for missing leaves, without changing the assignment or patch", () => {
+    const cwd = makeTempDir("poly-agy-path-filter-");
+    const outside = makeTempDir("poly-agy-not-assigned-");
+    fs.mkdirSync(path.join(cwd, "src"));
+    fs.writeFileSync(path.join(cwd, "src", "local.md"), "fixture");
+    fs.symlinkSync("src", path.join(cwd, "alias"));
+    fs.symlinkSync(outside, path.join(cwd, "production"));
+    fs.symlinkSync("../production", path.join(cwd, "src", "linked"));
+    fs.symlinkSync(path.join(outside, "absent"), path.join(cwd, "bad link"));
+    fs.symlinkSync(path.join(outside, "file.md"), path.join(cwd, "linked.md"));
+    const adapter = new AgyAdapter();
+    const events: NormalizedEvent[] = [];
+    const prompt = [
+      "优先看 production/project/qa/ 下的截图，若不可读仅按摘要。",
+      `其次看 ${cwd}/production/project/video.md、${outside}/other.md 和 \`bad link/中文 资料.md\`。`,
+      "Look at ./src/linked/subdir/file.txt, .git/HEAD, linked.md, ../sibling/source.ts and production/../out.md.",
+      "Keep alias/local.md, src/not-yet.ts, https://example.org/production/project and GET /api/workers.",
+    ].join("\n");
+    const base = { prompt, cwd, mode: "readonly" as const, timeoutMs: 1000, hookMetricsDir: cwd,
+      onEvent: (event: NormalizedEvent) => events.push(event) };
+    const filtered = adapter.buildCommand(base).args[1]!;
+    assert.doesNotMatch(filtered.replace("https://example.org/production/project", ""), /production\/|bad link|linked\.md|src\/linked|\.git\/HEAD|sibling\/source|other\.md/);
+    assert.match(filtered, /若不可读仅按摘要/);
+    assert.match(filtered, /Keep alias\/local.md, src\/not-yet.ts, https:\/\/example.org\/production\/project and GET \/api\/workers\./);
+    assert.ok(!filtered.includes(outside));
+    assert.ok(events.some(ev => ev.kind === "system" && /工作区/.test(ev.content)));
+    assert.ok(!JSON.stringify(events).includes(outside));
+    assert.equal(adapter.buildCommand({ ...base, mode: "write" }).args[1], prompt);
+    const patch = "diff --git a/info b/info\n+production/project/qa/";
+    assert.ok(adapter.buildCommand({ ...base, prompt: patch, formalReview: true }).args[1]!.endsWith(patch));
+    const live = '历史：请看production/private.log，或 "请读 production/a.txt"。';
+    const withPatch = adapter.buildCommand({ ...base, prompt: live + "\n" + patch, formalReview: true,
+      workspaceBrief: { start: 0, end: live.length } }).args[1]!;
+    assert.doesNotMatch(withPatch, /private\.log|production\/a\.txt/);
+    assert.ok(withPatch.endsWith(patch));
+    const nonFiles = '替代/改良的方案，API /api/workers 和 /health，GET /v1/job.json，2 / 3；新建 src/planned.ts。';
+    const optional = `参考 file://${outside}/extra%20file.md 和 production/note.txt，${nonFiles}`;
+    const screened = adapter.buildCommand({ ...base, prompt: optional }).args[1]!;
+    assert.doesNotMatch(screened, /extra%20file|production\/note/);
+    assert.ok(screened.endsWith(nonFiles));
+    const children = adapter.buildCommand({ ...base, prompt: '请参考 production 下 first.jpg、v02/summary.md 和 src/local.md。另看 src/planned.ts。' }).args[1]!;
+    assert.doesNotMatch(children, /production|first\.jpg|v02\/summary\.md/);
+    assert.ok(children.endsWith('和 src/local.md。另看 src/planned.ts。'));
+    assert.doesNotMatch(adapter.buildCommand({ ...base, prompt: 'file:///tmp/%zz.md' }).args[1]!, /%zz/);
+    assert.doesNotMatch(adapter.buildCommand({ ...base, prompt: '见 file://localhost/tmp/test-file.md' }).args[1]!, /test-file/);
+  });
+
   it("bounds AGY read-only misses while allowing successful reads and relocation", async () => {
     const dir = makeTempDir("poly-agy-read-guard-");
     const fake = path.join(dir, "agy-fixture");
@@ -290,6 +337,13 @@ assert.match(instructions, /list_dir, grep_search and read_file/);
 assert.match(instructions, /Do not use run_command/);
 assert.match(instructions, /do not retry via another tool/);
 if (prompt === "resume-recover") assert.equal(args[args.indexOf("--conversation") + 1], "previous-session");
+if (prompt === "read-progress" || prompt === "read-complete") {
+  step({ step_type: "tool", state: "error",
+    tool_info: { error: { message: "permission check failed for grep_search: user denied permission" } } });
+  step({ step_type: "agent_response", text_delta: "Looking at the supplied summary." });
+  if (prompt === "read-complete") send({ event: "result", result: { status: "SUCCESS", response: "[done] From summary only." } });
+  process.exit(0);
+}
 if (prompt === "readonly-file") {
   step({ step_type: "tool", tool_name: "read_file", state: "error",
     tool_info: { error: { message: "permission check failed for read_file: user denied permission" } } });
@@ -330,6 +384,12 @@ if (prompt === "recover" || prompt === "resume-recover") {
     assert.equal(fileDenied.errorKind, "permission_denied");
     assert.match(fileDenied.errorMessage ?? "", /required for read_file/);
     assert.match(fileDenied.errorMessage ?? "", /permitted workspace inputs/);
+    assert.equal(fileDenied.deniedWorkspaceRead, true);
+    const progress = await run("read-progress");
+    assert.equal(progress.errorKind, "permission_denied");
+    assert.equal(progress.deniedWorkspaceRead, true);
+    assert.equal(progress.finalReply, null);
+    assert.equal((await run("read-complete")).finalReply, "[done] From summary only.");
     const recovered = await run("recover");
     assert.equal(recovered.ok, true);
     assert.equal(recovered.outputText, "[done] Verified using read_file.");
@@ -422,9 +482,15 @@ if (prompt === "recover" || prompt === "resume-recover") {
     assert.ok(grokReviewArgs.includes("dontAsk") && grokReviewArgs.includes("read-only"));
     assert.ok(!grokReviewArgs.includes("--allow") && !grokReviewArgs.includes("bypassPermissions"));
     assert.ok(!grokArgs.includes("--no-memory"));
+    for (const args of [grokFreshArgs, grokArgs, grokReviewArgs]) {
+      const prompt = args[args.indexOf("-p") + 1]!;
+      assert.match(prompt, /^Headless read-only:.*agent-memory__memory_context.*\[blocked\]/);
+      assert.ok(prompt.endsWith(baseInput.prompt));
+    }
 
     const grokWriteArgs = new GrokAdapter().buildCommand({ ...baseInput, mode: "write" }).args;
     assert.ok(grokWriteArgs.includes("--permission-mode") && grokWriteArgs.includes("bypassPermissions"));
+    assert.equal(grokWriteArgs[grokWriteArgs.indexOf("-p") + 1], baseInput.prompt);
     assert.ok(!grokWriteArgs.includes("dontAsk"));
     assert.ok(!grokWriteArgs.includes("--sandbox"));
 

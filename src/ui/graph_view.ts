@@ -4,6 +4,9 @@ import type {
   DispatchGraphNode,
   GraphEdgeKind,
 } from "../shared/types.js";
+import { NATIVE_EDGE_ID_PREFIX } from "../shared/native_graph.js";
+import { nativeStateLabel } from "./native_view.js";
+import { nativeHostLabel, requiresHostConfirmation, type NativeState } from "../shared/native.js";
 import { getLanguage } from "./i18n.js";
 import { esc } from "./markdown.js";
 import { graphEdgeKindLabel, policyLayerShortLabel } from "./swarm_view_model.js";
@@ -156,11 +159,31 @@ export function projectDispatchReplay(graph: DispatchGraph, count: number): Disp
   const reviewByTarget = new Map<string, "pending" | "pass" | "fail">();
   const reviewByVerifier = new Map<string, "pending" | "pass" | "fail">();
   const mergedWorkers = new Set<string>();
+  const nativeStateByNode = new Map<string, NativeState>();
   let hasSuccessfulMerge = false;
 
   for (const event of shown) {
     seen.add(event.from_node);
     seen.add(event.to_node);
+    if (event.native_kind) {
+      // Native execution emits many observations for one reserved seat. Replay
+      // lights its single delegation edge without turning observations into edges.
+      const key = graphEventKey(event.from_node, event.to_node, "dispatch");
+      byRoute.set(key, { last: event, count: 1 });
+      const prior = nativeStateByNode.get(event.to_node);
+      const correction = Boolean(event.native_host && requiresHostConfirmation(event.native_host)) && prior === "completed" &&
+        (event.native_kind === "failed" || event.native_kind === "cancelled");
+      if (!correction && prior && ["completed", "cancelled", "failed"].includes(prior)) continue;
+      if ((prior === "stopped" || prior === "disconnected") && !["completed", "cancelled", "failed", "stopped"].includes(event.native_kind)) continue;
+      nativeStateByNode.set(event.to_node, event.native_host && requiresHostConfirmation(event.native_host) && event.native_kind === "progress" && event.native_status === "awaiting_host" ? "unconfirmed"
+        : event.native_kind === "completed" ? "completed"
+        : event.native_kind === "failed" ? "failed"
+          : event.native_kind === "stopped" ? "stopped"
+            : event.native_kind === "cancelled" ? "cancelled"
+              : event.native_kind === "disconnected" ? "disconnected"
+                : "running");
+      continue;
+    }
     const key = graphEventKey(event.from_node, event.to_node, event.kind);
     byRoute.set(key, { last: event, count: (byRoute.get(key)?.count ?? 0) + 1 });
 
@@ -202,6 +225,21 @@ export function projectDispatchReplay(graph: DispatchGraph, count: number): Disp
         };
       }
       const reached = seen.has(node.id);
+      if (node.kind === "native") {
+        const nativeState = reached ? nativeStateByNode.get(node.id) : undefined;
+        return {
+          ...node,
+          state: !reached ? "planned"
+            : nativeState === "completed" ? "completed"
+              : nativeState === "failed" ? "failed"
+                : nativeState === "stopped" || nativeState === "cancelled" || nativeState === "disconnected" || nativeState === "unconfirmed" ? "stopped"
+                  : "running",
+          native_state: nativeState,
+          turns: undefined,
+          total_tokens: undefined,
+          cost_usd: undefined,
+        };
+      }
       const reviewStatus = !reached
         ? null
         : node.role === "verifier"
@@ -339,6 +377,9 @@ function nodeStatusColor(state: DispatchGraphNode["state"]): string {
 function deriveLaneTitle(layer: number, group: DispatchGraphNode[]): { titleZh: string; titleEn: string } {
   if (layer === 0 || group.some((n) => n.kind === "coordinator" || n.kind === "user")) {
     return { titleZh: "调度核心", titleEn: "ORCHESTRATE" };
+  }
+  if (group.length && group.every((n) => n.kind === "native")) {
+    return { titleZh: "原生子 Agent", titleEn: "NATIVE AGENTS" };
   }
   if (layer === 1) {
     return { titleZh: "架构调研", titleEn: "ARCHITECT" };
@@ -779,6 +820,9 @@ export function layoutDispatchGraph(
 
 function edgeTextBadge(edge: DispatchGraphEdge): string {
   const en = getLanguage() === "en";
+  if (edge.id.startsWith(NATIVE_EDGE_ID_PREFIX)) {
+    return en ? "Native agent" : "原生 Agent";
+  }
   const kindLabel = edge.kind === "merge" && edge.meta?.ok === false
     ? en ? "merge blocked" : "合并受阻"
     : en ? edge.kind.replaceAll("_", " ") : graphEdgeKindLabel(edge.kind);
@@ -1061,7 +1105,7 @@ export function renderDispatchGraphSvg(
       }
 
       const nodeLabel = n.label;
-      const badgeText = n.is_planned_only
+      const badgeText = n.native_state ? nativeStateLabel(n.native_state) : n.is_planned_only
         ? en ? "Plan" : "规划"
         : n.state === "planned"
           ? en ? "Waiting" : "未到达"
@@ -1171,6 +1215,7 @@ export function renderDispatchGraphSvg(
         ? en ? "awaiting event" : "等待触发"
         : liveActivity
           ? `⚡ ${liveActivity}`
+          : n.native_host ? (en ? `Native · ${nativeHostLabel(n.native_host)}` : `原生 · ${nativeHostLabel(n.native_host)}`)
           : (n.turns ?? 0) > 0
             ? en ? `${n.turns} turns` : `${n.turns} 轮`
             : n.workspace_mode || (n.is_planned_only ? (en ? "planned" : "待派发") : "");

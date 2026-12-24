@@ -26,8 +26,8 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-async function initTempRepo(): Promise<string> {
-  const dir = makeTempDir("poly-eng-repo-");
+async function initTempRepo(prefix = "poly-eng-repo-"): Promise<string> {
+  const dir = makeTempDir(prefix);
   await runGit(dir, ["init", "-b", "main"]);
   await runGit(dir, ["config", "user.name", "Poly Test"]);
   await runGit(dir, ["config", "user.email", "poly@example.com"]);
@@ -275,6 +275,29 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture re
       await assert.rejects(() => engine.addWorker({
         swarm_id: swarm.id, name: "explicit", staff_id: "staff-stale", identity: missing, brief: "Invalid identity fixture.",
       }), /Unknown dispatch identity/);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("does not impose a Git verdict on an unbound verifier assessing supplied scenarios", async () => {
+    const repo = await initTempRepo();
+    const db = new PolySwarmDB(makeTempDir("poly-advisory-"));
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig("/nonexistent-path") });
+    try {
+      const swarm = await engine.createSwarm({ title: "Scenario analysis", repo_root: repo });
+      const { worker, brief_message } = await engine.addWorker({
+        swarm_id: swarm.id, name: "observer", backend: "mock", role: "verifier", workspace_mode: "inherit",
+        brief: "Assess temporal sampling from the supplied examples only. Do not open files.",
+      });
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, worker.name)?.status === "completed");
+      const { prompt } = (engine as unknown as { buildWorkerPrompt(s: typeof swarm, w: typeof worker, t: typeof brief_message): {prompt: string} })
+        .buildWorkerPrompt(swarm, worker, brief_message);
+      assert.match(prompt, /STRICT READONLY VERIFIER RULE/);
+      assert.match(prompt, /no Git commit is required.*\[done\]/);
+      assert.match(prompt, /formal verdict is requested without a bound target.*\[blocked\]/);
+      assert.doesNotMatch(prompt, /FIRST-ROUND REVIEW|Bind your review to the single/);
     } finally {
       engine.shutdown();
       db.close();
@@ -3937,6 +3960,284 @@ console.log(JSON.stringify({ type: "result", session_id: "qd-eng-1", result: "@c
       engine.shutdown();
       const active = (engine as unknown as { activeTurnPromises: Map<string, Promise<unknown>> }).activeTurnPromises;
       await Promise.allSettled([...active.values()]);
+      db.close();
+    }
+  });
+
+  it("WorkflowRunner.start keeps explicit empty subdirectory cwd while still enforcing root project policy and waitForWorkflow wakeup", async () => {
+    const repo = await initTempRepo();
+    const subDir = path.join(repo, "videos", "demo");
+    fs.mkdirSync(subDir, { recursive: true });
+    const dataDir = makeTempDir("poly-wf-subdir-");
+    const db = new PolySwarmDB(dataDir);
+    const registry = new AdapterRegistry();
+    const originalMock = registry.get("mock");
+    const seenCwds: string[] = [];
+    const originalGet = registry.get.bind(registry);
+    registry.get = ((backend: BackendId): WorkerAdapter => {
+      const adapter = originalGet(backend);
+      if (backend !== "mock") return adapter;
+      return {
+        ...originalMock,
+        async runTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+          seenCwds.push(input.cwd);
+          return originalMock.runTurn(input);
+        },
+      };
+    }) as AdapterRegistry["get"];
+    const engine = new PolySwarmEngine({
+      db,
+      registry,
+      config: loadPolySwarmConfig(path.join(dataDir, "backends.json")),
+    });
+
+    try {
+      await engine.updateDispatchPolicy({
+        scope: "project",
+        repo_root: repo,
+        patch: { backends: { qoder: { enabled: false } } },
+      });
+
+      const runner = new WorkflowRunner(engine);
+      const { workflow, done } = await runner.start({
+        description: "Subdir and wakeup",
+        repo_root: subDir,
+        phases: [
+          {
+            name: "p1",
+            mode: "pipeline",
+            steps: [{ id: "s1", backend: "mock", prompt: '[MOCK:{"sleepMs":150,"text":"async-ok"}]' }],
+          },
+        ],
+      });
+      assert.equal(workflow.status, "running");
+
+      const waited = await engine.waitForWorkflow({ workflow_id: workflow.id, timeout_ms: 5000 });
+      const settled = await done;
+      assert.equal(waited?.status, "completed");
+      assert.equal(settled.status, "completed");
+      assert.equal(JSON.parse(waited?.results_json || "{}").s1, "async-ok");
+      assert.equal(seenCwds.length, 1);
+      assert.equal(fs.realpathSync(seenCwds[0]!), fs.realpathSync(subDir));
+      const createdSwarm = db.getSwarm(workflow.swarm_id!);
+      assert.equal(createdSwarm?.status, "done");
+      assert.equal(fs.realpathSync(createdSwarm!.repo_root), fs.realpathSync(repo));
+
+      const policyBlocked = await runner.run({
+        description: "Root policy still enforced in subdir",
+        repo_root: subDir,
+        phases: [
+          {
+            name: "p1",
+            mode: "pipeline",
+            steps: [{ id: "s1", backend: "qoder", prompt: "hello" }],
+          },
+        ],
+      });
+      assert.equal(policyBlocked.status, "failed");
+      assert.match(policyBlocked.error ?? "", /disabled in Poly Swarm policy \(project\)/);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  const createAgyFixture = (dataDir: string) => {
+    const capture = path.join(dataDir, "agy-prompts.jsonl");
+    const fake = path.join(dataDir, "fake-agy.mjs");
+    fs.writeFileSync(fake, `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const prompt = args[args.indexOf("-p") + 1] ?? "";
+if (args[args.indexOf("--mode") + 1] !== "plan" || args.includes("--dangerously-skip-permissions")) {
+  throw new Error("AGY readonly permission boundary was widened");
+}
+fs.appendFileSync(process.env.POLY_TEST_AGY_CAPTURE, JSON.stringify({ prompt, conversation: args[args.indexOf("--conversation") + 1] ?? null }) + "\\n");
+if (prompt.includes("TEST_DENY_READ")) {
+  process.stdout.write(JSON.stringify({ event: "init", init: { conversation_id: "fixture-denied-session" } }) + "\\n");
+  process.stdout.write(JSON.stringify({ event: "step_update", step_update: {
+    step_type: "tool", tool_name: "read_file", state: "error",
+    tool_info: { error: { message: "permission check failed for read_file: user denied permission" } },
+  } }) + "\\n");
+  process.stderr.write('jetski: no output produced — a tool required the "read_file" permission that headless mode cannot prompt for, so it was auto-denied.\\n');
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ event: "result", result: {
+  status: "SUCCESS", conversation_id: "fixture-agy-session", response: "[done] fixture verified",
+} }) + "\\n");
+`, { mode: 0o700 });
+    const db = new PolySwarmDB(dataDir);
+    const config = loadPolySwarmConfig(path.join(dataDir, "backends.json"));
+    config.backends.agy = { command: fake, enabled: true, env: { POLY_TEST_AGY_CAPTURE: capture } };
+    return { db, engine: new PolySwarmEngine({ db, config }), capture };
+  };
+
+  it("filters AGY read paths outside the assigned workspace on first and follow-up briefs", async () => {
+    const repo = await initTempRepo("poly agy-repo-");
+    const external = makeTempDir("poly-agy-path-outside-");
+    const dataDir = makeTempDir("poly-agy-path-data-");
+    fs.mkdirSync(path.join(external, "project", "qa", "v03", "rea", "survey", "detail"), { recursive: true });
+    fs.mkdirSync(path.join(external, "project", "qa", "v02", "rea", "video"), { recursive: true });
+    fs.writeFileSync(path.join(external, "project", "qa", "v03", "rea", "survey", "detail", "kf_01.jpg"), "fixture image");
+    fs.writeFileSync(path.join(external, "project", "qa", "v03", "rea", "survey", "detail", "impact_2.jpg"), "fixture impact");
+    fs.writeFileSync(path.join(external, "project", "qa", "v02", "rea", "video", "rhythm.md"), "fixture summary");
+    fs.symlinkSync(external, path.join(repo, "production"), "dir");
+    const { db, engine, capture } = createAgyFixture(dataDir);
+    const outsideReadPath = path.join(external, "project", "qa", "v02", "rea", "video", "rhythm.md");
+    const initialBrief = [
+      "优先看 production/project/qa/v03/rea/ 下 survey/detail/kf_01.jpg、impact_2.jpg 及 v02/rea/video/rhythm.md。",
+      `该材料也可见于 ${outsideReadPath}。另独立核对工作区内 app.ts。若挂载不可读，依据以下已核验摘要：SAFE_SUMMARY 初始证据完整。`,
+    ].join(" ");
+    try {
+      const swarm = await engine.createSwarm({ title: "AGY path boundary regression", repo_root: repo });
+      await engine.addWorker({ swarm_id: swarm.id, name: "agy-path-reader", backend: "agy", role: "researcher",
+        workspace_mode: "inherit", brief: initialBrief, auto_fallback: false });
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "agy-path-reader")?.status === "completed");
+      const firstPrompt = JSON.parse(fs.readFileSync(capture, "utf8").trim().split("\n")[0]!) as { prompt: string };
+      assert.ok(firstPrompt.prompt.includes(repo), "a space in the actual workspace path must not hide the workspace");
+      assert.doesNotMatch(firstPrompt.prompt, /production\/project/);
+      assert.equal(firstPrompt.prompt.includes(outsideReadPath), false);
+      assert.equal(firstPrompt.prompt.includes("kf_01.jpg"), false);
+      assert.equal(firstPrompt.prompt.includes("impact_2.jpg"), false);
+      assert.equal(firstPrompt.prompt.includes("rhythm.md"), false);
+      assert.match(firstPrompt.prompt, /app\.ts/);
+      assert.match(firstPrompt.prompt, /SAFE_SUMMARY/);
+      assert.equal(db.readBoardTail(swarm.id, 20).some((message) =>
+        message.text.includes("production/project/qa/v03/rea") && message.text.includes("impact_2.jpg") && message.text.includes("SAFE_SUMMARY")), true,
+        "the original assignment stays intact in the board history");
+
+      const followupBrief = "@agy-path-reader 再复查 production/project/qa/v03/rea/survey/detail/kf_01.jpg；若不能读取，保留 SAFE_FOLLOWUP_SUMMARY。";
+      await engine.postMessage({ swarm_id: swarm.id, sender: "coordinator", tag: "brief", text: followupBrief });
+      await waitForCondition(() => db.listWorkerTurns(swarm.id, "agy-path-reader").length === 2 &&
+        db.getLatestWorkerTurn(swarm.id, "agy-path-reader")?.status === "completed");
+      const prompts = fs.readFileSync(capture, "utf8").trim().split("\n")
+        .map((line) => JSON.parse(line) as { prompt: string; conversation: string | null });
+      assert.equal(prompts.length, 2);
+      assert.doesNotMatch(prompts[1]!.prompt, /production\/project/);
+      assert.match(prompts[1]!.prompt, /SAFE_FOLLOWUP_SUMMARY/);
+      assert.equal(prompts[1]!.conversation, "fixture-agy-session");
+      assert.equal(db.readBoardTail(swarm.id, 20).some((message) => message.text === followupBrief), true,
+        "the coordinator's unredacted follow-up remains available for audit");
+
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("does not automatically replay an AGY read_file denial that includes a conversation ID", async () => {
+    const repo = await initTempRepo();
+    const dataDir = makeTempDir("poly-agy-denied-read-");
+    const { db, engine, capture } = createAgyFixture(dataDir);
+    try {
+      const swarm = await engine.createSwarm({ title: "AGY denied read regression", repo_root: repo });
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "agy-denied-reader", backend: "agy", role: "researcher",
+        workspace_mode: "inherit", brief: "Read assigned app.ts. TEST_DENY_READ", auto_fallback: false,
+      });
+      await waitForCondition(() => db.getWorker(swarm.id, "agy-denied-reader")?.state === "error");
+      const deniedTurns = db.listWorkerTurns(swarm.id, "agy-denied-reader");
+      assert.equal(deniedTurns.length, 1, "a denied AGY read is not automatically replayed");
+      assert.equal(deniedTurns[0]!.error_kind, "permission_denied");
+      assert.equal(deniedTurns[0]!.session_id_returned, "fixture-denied-session");
+      assert.equal(db.readBoardTail(swarm.id, 30).some((message) => message.text.includes("[recover] @agy-denied-reader")), false,
+        "a denial carrying an AGY conversation ID does not cause same-session recovery");
+      assert.equal(fs.readFileSync(capture, "utf8").trim().split("\n").length, 1);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("blocks a required file that becomes an outside symlink before the next AGY brief", async () => {
+    const repo = await initTempRepo();
+    const external = makeTempDir("poly-agy-required-outside-");
+    const dataDir = makeTempDir("poly-agy-required-data-");
+    fs.mkdirSync(path.join(external, "project", "qa"), { recursive: true });
+    fs.writeFileSync(path.join(external, "project", "qa", "summary.md"), "external required material");
+    fs.symlinkSync(external, path.join(repo, "production"), "dir");
+    const requiredPath = path.join(repo, "required.md");
+    const outsideRequiredPath = path.join(external, "required.md");
+    fs.writeFileSync(requiredPath, "assigned evidence");
+    fs.writeFileSync(outsideRequiredPath, "external evidence");
+    const { db, engine, capture } = createAgyFixture(dataDir);
+    try {
+      const swarm = await engine.createSwarm({ title: "AGY required-file recheck", repo_root: repo });
+      await assert.rejects(engine.addWorker({
+        swarm_id: swarm.id, name: "agy-external-required", backend: "agy", role: "researcher",
+        workspace_mode: "inherit", brief: "Read the required production summary.",
+        inputs: { required_files: ["production/project/qa/summary.md"] }, auto_fallback: false,
+      }), /Required worker file unavailable.*symbolic link/);
+      assert.equal(fs.existsSync(capture), false, "an external required_files input is rejected before an AGY call");
+
+      await engine.addWorker({
+        swarm_id: swarm.id, name: "agy-required-reader", backend: "agy", role: "researcher",
+        workspace_mode: "inherit", brief: "Read required.md and report the result.",
+        inputs: { required_files: ["required.md"] }, auto_fallback: false,
+      });
+      await waitForCondition(() => db.getLatestWorkerTurn(swarm.id, "agy-required-reader")?.status === "completed");
+      fs.unlinkSync(requiredPath);
+      fs.symlinkSync(outsideRequiredPath, requiredPath);
+
+      await engine.postMessage({
+        swarm_id: swarm.id, sender: "coordinator", tag: "brief",
+        text: "@agy-required-reader re-read required.md and confirm the evidence.",
+      });
+      await waitForCondition(() => db.listWorkerTurns(swarm.id, "agy-required-reader").length === 2 &&
+        db.getLatestWorkerTurn(swarm.id, "agy-required-reader")?.status === "failed");
+      const turns = db.listWorkerTurns(swarm.id, "agy-required-reader");
+      assert.equal(turns.length, 2);
+      assert.equal(turns[1]!.status, "completed");
+      assert.equal(turns[0]!.error_kind, "evidence_missing");
+      assert.match(turns[0]!.error_message ?? "", /第 1 项.*symbolic link/);
+      assert.doesNotMatch(turns[0]!.error_message ?? "", /required\.md/);
+      assert.equal(turns[0]!.error_message?.includes(outsideRequiredPath), false,
+        "the blocked result does not disclose the resolved destination");
+      assert.equal(fs.readFileSync(capture, "utf8").trim().split("\n").length, 1,
+        "the second brief is blocked before AGY starts");
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("screens AGY workflow prompt paths while preserving coordinator-supplied source text", async () => {
+    const repo = await initTempRepo();
+    const external = makeTempDir("poly-agy-workflow-outside-");
+    const dataDir = makeTempDir("poly-agy-workflow-data-");
+    fs.mkdirSync(path.join(external, "project", "qa"), { recursive: true });
+    const outsideReadPath = path.join(external, "project", "qa", "summary.md");
+    fs.writeFileSync(outsideReadPath, "fixture source");
+    fs.symlinkSync(external, path.join(repo, "production"), "dir");
+    const sourceText = `Coordinator excerpt literally names ${outsideReadPath}; keep SOURCE_PATH_LITERAL as evidence.`;
+    const { db, engine, capture } = createAgyFixture(dataDir);
+    try {
+      const runner = new WorkflowRunner(engine);
+      const workflow = await runner.run({
+        description: "AGY workflow path boundary",
+        repo_root: repo,
+        phases: [{
+          name: "evidence",
+          mode: "pipeline",
+          steps: [{
+            id: "review",
+            backend: "agy",
+            prompt: "Check production/project/qa/summary.md when available. Use the attached excerpt.",
+            worker_inputs: {
+              sources: [{ repo: "authorized-source", commit: "a".repeat(40), path: "qa/summary.md", first_line: 1, text: sourceText }],
+            },
+          }],
+        }],
+      });
+      assert.equal(workflow.status, "completed", workflow.error ?? "");
+      const prompt = (JSON.parse(fs.readFileSync(capture, "utf8").trim()) as { prompt: string }).prompt;
+      assert.equal(prompt.includes("production/project/qa/summary.md"), false,
+        "an untrusted workflow path cannot reach AGY through the brief");
+      assert.equal(prompt.includes(outsideReadPath), true,
+        "the same text remains intact when it came from a coordinator-supplied excerpt");
+      assert.match(prompt, /SOURCE_PATH_LITERAL/);
+    } finally {
+      engine.shutdown();
       db.close();
     }
   });

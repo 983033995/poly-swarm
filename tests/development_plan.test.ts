@@ -319,10 +319,16 @@ it("runs independent authors and review obligations concurrently and gates an ex
     const grokReview = [checkA, checkB].find(c => c.id === "grok")!.input;
     const assertReviewPacket = (input: AdapterRunInput, from: string, target: string, paths: string[]) => {
       assert.equal(input.formalReview, true);
+      assert.match(input.prompt, /VERIFIER REVIEW PROTOCOL/);
+      assert.doesNotMatch(input.prompt, /READONLY ADVISORY REVIEW/);
       assert.match(input.prompt, /^Use the host-supplied Git diff/);
       const trigger = input.prompt.split("Current Trigger Message").at(-1)!;
       const manifest = trigger.match(/^宿主核验记录：(.*)$/m)?.[1];
       assert.ok(manifest, "every managed reviewer receives the host's fixed-object inventory");
+      assert.ok(input.workspaceBrief);
+      assert.match(input.prompt.slice(input.workspaceBrief.start, input.workspaceBrief.end), /核对固定提交/);
+      assert.ok(input.prompt.slice(input.workspaceBrief.end).startsWith(`\n宿主核验记录：${manifest}`),
+        "path hints must not rewrite the immutable manifest, acceptance contract or patch");
       const patch = trigger.split(`--- BEGIN GIT DIFF from ${from} ---\n`)[1]?.split("\n--- END GIT DIFF ---")[0];
       assert.ok(patch);
       assert.deepEqual(JSON.parse(manifest), { base: from, target, changed_paths: paths,
