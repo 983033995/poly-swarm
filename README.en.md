@@ -9,9 +9,9 @@
 
 [简体中文](README.md) · [Get started](#get-started) · [Supported CLIs](#cli-adapters--strict-readonly-matrix) · [Team Flow](#team-flow-in-v06) · [Contributing](CONTRIBUTING.md)
 
-![Poly Swarm team recap in Codex showing merge status, acceptance criteria, commit evidence, and two team members](docs/media/codex-team-recap-en.png)
+**[▶ Watch the 52-second demo](https://github.com/user-attachments/assets/b0553f79-4af7-4512-8650-00249abb5c34)** · See Gemini delegate a glowing ring effect to Codex and ask Antigravity to review the code. Mandarin audio and captions.
 
-*Team recap rendered by the current plugin UI. The task, members, and commit are sample data.*
+https://github.com/user-attachments/assets/b0553f79-4af7-4512-8650-00249abb5c34
 
 ---
 
@@ -21,6 +21,10 @@
 2. **Implement in isolation**: The author edits, runs checks, and commits in a separate Git worktree. Follow progress, review feedback, and diffs in the workbench.
 3. **Get an independent review**: A read-only reviewer from a different vendor checks the cumulative diff and full commit SHA. Reviews may block for missing evidence; detected changes to the shared checkout or an unverifiable snapshot prevent a formal verdict from authorizing a merge.
 4. **Confirm the merge**: Check the acceptance criteria, review verdict, and commit in the workbench before merging. A changed commit needs a new review.
+
+![Poly Swarm team recap in Codex showing merge status, acceptance criteria, commit evidence, and two team members](docs/media/codex-team-recap-en.png)
+
+*Team recap rendered by the current plugin UI. The task, members, and commit are sample data.*
 
 ---
 

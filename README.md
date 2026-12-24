@@ -9,9 +9,9 @@
 
 [English](README.en.md) · [快速上手](#快速上手) · [支持的 CLI](#cli-适配器与只读门禁矩阵) · [v0.6 团队流程](#v06-团队流程) · [参与贡献](CONTRIBUTING.md)
 
-![Codex 插件内的 Poly Swarm 团队回执：合入状态、验收清单、提交证据和两位成员](docs/media/codex-team-recap.png)
+**[▶ 52 秒看懂 Poly Swarm](https://github.com/user-attachments/assets/b0553f79-4af7-4512-8650-00249abb5c34)** · 在 Gemini 里派单，让 Codex 写出光环效果，再由 Antigravity 检查代码。
 
-*由当前插件界面渲染的团队回执。任务、成员和提交均为示例数据。*
+https://github.com/user-attachments/assets/b0553f79-4af7-4512-8650-00249abb5c34
 
 ---
 
@@ -21,6 +21,10 @@
 2. **隔离实现**：作者在独立 `git worktree` 修改代码、运行检查并提交。进展、返修意见和差异可以在聊天旁的工作台查看。
 3. **独立审校**：另一厂商的只读审校员核对累计差异和完整提交 SHA。证据不足时记录阻塞；审校期间发现共享工作区变动或快照无法验证时，正式裁决不能用于放行。
 4. **核对后合入**：在工作台查看验收清单、审校结论和提交对象，确认后才合入。提交变化后须重新审校。
+
+![Codex 插件内的 Poly Swarm 团队回执：合入状态、验收清单、提交证据和两位成员](docs/media/codex-team-recap.png)
+
+*由当前插件界面渲染的团队回执。任务、成员和提交均为示例数据。*
 
 ---
 
