@@ -341,7 +341,7 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
         await tools.poly_board_wait!.handler({ swarm_id: swarm.id, since: 0, timeout_ms }, {});
       }
       assert.deepEqual(waits, [10000, 2500, 12000]);
-      const workflow = { swarm_id: swarm.id, description: "short mock", phases: [
+      const workflow = { swarm_id: swarm.id, conversation_id: "gem-chat-1", description: "short mock", phases: [
         { mode: "pipeline", name: "test", steps: [{ id: "test", backend: "mock", prompt: "test" }] },
       ] };
       const background = await tools.poly_workflow!.handler(workflow, {});
@@ -352,7 +352,7 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
       assert.equal(background.structuredContent?.workbench_url, publicUrlFor(swarm.id));
       const bgId = String(background.structuredContent?.workflow_id ?? "");
       assert.ok(bgId.startsWith("wf-"));
-      const bgFetched = await tools.poly_workflow!.handler({ workflow_id: bgId }, {});
+      const bgFetched = await tools.poly_workflow!.handler({ workflow_id: bgId, conversation_id: "gem-chat-1" }, {});
       assert.equal(bgFetched.structuredContent?.status, "completed");
       assert.match(bgFetched.content[0]!.text, /completed/);
       const sync = await tools.poly_workflow!.handler({ ...workflow, background: false }, {});
@@ -386,6 +386,49 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
       engine.shutdown(); db.close();
       pHost === undefined ? delete process.env.POLY_SWARM_HOST : (process.env.POLY_SWARM_HOST = pHost);
       pCodex === undefined ? delete process.env.CODEX_THREAD_ID : (process.env.CODEX_THREAD_ID = pCodex);
+    }
+  });
+
+  it("poly_workflow checks the wave owner before starting or retrieving a workflow without its own conversation ID", async () => {
+    const p = fs.mkdtempSync(path.join(os.tmpdir(), "poly-gem-owner-"));
+    tmpDirs.push(p);
+    const db = new PolySwarmDB(path.join(p, "n"));
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(p, "b.json")), explicitHost: "gemini-app" });
+    const server = createPolySwarmMcpServer(engine, undefined, false, { host: "gemini-app" });
+    type Res = { isError?: boolean; structuredContent?: { workflow_id?: string; status?: string } };
+    const { handler } = (server as unknown as { _registeredTools: { poly_workflow: { handler: (a: Record<string, unknown>, e: unknown) => Promise<Res> } } })._registeredTools.poly_workflow;
+    try {
+      const bound = await engine.createSwarm({ title: "Bound", repo_root: p, conversation_id: "owner" });
+      const definition = { description: "short mock", phases: [
+        { name: "test", mode: "pipeline" as const, steps: [{ id: "test", backend: "mock" as const, prompt: "test" }] },
+      ] };
+      const legacy = db.createWorkflow({ swarm_id: bound.id, description: definition.description, definition });
+      db.completeWorkflow(legacy.id, { status: "completed", results: { test: "bound-result" } });
+      for (const extra of [{}, { _meta: { conversationId: "other" } }]) {
+        const response = await handler({ workflow_id: legacy.id }, extra);
+        assert.equal(response.isError, true);
+        assert.doesNotMatch(JSON.stringify(response), /bound-result/);
+        assert.equal((await handler({ ...definition, swarm_id: bound.id }, extra)).isError, true);
+      }
+      assert.equal(db.listWorkflows(bound.id).length, 1, "rejected calls do not start work");
+      assert.equal((await handler({ workflow_id: legacy.id, conversation_id: "owner" }, {})).structuredContent?.status, "completed");
+      const unbound = await engine.createSwarm({ title: "Unbound", repo_root: p });
+      const started = await handler({ ...definition, swarm_id: unbound.id }, {});
+      assert.ok(started.structuredContent?.workflow_id);
+      assert.equal((await handler({ workflow_id: started.structuredContent.workflow_id }, {})).structuredContent?.status, "completed");
+
+      const wait = engine.waitForWorkflow.bind(engine);
+      engine.waitForWorkflow = async (params) => {
+        const result = await wait(params);
+        db.db.prepare("UPDATE swarms SET conversation_id=? WHERE id=?").run("changed", bound.id);
+        return result;
+      };
+      const changed = await handler({ workflow_id: legacy.id, conversation_id: "owner" }, {});
+      assert.equal(changed.isError, true);
+      assert.doesNotMatch(JSON.stringify(changed), /bound-result/);
+    } finally {
+      engine.shutdown();
+      db.close();
     }
   });
 

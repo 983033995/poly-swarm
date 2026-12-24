@@ -1917,7 +1917,7 @@ export function createPolySwarmMcpServer(
     {
       title: "Run Heterogeneous Workflow DAG",
       description:
-        "Execute a declarative multi-phase workflow (parallel/pipeline) across different CLI backends with {{step_id}} template interpolation and JSON Schema validation, or pass workflow_id to wait/poll results. Gemini App defaults to background execution and immediately returns workflow_id; all Gemini waits and synchronous calls are capped at 12s and return running status with workflow_id on timeout to avoid CLIENT_TIMEOUT.",
+        "Execute a declarative multi-phase workflow (parallel/pipeline) across different CLI backends with {{step_id}} template interpolation and JSON Schema validation, or pass workflow_id to wait/poll results. For a conversation-bound workflow or wave, pass the current conversation_id on start and poll if the host omits it. Gemini App defaults to background execution and immediately returns workflow_id; all Gemini waits and synchronous calls are capped at 12s and return running status with workflow_id on timeout to avoid CLIENT_TIMEOUT.",
       inputSchema: z.object({
         workflow_id: z.string().optional(),
         wait_ms: z.number().int().min(0).max(120000).optional(),
@@ -1999,6 +1999,18 @@ export function createPolySwarmMcpServer(
         if (hints.conversationId && rawConvId && hints.conversationId !== rawConvId) {
           return errJson("This workflow belongs to a different conversation.");
         }
+        const callerConvId = hints.conversationId ?? rawConvId;
+        // Older workflow definitions may only be bound through their wave.
+        // Neither owner may override the other, even if a wave is reassigned.
+        const checkOwner = (swarmId?: string | null, workflowOwner?: string) => {
+          const wave = swarmId ? engine.db.getSwarm(swarmId) : null;
+          if (swarmId && !wave) throw new Error("Workflow swarm not found.");
+          for (const owner of [workflowOwner, wave?.conversation_id]) {
+            if (!owner) continue;
+            if (!callerConvId) throw new Error("Pass the current conversation_id for this workflow.");
+            if (owner !== callerConvId) throw new Error("This workflow belongs to a different conversation.");
+          }
+        };
 
         const workflowId = raw.workflow_id?.trim();
         if (workflowId) {
@@ -2021,13 +2033,7 @@ export function createPolySwarmMcpServer(
           if (storedDef.phases.some((phase) => phase.steps.some((step) => Boolean(step.expected_company_id)))) {
             return errJson("This workflow is managed by deliverable workflows; inspect it via poly_deliverable_workflow or the workbench.");
           }
-          const callerConvId = hints.conversationId ?? rawConvId;
-          if (storedDef.conversation_id && !callerConvId) {
-            return errJson("Pass the current conversation_id to retrieve this conversation's workflow.");
-          }
-          if (storedDef.conversation_id && storedDef.conversation_id !== callerConvId) {
-            return errJson("This workflow belongs to a different conversation.");
-          }
+          checkOwner(existing.swarm_id, storedDef.conversation_id);
           if (raw.swarm_id && existing.swarm_id && raw.swarm_id !== existing.swarm_id) {
             return errJson("This workflow belongs to a different swarm.");
           }
@@ -2035,6 +2041,7 @@ export function createPolySwarmMcpServer(
             ? Math.min(raw.wait_ms ?? GEMINI_WORKFLOW_WAIT_DEFAULT_MS, GEMINI_WORKFLOW_WAIT_MAX_MS)
             : Math.min(raw.wait_ms ?? DEFAULT_WORKFLOW_WAIT_MS, MAX_WORKFLOW_WAIT_MS);
           const record = (await engine.waitForWorkflow({ workflow_id: workflowId, timeout_ms: waitMs })) ?? existing;
+          checkOwner(record.swarm_id, storedDef.conversation_id);
           return formatWorkflowResult(record);
         }
 
@@ -2046,6 +2053,7 @@ export function createPolySwarmMcpServer(
           return errJson("Workflow phases are required when starting a new workflow.");
         }
 
+        checkOwner(raw.swarm_id);
         const args = withSessionHints(raw, extra, engine);
         const def: WorkflowDefinition = {
           description,
@@ -2081,10 +2089,12 @@ export function createPolySwarmMcpServer(
             ? Math.min(raw.wait_ms ?? GEMINI_WORKFLOW_WAIT_MAX_MS, GEMINI_WORKFLOW_WAIT_MAX_MS)
             : Math.min(raw.wait_ms!, MAX_WORKFLOW_WAIT_MS);
           const record = (await engine.waitForWorkflow({ workflow_id: workflow.id, timeout_ms: waitMs })) ?? workflow;
+          checkOwner(record.swarm_id, def.conversation_id);
           return formatWorkflowResult(record);
         }
 
         const record = await done;
+        checkOwner(record.swarm_id, def.conversation_id);
         return formatWorkflowResult(record);
       } catch (err) {
         return errJson(err instanceof Error ? err.message : String(err));
