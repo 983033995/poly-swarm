@@ -456,6 +456,20 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
       assert.equal(crossConv.isError, true);
       assert.match(crossConv.content[0]!.text, /different conversation/);
 
+      const missingConv = await tools.poly_workflow!.handler({ workflow_id: slowWfId }, {});
+      assert.equal(missingConv.isError, true);
+      assert.doesNotMatch(JSON.stringify(missingConv), /slow-ok/);
+      const explicitConv = await tools.poly_workflow!.handler(
+        { workflow_id: slowWfId, conversation_id: "gem-chat-wf" }, {},
+      );
+      assert.equal(explicitConv.structuredContent?.status, "completed");
+      for (const invalid of ["{", "null", '{"phases":[{}]}']) {
+        db.db.prepare("UPDATE workflows SET definition_json=? WHERE id=?").run(invalid, slowWfId);
+        const unreadable = await tools.poly_workflow!.handler({ workflow_id: slowWfId }, {});
+        assert.equal(unreadable.isError, true);
+        assert.doesNotMatch(JSON.stringify(unreadable), /slow-ok/);
+      }
+
       const privateWf = db.createWorkflow({
         swarm_id: swarm.id,
         description: "private deliverable workflow",

@@ -2009,17 +2009,23 @@ export function createPolySwarmMcpServer(
           if (!existing) {
             return errJson(`Workflow '${workflowId}' not found.`);
           }
-          let storedDef: Partial<WorkflowDefinition> | null = null;
+          let storedDef: Partial<WorkflowDefinition>;
           try {
             storedDef = JSON.parse(existing.definition_json) as Partial<WorkflowDefinition>;
           } catch {
-            storedDef = null;
+            return errJson("Cannot verify the stored workflow definition.");
           }
-          if (storedDef?.phases?.some((phase) => phase.steps?.some((step) => Boolean(step.expected_company_id)))) {
+          if (!Array.isArray(storedDef?.phases) || storedDef.phases.some((phase) => !Array.isArray(phase?.steps))) {
+            return errJson("Cannot verify the stored workflow definition.");
+          }
+          if (storedDef.phases.some((phase) => phase.steps.some((step) => Boolean(step.expected_company_id)))) {
             return errJson("This workflow is managed by deliverable workflows; inspect it via poly_deliverable_workflow or the workbench.");
           }
           const callerConvId = hints.conversationId ?? rawConvId;
-          if (callerConvId && storedDef?.conversation_id && storedDef.conversation_id !== callerConvId) {
+          if (storedDef.conversation_id && !callerConvId) {
+            return errJson("Pass the current conversation_id to retrieve this conversation's workflow.");
+          }
+          if (storedDef.conversation_id && storedDef.conversation_id !== callerConvId) {
             return errJson("This workflow belongs to a different conversation.");
           }
           if (raw.swarm_id && existing.swarm_id && raw.swarm_id !== existing.swarm_id) {
