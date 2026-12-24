@@ -6,6 +6,7 @@ export type RequiredWorkerOperation = WorkerRequiredOperation;
 interface PendingOperation {
   operations: Set<RequiredWorkerOperation>;
   title: string;
+  aggregateShell?: boolean;
   gitCommitCommand: boolean;
   gitAddTarget: string | null;
 }
@@ -349,6 +350,10 @@ function isSuccessfulToolResult(
     const header = /^Command exited with code (-?\d+)\.(?:\r?\n|$)/.exec(event.content);
     return header?.[1] === "0" && (exitCode === undefined || exitCode === 0);
   }
+  if (pending.aggregateShell) {
+    return normalize(event.title ?? "") === pending.title && !!eventCallId(event) &&
+      meta.status === "completed" && exitCode === 0;
+  }
   if (pending.title === "command_execution") {
     if (typeof exitCode !== "number") return false;
     if (exitCode === 0) return true;
@@ -371,12 +376,17 @@ export function trackWorkerOperationProof(
 
   if (event.kind === "tool_call") {
     const operations = operationsForTool(event.title, event.content, tracker.operationScope);
+    // A correlated compound command proves shell execution only, never an
+    // individual Git, file or search operation inside the command chain.
+    const aggregateShell = !!callId && tracker.required.has("workspace_shell") &&
+      (shellSegments(shellCommand(event))?.length ?? 0) > 1;
+    if (aggregateShell) operations.add("workspace_shell");
     const gitCommitCommand = isDirectGitCommitCommand(event.title, event.content);
     const gitAddPath = gitAddTarget(event.title, event.content, tracker.operationScope?.git_commit?.path);
     if (operations.size === 0 && !gitCommitCommand && gitAddPath === null) return;
     tracker.serial += 1;
     const key = callId ?? "call:" + tracker.serial;
-    tracker.pending.set(key, { operations, title, gitCommitCommand, gitAddTarget: gitAddPath });
+    tracker.pending.set(key, { operations, title, aggregateShell, gitCommitCommand, gitAddTarget: gitAddPath });
     const keys = tracker.pendingByTitle.get(title) ?? [];
     keys.push(key);
     tracker.pendingByTitle.set(title, keys);

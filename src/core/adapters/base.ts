@@ -104,6 +104,8 @@ export interface AdapterCompanyProfile {
 export interface AdapterRunInput {
   cwd: string;
   prompt: string;
+  /** Host-authored offsets into prompt, excluding pinned patches and private evidence appended to the brief. */
+  workspaceBrief?: { start: number; end: number; requiredFiles?: string[] };
   mode: "readonly" | "write";
   /** The host has attached evidence for a formal review of a fixed revision. */
   formalReview?: boolean;
@@ -126,6 +128,8 @@ export interface AdapterRunInput {
 
 export interface AdapterRunResult {
   ok: boolean;
+  /** Continuing this session could repeat a denied workspace read. */
+  deniedWorkspaceRead?: boolean;
   outputText: string;
   /** Terminal assistant reply only; null means the stream did not prove a completed reply. */
   finalReply?: string | null;

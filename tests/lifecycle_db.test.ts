@@ -22,7 +22,7 @@ afterEach(() => {
 });
 
 describe("Lifecycle DB ledger & migrations", () => {
-  it("migrates swarms columns and 5 lifecycle tables idempotently from legacy DBs", () => {
+  it("migrates swarms columns, lifecycle and native execution tables idempotently from legacy DBs", () => {
     const db = makeDb();
     const { dbPath } = db;
     const swarm = db.createSwarm({ title: "Legacy Swarm", repo_root: "/tmp/repo-mig", base_branch: "main" });
@@ -34,7 +34,20 @@ describe("Lifecycle DB ledger & migrations", () => {
 
     const raw = new DatabaseSync(dbPath);
     try {
+      // Reconstruct a pre-lifecycle database: native triggers reference the
+      // generation column and did not exist before that column was introduced.
       raw.exec(`
+        DROP TRIGGER IF EXISTS native_end_wave;
+        DROP TRIGGER IF EXISTS native_change_binding;
+        DROP TRIGGER IF EXISTS native_change_team_wave;
+        DROP TRIGGER IF EXISTS native_reservation_guard;
+        DROP TABLE IF EXISTS native_reply_capture;
+        DROP TABLE IF EXISTS native_messages;
+        DROP TABLE IF EXISTS native_controls;
+        DROP TABLE IF EXISTS native_events;
+        DROP TABLE IF EXISTS native_executions;
+        DROP TABLE IF EXISTS native_reservations;
+        DROP TABLE IF EXISTS native_bindings;
         DROP INDEX IF EXISTS idx_delivery_reviews_lookup;
         DROP INDEX IF EXISTS idx_worker_assignments_swarm;
         DROP INDEX IF EXISTS idx_worker_merges_swarm;
@@ -74,6 +87,7 @@ describe("Lifecycle DB ledger & migrations", () => {
         "worker_merges",
         "worker_assignments",
         "worker_delivery_reviews",
+        "native_bindings", "native_reservations", "native_executions", "native_events", "native_controls", "native_messages", "native_reply_capture",
       ]) {
         assert.ok(tables.includes(tbl), `missing table ${tbl}`);
       }
@@ -84,6 +98,10 @@ describe("Lifecycle DB ledger & migrations", () => {
     const reopened = new PolySwarmDB(dir);
     try {
       assert.equal(reopened.getSwarm(swarm.id)?.run_generation, 1);
+      const triggers = reopened.db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger'").all().map((row) => row.name);
+      for (const trigger of ["native_end_wave", "native_change_binding", "native_change_team_wave", "native_reservation_guard"]) {
+        assert.ok(triggers.includes(trigger), `missing native trigger ${trigger}`);
+      }
     } finally {
       reopened.close();
     }

@@ -20,7 +20,7 @@ pick_node() {
 
 NODE_BIN="$(pick_node || true)"
 if [ -n "$NODE_BIN" ] && [ -f "./dist/hook.mjs" ]; then
-  exec "$NODE_BIN" "./dist/hook.mjs"
+  exec "$NODE_BIN" "./dist/hook.mjs" "$@"
 fi
 
 printf '{}\n'

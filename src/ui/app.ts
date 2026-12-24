@@ -50,8 +50,12 @@ import type {
   WorkspaceMode,
 } from "../shared/types.js";
 import { computeGraphFitZoom, edgeKindCssClass, graphEventKey, projectDispatchReplay, renderDispatchGraphSvg, type GraphDensityMode, type GraphEntryTag, type GraphFilterMode } from "./graph_view.js";
-import { renderFlowTimeline, selectTimelineEvents, TIMELINE_FILTERS, type TimelineFilter, type TimelineOptions } from "./flow_timeline.js";
+import { nativeEventLabel, renderFlowTimeline, selectTimelineEvents, TIMELINE_FILTERS, type TimelineFilter, type TimelineOptions } from "./flow_timeline.js";
 import { readBrowserWorkbench } from "./browser_workbench.js";
+import { nativeHostLabel, supportsNativeHooks, type NativeAction, type NativeEventPage, type NativeMessagePage, type NativeSnapshot } from "../shared/native.js";
+import { mergeNativeMessages, type NativeChatWindow } from "./native_chat.js";
+import { beginNativeAction, canManageNativeExecution, endNativeAction, hasNativeStopRequest, mergeNativeWindow,
+  nativeBoardActivity, nativeMembers, nativeStateLabel, renderNativeDetail, runningNativeMembers } from "./native_view.js";
 import { validateDeliverableWorkflowConfig, type DeliverableWorkflowConfig } from "../shared/deliverable_workflows.js";
 import { renderDeliverableWorkflowPanel, type DeliverableWorkflowData, type TeamWorkflowPresetId } from "./views_deliverable_workflow.js";
 import {
@@ -550,6 +554,8 @@ let isMcpMode = false;
 let httpActionToken: string | null = null;
 let toastTimer: number | null = null;
 let graphReplayTimer: number | null = null;
+let nativeDetail: (NativeChatWindow & { id: string; wave: string; host: NativeSnapshot["host"]; agent: string | null; retryBefore?: number }) | null = null;
+let nativePageRequest: { wave: string; id: string; before: number } | null = null;
 let timelineReplayTimer: number | null = null;
 let highlightTimer: number | null = null;
 let mentionBlurTimer: number | null = null;
@@ -1073,7 +1079,7 @@ function computeRenderDigest(): string {
       state.modelsLoading, state.modelsLoaded, state.backendModels,
       state.savingAllConfigs, state.savingBackends.size, draftsSig,
       backendsSig, snap.backend_configs ?? {},
-      snap.global_usage_by_backend, snap.global_usage_by_vendor,
+      snap.global_usage_by_backend, snap.global_usage_by_vendor, snap.native_overview,
       state.toast ?? "", getPreferences(), snap.ui_build_id ?? "",
     ]);
   }
@@ -1119,6 +1125,8 @@ function computeRenderDigest(): string {
     teamTaskRenderDigest(snap.team_task),
     snap.swarms, snap.swarm_summaries, snap.channels, snap.usage_by_worker, snap.usage_by_backend,
     snap.session_usage_breakdown, snap.session_usage_by_worker, snap.session_turn_usages,
+    snap.native?.can_manage, snap.native?.observing, snap.native?.capture_replies, snap.native?.truncated,
+    snap.native?.executions.map((x) => [x.id, x.updated_at, x.state, x.events.at(-1)?.event_id, x.event_count, x.message_count, x.next_before, x.controls, x.usage]),
     snap.secondment_history, snap.usage_totals, snap.effective_defaults,
     snap.ui_focus.seq,
     state.selectedSwarmId ?? "",
@@ -1254,7 +1262,10 @@ function applySessionHints(input: unknown): void {
     }
     state.conversationId = hints.conversationId;
   }
-  if (hints.repoRoot) state.repoRoot = hints.repoRoot;
+  if (hints.repoRoot && state.repoRoot !== hints.repoRoot) {
+    if (nativeDetail) resetNativeDetail();
+    state.repoRoot = hints.repoRoot;
+  }
 }
 
 async function manageTeam(action: "attach" | "new_wave", teamId: string, swarmId?: string, title?: string): Promise<void> {
@@ -1290,8 +1301,8 @@ async function manageTeam(action: "attach" | "new_wave", teamId: string, swarmId
     state.selectedTeamId = result.team.id;
     state.selectedSwarmId = result.swarm?.id ?? null;
     state.matchReason = "explicit_team";
-    state.snapshot = result.snapshot;
-    acceptSessionSnapshot(result.snapshot);
+    state.snapshot = mergeNativeWindow(result.snapshot);
+    acceptSessionSnapshot(state.snapshot);
     switchedScope = true;
     // Reflect the new team immediately, before waiting for a host acknowledgement.
     state.historyDrawerOpen = false;
@@ -1597,7 +1608,7 @@ async function applyDashboardPollResult(
     state.finishBlockedItems = [];
     state.finishDiscardMode = false;
   }
-  state.snapshot = snap;
+  state.snapshot = mergeNativeWindow(snap, state.snapshot ?? undefined);
   reconcileAgySelection();
 
   const visibleWorkers = state.showKilledWorkers
@@ -2175,7 +2186,7 @@ async function saveBackendUpdates(
     );
 
     if (res.snapshot) {
-      state.snapshot = res.snapshot;
+      state.snapshot = mergeNativeWindow(res.snapshot, state.snapshot ?? undefined);
     } else if (state.snapshot && res.backend_configs) {
       state.snapshot.backend_configs = res.backend_configs;
     }
@@ -2238,7 +2249,7 @@ async function savePolicyUpdate(params: {
       { method: "POST", url: "/api/policy" },
     );
     if (res.snapshot) {
-      state.snapshot = res.snapshot;
+      state.snapshot = mergeNativeWindow(res.snapshot, state.snapshot ?? undefined);
     } else if (state.snapshot && res.dispatch_policy) {
       state.snapshot.dispatch_policy = res.dispatch_policy;
     }
@@ -2421,6 +2432,7 @@ function resetWorkerSelection(): void {
   // Navigation precedes the new snapshot. Release the old action's poll lock
   // now; same-wave MCP refreshes only invalidate polls, not the selection.
   workbenchSelectionEpoch += 1;
+  resetNativeDetail();
   state.developmentPlanBusy = false;
   stopGraphReplay(true);
   stopTimelineReplay();
@@ -3173,6 +3185,70 @@ function updateComposerWorkingHint(): void {
   hintEl.innerHTML = `<span>⏳ ${esc(names)} ${esc(tr("正在执行当前轮；直接发送将排队，或点击「中止并发送」", "is busy on the current turn; send queues it, or interrupt & send"))}</span><button type="button" class="btn btn-sm-pad btn-warn" data-action="post-board-interrupt">${esc(tr("中止并发送", "Interrupt & send"))}</button>`;
 }
 
+function resetNativeDetail(): void {
+  // Host navigation can precede the new snapshot, or the next poll can fail.
+  // Drop both the in-memory page and the previous dialog immediately.
+  if (nativeDetail) document.querySelector(".native-detail-scrim")?.remove();
+  nativeDetail = null;
+  nativePageRequest = null;
+}
+
+function closeNativeDetail(): void {
+  const id = nativeDetail?.id;
+  nativeDetail = null;
+  render();
+  [...document.querySelectorAll<HTMLElement>('[data-action="open-native-detail"]')]
+    .find((el) => el.dataset.nativeId === id && el.getClientRects().length)?.focus({ preventScroll: true });
+}
+
+async function loadNativeMessages(detail: NonNullable<typeof nativeDetail>, count: number, before?: number): Promise<void> {
+  if (detail.loading) return;
+  detail.loading = true;
+  detail.failed = false;
+  detail.retryBefore = before;
+  const epoch = workbenchEpoch;
+  const current = () => nativeDetail === detail && state.snapshot?.swarm?.id === detail.wave && !workbenchDisposed && workbenchEpoch === epoch;
+  try {
+    const args = { swarm_id: detail.wave, execution_id: detail.id, ...(before ? { before } : {}) };
+    const page = await callBackendTool<NativeMessagePage>("app_native_messages", args, { method: "POST", url: "/api/native-messages" });
+    if (!current()) return;
+    detail.page = mergeNativeMessages(detail.page, page, before);
+    if (before == null) detail.loadedCount = count;
+  } catch {
+    // A failed or stale read is not evidence that no text was collected. Only retry on demand.
+    if (current()) detail.failed = true;
+  } finally {
+    detail.loading = false;
+    if (current()) render();
+  }
+}
+
+async function loadOlderNativeEvents(id: string): Promise<void> {
+  const wave = state.snapshot?.swarm?.id;
+  const before = state.snapshot?.native?.executions.find((x) => x.id === id)?.next_before;
+  if (!wave || !before || nativePageRequest) return;
+  const request = nativePageRequest = { wave, id, before };
+  stopGraphReplay(true);
+  stopTimelineReplay();
+  render();
+  try {
+    const args = { swarm_id: wave, execution_id: id, before };
+    const query = new URLSearchParams({ ...args, before: String(before) });
+    const page = await callBackendTool<NativeEventPage>("app_native_events", args, { method: "GET", url: `/api/native-events?${query}` });
+    if (nativePageRequest !== request || state.snapshot?.swarm?.id !== wave) return;
+    const merged = mergeNativeWindow(state.snapshot, undefined, { id, before, page });
+    if (merged === state.snapshot) throw new Error(tr("轨迹已变化，请重新加载。", "History changed. Load again."));
+    state.snapshot = merged;
+  } catch (err) {
+    if (nativePageRequest === request) showToast(err instanceof Error ? err.message : tr("轨迹读取失败", "Could not read history"));
+  } finally {
+    if (nativePageRequest === request) {
+      nativePageRequest = null;
+      render();
+    }
+  }
+}
+
 function renderBoard(snap: DashboardSnapshot): string {
   if (!snap.swarm) return renderSessionEmptyCard(snap);
   const channels = ["main", ...snap.channels.map((c) => c.name).filter((c) => c !== "main"), "*"];
@@ -3191,7 +3267,9 @@ function renderBoard(snap: DashboardSnapshot): string {
     const senderDisplay = senderWorker ? workerDisplayName(senderWorker, snap.staff_roster) : "";
     return !query || `${m.sender} ${senderDisplay} ${m.channel} #${m.seq} ${m.text}`.toLowerCase().includes(query);
   });
-  const online = snap.workers.filter((w) => w.state === "working" || w.state === "waiting").length;
+  const children = nativeMembers(snap);
+  const online = snap.swarm.status === "active" ? snap.workers.filter((w) => w.state === "working" || w.state === "waiting").length
+    + runningNativeMembers(snap).length : 0;
   const readOnly = isReadOnly();
   const disabled = readOnly ? "disabled" : "";
   const sendToChat = state.canSendMessage && !readOnly;
@@ -3218,6 +3296,9 @@ function renderBoard(snap: DashboardSnapshot): string {
         BACKEND_COLORS[w.backend] ?? BACKEND_COLORS.mock!,
         esc(`${workerTitleWithSeat(w, snap.staff_roster)} · ${w.backend}`));
     }),
+    ...children.map((x) => senderRail(`native:${x.id}`,
+      renderEmployeeAvatarSvg({ backend: x.host === "antigravity" || x.host === "gemini-app" ? "agy" : x.host, model: x.actual_model ?? x.requested_model, name: x.name, size: 27 }),
+      esc(x.name), `${tr("原生", "Native")} · ${esc(nativeHostLabel(x.host))} · ${nativeStateLabel(x.state)}`, "var(--info)", esc(x.name))),
   ].join("");
   const swarmIdVal = snap.swarm.id;
   const resolveImageUrl = (rawSrc: string): string | null => {
@@ -3229,12 +3310,30 @@ function renderBoard(snap: DashboardSnapshot): string {
     return cached && cached !== "error" && isSafeRenderedImageUrl(cached) ? cached : null;
   };
   const isLazyImagePath = (rawSrc: string): boolean => isMcpMode && isSafeWorkspaceImageRef(rawSrc);
-  const list = msgs.map((m, index) => {
+  const activity = ["main", "*"].includes(state.boardChannelFilter) ? nativeBoardActivity(snap).filter((item) =>
+    (!state.boardSenderFilter || item.sender === state.boardSenderFilter) &&
+    (state.boardTagFilter === "all" || item.category === state.boardTagFilter) &&
+    (!query || `${item.execution.name} ${item.execution.host} ${item.text}`.toLowerCase().includes(query))) : [];
+  const feed = activity.length ? [...msgs, ...activity].sort((a, b) => a.created_at - b.created_at) : msgs;
+  const list = feed.map((m, index) => {
+    if ("execution" in m) {
+      const x = m.execution;
+      return `<article class="board-item chat-message is-employee native-activity" style="--speaker:var(--info)">
+        <div class="chat-avatar-slot">${renderEmployeeAvatarSvg({ backend: x.host === "antigravity" || x.host === "gemini-app" ? "agy" : x.host, model: x.actual_model ?? x.requested_model, name: x.name, size: 34 })}</div>
+        <div class="message-main"><div class="board-meta">
+          <button ${buttonAttrs("open-native-detail", "sender-link")} data-native-id="${esc(x.id)}">${esc(x.name)}</button>
+          <span class="badge">${tr("原生活动摘要", "Native activity")} · ${esc(nativeHostLabel(x.host))}</span>
+        </div><div class="board-text">${esc(m.text)}</div>
+        <footer class="message-foot"><time>${esc(fmtTime(m.created_at))}</time>
+          <button ${buttonAttrs("open-native-detail", "link-btn")} data-native-id="${esc(x.id)}">${tr("查看会话", "Conversation")} ›</button>
+          <button ${buttonAttrs("open-native-detail", "link-btn")} data-native-id="${esc(x.id)}" data-mode="trace">${tr("查看轨迹", "View trace")} ›</button>
+        </footer></div></article>`;
+    }
     const sender = workers.get(m.sender);
     const mine = !sender && (m.sender === "user" || m.sender === "coordinator");
     const system = m.tag === "system" && !sender && !mine;
-    const prev = msgs[index - 1];
-    const continues = !system && prev?.sender === m.sender && prev.channel === m.channel && prev.tag === m.tag
+    const prev = feed[index - 1];
+    const continues = !system && prev && "seq" in prev && prev.sender === m.sender && prev.channel === m.channel && prev.tag === m.tag
       && m.created_at - prev.created_at < 120_000;
     const expanded = state.expandedBoardSeqs.has(m.seq);
     const long = m.text.length > 420 || m.text.split("\n").length > 8;
@@ -3283,7 +3382,7 @@ function renderBoard(snap: DashboardSnapshot): string {
     <section class="panel-card board-stage">
       <header class="board-toolbar">
         <select id="board-channel-select" class="select-sm" aria-label="${esc(t("channel"))}">${channels.map((c) => `<option value="${esc(c)}" ${c === state.boardChannelFilter ? "selected" : ""}>${c === "*" ? esc(t("all")) : `# ${esc(c)}`}</option>`).join("")}</select>
-        <span class="board-online"><i></i>${esc(online)} ${esc(t("online"))}</span>
+        <span class="board-online"><i></i>${children.length ? `${snap.workers.length + children.length} ${tr("位成员", "members")} · ` : ""}${esc(online)} ${esc(t("online"))}</span>
         <div class="board-tools"><button ${buttonAttrs("toggle-board-search", "btn btn-icon")} aria-label="${esc(t("searchMessages"))}" aria-expanded="${state.boardSearchOpen}">⌕</button>
         <button ${buttonAttrs("toggle-board-filters", "btn btn-icon")} aria-label="${tr("标签筛选", "Filter by tag")}" aria-expanded="${state.boardFiltersOpen}">☷</button>
         <button ${buttonAttrs("toggle-blackboard", "blackboard-toggle btn")} aria-controls="coordination-board" aria-expanded="${state.blackboardOpen}"><span aria-hidden="true">▤</span> ${tr("协作黑板", "Board")} <b>${esc(importantCount)}</b></button></div>
@@ -3383,9 +3482,16 @@ function renderFlow(snap: DashboardSnapshot): string {
   if (!snap.swarm) return renderSessionEmptyCard(snap);
   const sections = [["graph", tr("协同脉络", "Collaboration")], ["timeline", esc(t("timeline"))], ["deliverables", esc(t("deliverables"))], ["workflow", tr("本次交付", "Task workflow")]] as const;
   const goal = snap.plan?.goal.line || snap.team?.goal;
+  const more = nativeMembers(snap).filter((x) => x.next_before != null);
+  const missing = more.reduce((n, x) => n + (x.event_count ?? x.events.length) - x.events.length, 0);
   return `<div class="tab-scroll-pane flow-pane">
     <nav class="segmented flow-tabs" aria-label="${esc(t("flow"))}">${sections.map(([section, label]) => `<button type="button" data-action="set-flow-section" data-section="${section}" aria-pressed="${state.flowSection === section}">${label}</button>`).join("")}</nav>
     ${state.flowSection === "workflow" && !state.historyBrowsingMode ? renderWorkflowAttention(snap, state.developmentPlanReceipt, state.deliverableWorkflow?.run) : ""}
+    ${snap.native?.truncated && !more.length && nativeMembers(snap).some((x) => x.event_count == null) && (state.flowSection === "timeline" || state.flowSection === "graph")
+      ? `<p class="muted">${tr("旧服务仅返回近期记录，重载服务后可翻阅完整轨迹。", "Only recent history is available until the service reloads.")}</p>` : ""}
+    ${more.length && (state.flowSection === "timeline" || state.flowSection === "graph") ? `<div class="native-more-events">
+      <span>${tr(`还有 ${missing} 条原生事件未载入`, `${missing} older native events not loaded`)}</span>
+      ${more.map((x) => `<button ${buttonAttrs("older-native-events", "link-btn")} data-native-id="${esc(x.id)}" ${nativePageRequest ? "disabled" : ""}>${tr("加载更早记录", "Load older")} · ${esc(x.name)}</button>`).join("")}</div>` : ""}
     ${state.flowSection === "graph" ? renderGraph(snap) : state.flowSection === "timeline" ? renderFlowTimeline(snap, state.timeline, isReadOnly()) : state.flowSection === "workflow" ? renderTaskWorkflow() : renderDeliverablesPanel(snap, isReadOnly())}
     ${snap.plan || goal ? `<details class="flow-goal"><summary><strong>${tr("任务目标与分解", "Objective and plan")}</strong>${goal ? `<span>${esc(goal)}</span>` : ""}</summary>
       ${snap.plan ? renderOkrPanel(snap) : ""}</details>` : ""}</div>`;
@@ -3538,6 +3644,10 @@ function buildGraphWorkerActivities(
       : formatWorkerActivity(w);
     if (label) out.set(w.name, label);
   }
+  for (const x of runningNativeMembers(snap)) {
+    const latest = x.events.at(-1);
+    out.set(`native:${x.id}`, latest?.tool || nativeStateLabel(x.state));
+  }
   return out;
 }
 
@@ -3553,10 +3663,12 @@ function computeGraphStageProgress(
     return { label: `REPLAY ${graph.timeline.length}/${total}`, pct };
   }
   const s = source.summary;
-  const activeCount = snap.workers.filter((w) => w.state === "working").length;
-  if (s.worker_count === 0) {
+  const activeCount = snap.swarm?.status === "active" ? snap.workers.filter((w) => w.state === "working").length + runningNativeMembers(snap).length : 0;
+  const memberCount = s.worker_count + nativeMembers(snap).length;
+  if (memberCount === 0) {
     return { label: tr("01 调度就绪", "01 READY"), pct: 0 };
   }
+  if (snap.swarm?.status !== "active" && nativeMembers(snap).length) return { label: tr("本轮已结束", "WAVE ENDED"), pct: 100 };
   if (
     snap.swarm?.status === "done" ||
     (s.merge_count > 0 && activeCount === 0 && s.pending_review_count === 0 && s.review_fail_count === 0)
@@ -3564,9 +3676,9 @@ function computeGraphStageProgress(
     return { label: tr("03 验收集结", "03 CONVERGED"), pct: 100 };
   }
   const convergedCount = graph.nodes.filter(
-    (n) => n.kind === "worker" && (n.state === "merged" || n.review_status === "pass" || n.state === "completed"),
+    (n) => (n.kind === "worker" || n.kind === "native") && (n.state === "merged" || n.review_status === "pass" || n.state === "completed"),
   ).length;
-  const pct = Math.min(100, Math.round((convergedCount / Math.max(1, s.worker_count)) * 100));
+  const pct = Math.min(100, Math.round((convergedCount / Math.max(1, memberCount)) * 100));
   if (activeCount > 0) {
     return { label: tr("02 并行执行", "02 EXECUTING"), pct };
   }
@@ -3594,6 +3706,12 @@ function renderGraphEventTickerHtml(
     .map((ev) => {
       const actorWorker = workersByName.get(ev.from_node) ?? workersByName.get(ev.to_node);
       const actorColor = actorWorker?.backend ? BACKEND_COLORS[actorWorker.backend] ?? "var(--info)" : "var(--tx-1)";
+      if (ev.native_kind) return `<div class="graph-ticker-row">
+        <time class="graph-ticker-time">${esc(fmtTime(ev.created_at))}</time>
+        <span class="graph-ticker-kind badge">${tr("原生", "Native")}</span>
+        <span class="graph-ticker-msg" title="${esc(nativeEventLabel(ev))}"><strong>${esc(actorDisplayName(ev.to_node, snap))}</strong> · ${esc(nativeEventLabel(ev))}</span>
+        <span class="graph-ticker-meta"><button ${buttonAttrs("open-native-detail", "link-btn")} data-native-id="${esc(ev.native_execution_id)}">${tr("详情", "Details")}</button></span>
+      </div>`;
       const kindLabel = getLanguage() === "en" ? ev.kind.replaceAll("_", " ") : graphEdgeKindLabel(ev.kind);
       const fromLabel = actorDisplayName(ev.from_node, snap);
       const toLabel = actorDisplayName(ev.to_node, snap);
@@ -3630,9 +3748,14 @@ function computeGraphCanvasRender(snap: DashboardSnapshot) {
   const graph = replaying ? projectDispatchReplay(source, state.graphReplayCount!) : source;
   const event = replaying ? graph.timeline.at(-1) : undefined;
   const running = new Set(replaying ? event ? [event.to_node] : [] : snap.workers.filter((w) => w.state === "working").map((w) => w.name));
+  if (!replaying) {
+    if (snap.swarm?.status !== "active") running.clear();
+    for (const x of runningNativeMembers(snap)) running.add(`native:${x.id}`);
+  }
   const liveEdges = new Set(graph.edges.filter((edge) => {
     if (edge.mode !== "actual" || !running.has(edge.to)) return false;
     if (event) return graphEventKey(edge.from, edge.to, edge.kind) === graphEventKey(event.from_node, event.to_node, event.kind);
+    if (edge.to.startsWith("native:")) return true;
     const worker = snap.workers.find((w) => w.name === edge.to);
     return !source.backfilled && worker?.latest_turn?.status === "running" && edge.seq != null &&
       edge.seq === worker.latest_turn.trigger_seq && (edge.kind === "dispatch" || edge.kind === "handoff");
@@ -3674,12 +3797,14 @@ function renderGraph(snap: DashboardSnapshot): string {
         <div class="graph-inspector-title">
           <strong>${esc(selectedLabel)}</strong>
           ${selectedNode.kind === "worker" && selectedLabel !== `@${selectedNode.id}` ? `<span class="badge">@${esc(selectedNode.id)}</span>` : ""}
-          <span class="badge">${esc(selectedNode.kind)} · ${esc(selectedNode.state)}</span>
+          <span class="badge">${esc(selectedNode.kind)} · ${selectedNode.native_state ? nativeStateLabel(selectedNode.native_state) : esc(selectedNode.state)}</span>
           ${selectedNode.policy_source ? `<span class="layer-pill ${policyLayerBadgeClass(selectedNode.policy_source)}">${esc(policyLayerLabel(selectedNode.policy_source))}</span>` : ""}
         </div>
         <div class="graph-inspector-actions">
           ${
-            selectedNode.kind === "worker"
+            selectedNode.native_execution_id
+              ? `<button ${buttonAttrs("open-native-detail", "btn btn-primary btn-sm-pad")} data-native-id="${esc(selectedNode.native_execution_id)}">${tr("查看原生执行", "View native run")} ↗</button>`
+              : selectedNode.kind === "worker"
               ? `<button ${buttonAttrs("jump-worker", "btn btn-primary btn-sm-pad")} data-worker="${esc(selectedNode.id)}">${tr("跳转会话 ↗", "Open session ↗")}</button>`
               : ""
           }
@@ -3688,9 +3813,9 @@ function renderGraph(snap: DashboardSnapshot): string {
       </div>
       <div class="kv-grid">
         <div class="kv-cell"><span class="kv-label">${tr("调度身份:", "Identity:")}</span><span class="kv-val">${esc(selectedNode.identity_id || "-")}</span></div>
-        <div class="kv-cell"><span class="kv-label">${tr("后端/模型:", "Backend / model:")}</span><span class="kv-val">${esc(selectedNode.backend || "-")}${selectedNode.model ? ` / ${esc(selectedNode.model)}` : ""}</span></div>
+        <div class="kv-cell"><span class="kv-label">${tr("后端/模型:", "Backend / model:")}</span><span class="kv-val">${esc(selectedNode.native_host ? nativeHostLabel(selectedNode.native_host) : selectedNode.backend || "-")}${selectedNode.model ? ` / ${esc(selectedNode.model)}` : ""}</span></div>
         <div class="kv-cell"><span class="kv-label">${tr("工作区:", "Workspace:")}</span><span class="kv-val">${esc(selectedNode.worktree_branch || selectedNode.workspace_mode || "-")}</span></div>
-        <div class="kv-cell"><span class="kv-label">${tr("消耗/审校:", "Usage / review:")}</span><span class="kv-val">${esc(selectedNode.turns ?? 0)} ${tr("轮", "turns")} · ${esc(fmtCompactTokens(selectedNode.total_tokens ?? 0))} tokens${selectedNode.review_status ? ` · ${esc(selectedNode.review_status)}` : ""}</span></div>
+        <div class="kv-cell"><span class="kv-label">${tr("消耗/审校:", "Usage / review:")}</span><span class="kv-val">${selectedNode.kind === "native" ? (selectedNode.total_tokens == null ? tr("用量未知", "Usage unknown") : `${esc(selectedNode.total_tokens.toLocaleString("en-US"))} tokens`) : `${esc(selectedNode.turns ?? 0)} ${tr("轮", "turns")} · ${esc(fmtCompactTokens(selectedNode.total_tokens ?? 0))} tokens`}${selectedNode.review_status ? ` · ${esc(selectedNode.review_status)}` : ""}</span></div>
       </div>
       <div class="graph-io-rows">
         <div><span class="muted">${tr("入边", "Inbound")} (${inEdges.length}):</span> ${inEdges.length > 0 ? inEdges.map((e) => formatEdgeChip(e, "in")).join(" ") : `<span class="muted">${tr("无", "None")}</span>`}</div>
@@ -3720,7 +3845,8 @@ function renderGraph(snap: DashboardSnapshot): string {
   }
 
   const total = source.timeline.length;
-  const activeCount = snap.workers.filter((w) => w.state === "working").length;
+  const activeCount = snap.swarm?.status === "active" ? snap.workers.filter((w) => w.state === "working").length + runningNativeMembers(snap).length : 0;
+  const memberCount = s.worker_count + nativeMembers(snap).length;
   const status = replaying ? tr("事件回放", "Event replay") : source.backfilled ? tr("历史重建", "Reconstructed history")
     : isReadOnly() ? tr("历史记录", "Recorded history") : tr("实时更新", "Live updates");
   const focusChipLabel = selectedNode
@@ -3763,7 +3889,7 @@ function renderGraph(snap: DashboardSnapshot): string {
             ? `<div class="graph-hud-event">
                 ${
                   event
-                    ? `<span class="badge ${edgeKindCssClass(event.kind)}">${getLanguage() === "en" ? esc(event.kind.replaceAll("_", " ")) : esc(graphEdgeKindLabel(event.kind))}</span>
+                    ? `<span class="badge ${edgeKindCssClass(event.kind)}">${event.native_kind ? esc(nativeEventLabel(event)) : getLanguage() === "en" ? esc(event.kind.replaceAll("_", " ")) : esc(graphEdgeKindLabel(event.kind))}</span>
                       <span class="graph-event-route">${esc(actorDisplayName(event.from_node, snap))} → ${esc(actorDisplayName(event.to_node, snap))}</span>
                       ${event.seq ? `<button class="md-seq-ref" type="button" data-action="scroll-seq" data-seq="${esc(event.seq)}">#${esc(event.seq)} ↗</button>` : ""}
                       <time class="muted">${esc(fmtTime(event.created_at))}</time>`
@@ -3778,7 +3904,7 @@ function renderGraph(snap: DashboardSnapshot): string {
             : `<div class="graph-hud-kpis">
                 <span class="kpi-cell ${activeCount > 0 ? "is-active" : ""}"><b>${activeCount}</b><i>${tr("ACTIVE 执行中", "ACTIVE")}</i></span>
                 <span class="kpi-cell ${s.pending_review_count > 0 ? "is-warn" : ""}"><b>${s.pending_review_count}</b><i>${tr("待审 REVIEW", "REVIEW")}</i></span>
-                <span class="kpi-cell"><b>${s.worker_count}</b><i>${tr("成员 AGENTS", "AGENTS")}</i></span>
+                <span class="kpi-cell"><b>${memberCount}</b><i>${tr("成员 AGENTS", "AGENTS")}</i></span>
                 <span class="kpi-cell"><b>${total}</b><i>${tr("记录 EVENTS", "EVENTS")}</i></span>
                 <span class="kpi-cell ${s.review_pass_count > 0 ? "is-ok" : ""}"><b>${s.review_pass_count}</b><i>${tr("通过 PASS", "PASS")}</i></span>
                 ${s.review_fail_count > 0 ? `<span class="kpi-cell is-err"><b>${s.review_fail_count}</b><i>${tr("打回 FAIL", "FAIL")}</i></span>` : ""}
@@ -3842,11 +3968,16 @@ function renderGraph(snap: DashboardSnapshot): string {
 }
 
 function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): string {
-  if (global || state.activeTab === "board" || !snap.swarm || snap.workers.length === 0) return "";
+  const children = nativeMembers(snap);
+  const count = snap.workers.length + children.length;
+  if (global || state.activeTab === "board" || !snap.swarm || !count) return "";
   const workers = snap.workers;
-  const workingCount = workers.filter((w) => w.state === "working").length;
+  const workingCount = snap.swarm.status === "active" ? workers.filter((w) => w.state === "working").length + runningNativeMembers(snap).length : 0;
+  const avatar = (x: typeof children[number], size: number) => renderEmployeeAvatarSvg({
+    backend: x.host === "antigravity" || x.host === "gemini-app" ? "agy" : x.host, model: x.actual_model ?? x.requested_model, name: x.name, size, animated: false,
+  });
   const hasBottomComposer = state.activeTab === "detail" && state.workerDetailOpen && state.detailViewMode === "chat";
-  const extraCount = Math.max(0, workers.length - 4);
+  const extraCount = Math.max(0, count - 4);
   const dups = duplicateWorkerDisplayNames(workers, snap.staff_roster);
   const stack = workers
     .slice(0, 4)
@@ -3861,7 +3992,7 @@ function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): strin
         animated: false,
       }),
     )
-    .join("");
+    .join("") + children.slice(0, Math.max(0, 4 - workers.length)).map((x) => avatar(x, 22)).join("");
   const metaText =
     workingCount > 0
       ? tr(`${workingCount} 运行中`, `${workingCount} running`)
@@ -3871,7 +4002,7 @@ function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): strin
   const popover = state.teamDockOpen
     ? `<section class="team-dock-popover" role="dialog" aria-label="${tr("团队成员", "Team members")}">
         <header class="team-dock-head">
-          <span>${esc(workers.length)} ${tr("位团队成员", "team members")}</span>
+          <span>${esc(count)} ${tr("位团队成员", "team members")}</span>
           <button ${buttonAttrs("close-team-dock", "btn btn-icon")} aria-label="${esc(t("cancel"))}">×</button>
         </header>
         <div class="team-dock-list">
@@ -3895,6 +4026,9 @@ function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): strin
               </button>`;
             })
             .join("")}
+          ${children.map((x) => `<button ${buttonAttrs("open-native-detail", "team-dock-row")} data-native-id="${esc(x.id)}">
+            ${avatar(x, 28)}<span class="team-dock-copy"><strong>${esc(x.name)}</strong><small>${tr("原生", "Native")} · ${esc(nativeHostLabel(x.host))}</small></span>
+            <span class="team-dock-state">${nativeStateLabel(x.state)}</span></button>`).join("")}
         </div>
       </section>`
     : "";
@@ -3902,7 +4036,7 @@ function renderFloatingTeamDock(snap: DashboardSnapshot, global: boolean): strin
     ${popover}
     <button ${buttonAttrs("toggle-team-dock", "team-dock-pill")} aria-expanded="${state.teamDockOpen}">
       <span class="team-dock-avatars" aria-hidden="true">${stack}${extraCount > 0 ? `<span class="team-dock-more">+${esc(extraCount)}</span>` : ""}</span>
-      <span class="team-dock-label">${esc(workers.length)} ${tr("位团队成员", "team members")}</span>
+      <span class="team-dock-label">${esc(count)} ${tr("位团队成员", "team members")}</span>
       <span class="team-dock-meta">${esc(metaText)}</span>
       <span class="team-dock-arrow" aria-hidden="true">${state.teamDockOpen ? "▾" : "▴"}</span>
     </button>
@@ -3946,6 +4080,7 @@ const ALL_SCROLL_SELECTORS = [
   ".board-list",
   ".blackboard-list",
   ".chat-people",
+  ".native-detail",
   ".candidate-drawer",
   ".staff-editor-modal",
 ] as const;
@@ -4045,6 +4180,8 @@ function render(boardJumpSeq?: number): void {
   const scroll = captureScrollPositions();
   const sameSwarm = root.dataset.renderedSwarm === (snap.swarm?.id ?? "");
   if (!sameSwarm) {
+    nativeDetail = null;
+    nativePageRequest = null;
     const planSwitchedToItsRun = Boolean(state.developmentPlanReceipt?.run_id && state.developmentPlanReceipt.run_id === snap.swarm?.id);
     state.deliverableWorkflow = null;
     state.deliverableWorkflowOpen = planSwitchedToItsRun;
@@ -4097,6 +4234,15 @@ function render(boardJumpSeq?: number): void {
   const previousPage = root.dataset.page ?? "";
   closeMentionPopover();
   const global = currentSurface() === "global";
+  const nativeSeat = snap.native?.executions.find((x) => x.id === nativeDetail?.id);
+  if (global || !nativeSeat || nativeDetail?.wave !== snap.swarm?.id || nativeDetail?.host !== nativeSeat.host ||
+    nativeDetail?.agent !== nativeSeat.agent_id) nativeDetail = null;
+  if (nativeDetail?.mode === "chat" && !nativeDetail.failed && nativeSeat?.message_count && nativeSeat.message_count !== nativeDetail.loadedCount) {
+    void loadNativeMessages(nativeDetail, nativeSeat.message_count);
+  }
+  const nativeViewKey = nativeDetail ? JSON.stringify([nativeDetail.id, nativeDetail.mode, nativeDetail.traceTurn]) : "";
+  const sameNativeView = root.dataset.nativeView === nativeViewKey;
+  root.dataset.nativeView = nativeViewKey;
   const page = global ? `${state.globalTab}:${state.globalHrSection}` : state.activeTab;
   root.dataset.page = page;
   const localBuildId = getBuildId();
@@ -4188,7 +4334,7 @@ function render(boardJumpSeq?: number): void {
     : state.activeTab === "detail" ? renderDetail(snap)
     : state.activeTab === "graph" ? renderFlow(snap)
     : state.activeTab === "board" ? renderBoard(snap)
-    : snap.swarm ? renderSessionPeople(snap) : renderSessionEmptyCard(snap);
+    : snap.swarm ? renderSessionPeople(snap, isReadOnly()) : renderSessionEmptyCard(snap);
 
   const shellHtml = `<div class="app-shell mode-detail company-app ${global ? "is-global-surface" : ""}">
     <header class="topbar ${global ? "global-topbar" : ""}">
@@ -4214,7 +4360,7 @@ function render(boardJumpSeq?: number): void {
       return mismatch ? `<div class="update-banner" role="status">${esc(mismatch)}</div>` : "";
     })()}
     ${readonly ? `<div class="readonly-banner">${esc(t("readonly"))}${snap.read_only_reason ? ` · ${esc(snap.read_only_reason)}` : ""}</div>` : ""}
-    ${view}${renderTeamDrawer(snap)}${renderCandidateDrawer()}${renderStaffEditorModal({
+    ${view}${nativeDetail ? renderNativeDetail(snap, nativeDetail.id, readonly, nativePageRequest?.id === nativeDetail.id, nativeDetail, state.expandedKeys) : ""}${renderTeamDrawer(snap)}${renderCandidateDrawer()}${renderStaffEditorModal({
       draft: state.staffEditorDraft,
       catalog: state.backendModels,
       busy: state.staffSaving,
@@ -4245,6 +4391,7 @@ function render(boardJumpSeq?: number): void {
   if (previousPage === page && (global || sameSwarm)) {
     root.querySelectorAll("details").forEach((item, i) => { if (openDetails[i] !== undefined) item.open = openDetails[i]!; });
     let filteredScroll = sameEmployeeView ? scroll : scroll.filter(({ selector }) => selector !== ".employee-detail");
+    if (!sameNativeView) filteredScroll = filteredScroll.filter(({ selector }) => selector !== ".native-detail");
     if (boardJumpSeq !== undefined) filteredScroll = filteredScroll.filter(({ selector }) => selector !== ".board-list");
     if (global && page === "hr:companies" && !sameVendor) {
       filteredScroll = filteredScroll.filter(({ selector }) => selector !== ".campus-inspector");
@@ -5529,6 +5676,103 @@ function bindDomEvents(): void {
       const worker = btn.dataset.worker;
       const swarmId = state.snapshot?.swarm?.id;
 
+      if (action === "open-native-detail" && btn.dataset.nativeId) {
+        const seat = state.snapshot?.native?.executions.find((x) => x.id === btn.dataset.nativeId);
+        if (!swarmId || !seat) return;
+        nativeDetail = { id: seat.id, wave: swarmId, host: seat.host, agent: seat.agent_id, mode: btn.dataset.mode === "trace" ? "trace" : "chat" };
+        state.teamDockOpen = false;
+        stopGraphReplay(true);
+        stopTimelineReplay();
+        render();
+        document.querySelector<HTMLElement>(".native-detail")?.focus({ preventScroll: true });
+        return;
+      }
+      if (action === "close-native-detail") { closeNativeDetail(); return; }
+      if (action === "native-tab" && nativeDetail) {
+        nativeDetail.mode = btn.dataset.mode === "trace" ? "trace" : "chat";
+        nativeDetail.traceTurn = btn.dataset.turn;
+        render();
+        document.querySelector<HTMLElement>(".native-detail .nav-tab.active")?.focus({ preventScroll: true });
+        return;
+      }
+      if (action === "native-copy" && nativeDetail) {
+        const message = nativeDetail.page?.messages.find((m) => m.row_id === Number(btn.dataset.messageId));
+        if (message) await copyText(message.text);
+        return;
+      }
+      if ((action === "older-native-messages" || action === "retry-native-messages") && nativeDetail) {
+        const count = state.snapshot?.native?.executions.find((x) => x.id === nativeDetail?.id)?.message_count;
+        const before = action === "older-native-messages" ? nativeDetail.page?.next_before : nativeDetail.retryBefore;
+        if (count && !nativeDetail.loading) {
+          void loadNativeMessages(nativeDetail, count, before ?? undefined);
+          render();
+        }
+        return;
+      }
+      if (action === "older-native-events" && btn.dataset.nativeId) {
+        await loadOlderNativeEvents(btn.dataset.nativeId);
+        return;
+      }
+      if (["native-stop", "native-message", "native-observe-toggle", "native-capture-toggle"].includes(action ?? "")) {
+        const snapshot = state.snapshot;
+        const native = snapshot?.native;
+        const id = btn.dataset.execution;
+        if (!snapshot?.swarm || !native?.can_manage || state.historyBrowsingMode || isReadOnly() || snapshot.swarm.status !== "active") {
+          showToast(tr("当前工作区不可管理宿主 Agent", "Native agents cannot be managed in this view"));
+          return;
+        }
+        let payload: NativeAction;
+        if (action === "native-capture-toggle") {
+          if (!supportsNativeHooks(native.host) || native.host !== "codex" || !native.observing) return;
+          payload = { swarm_id: snapshot.swarm.id, action: "capture_replies", enabled: btn.dataset.enabled === "true" };
+        } else if (action === "native-observe-toggle") {
+          if (!supportsNativeHooks(native.host)) return;
+          payload = { swarm_id: snapshot.swarm.id, action: "observe", enabled: btn.dataset.enabled === "true" };
+        } else {
+          const execution = native.executions.find((item) => item.id === id);
+          if (!execution || !id || !canManageNativeExecution(snapshot, execution, state.historyBrowsingMode || isReadOnly())) return;
+          if (action === "native-stop") {
+            if (hasNativeStopRequest(execution)) return;
+            payload = { swarm_id: snapshot.swarm.id, action: "stop", execution_id: id, request_id: crypto.randomUUID() };
+          } else {
+            const field = [...document.querySelectorAll<HTMLTextAreaElement>("[data-native-message]")]
+              .find((item) => item.dataset.nativeMessage === id);
+            const message = field?.value.trim() ?? "";
+            if (!message) { field?.focus(); return; }
+            payload = { swarm_id: snapshot.swarm.id, action: "message", execution_id: id, request_id: crypto.randomUUID(), message,
+              ...(execution.message_count != null ? { record_in_chat: true } : {}) };
+          }
+        }
+        const busyKey = payload.action === "observe" || payload.action === "capture_replies"
+          ? `${snapshot.swarm.id}:observe`
+          : `${snapshot.swarm.id}:${payload.execution_id}`;
+        if (!beginNativeAction(busyKey)) return;
+        btn.setAttribute("disabled", "true");
+        try {
+          const result = await callBackendTool<{ native: NativeSnapshot }>("app_native_action", { ...payload }, {
+            method: "POST", url: "/api/native", body: { ...payload },
+          });
+          if (state.snapshot?.swarm?.id !== snapshot.swarm.id || !result.native) return;
+          state.snapshot = mergeNativeWindow({ ...state.snapshot, native: result.native }, state.snapshot);
+          if (action === "native-stop") showToast(tr("已提交停止请求，等待宿主确认", "Stop requested; waiting for host confirmation"));
+          else if (action === "native-message") {
+            const field = [...document.querySelectorAll<HTMLTextAreaElement>("[data-native-message]")]
+              .find((item) => item.dataset.nativeMessage === id);
+            if (field) field.value = "";
+            showToast(tr("已提交追加消息，等待宿主处理", "Message submitted; waiting for host handling"));
+          }
+          else if (payload.action === "capture_replies") showToast(payload.enabled ? tr("本波次将保存子席停止时的可见回复", "Saving visible child replies at stop for this wave") : tr("已停止记录后续回复", "Reply capture disabled"));
+          else showToast(payload.enabled ? tr("已开启本波次观测", "Observation enabled for this wave") : tr("已关闭本波次观测", "Observation disabled for this wave"));
+          render();
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : tr("原生 Agent 操作失败", "Native agent action failed"));
+          btn.removeAttribute("disabled");
+        } finally {
+          endNativeAction(busyKey);
+        }
+        return;
+      }
+
       if (action === "dev-plan-open") {
         state.developmentPlanMode = "multi";
         const conversationId = developmentPlanConversationId();
@@ -6667,6 +6911,7 @@ function bindDomEvents(): void {
       if (action === "scroll-seq" && btn.dataset.seq) {
         const seq = Number(btn.dataset.seq);
         if (Number.isInteger(seq) && seq > 0) {
+          if (btn.closest(".native-detail")) nativeDetail = null;
           scrollToBoardSeq(seq);
         }
         return;
@@ -7379,7 +7624,7 @@ function bindDomEvents(): void {
         const eventEl = document.querySelector<HTMLElement>(".graph-hud-event");
         if (eventEl) {
           eventEl.innerHTML = event
-            ? `<span class="badge ${edgeKindCssClass(event.kind)}">${getLanguage() === "en" ? esc(event.kind.replaceAll("_", " ")) : esc(graphEdgeKindLabel(event.kind))}</span>
+            ? `<span class="badge ${edgeKindCssClass(event.kind)}">${event.native_kind ? esc(nativeEventLabel(event)) : getLanguage() === "en" ? esc(event.kind.replaceAll("_", " ")) : esc(graphEdgeKindLabel(event.kind))}</span>
               <span class="graph-event-route">${esc(actorDisplayName(event.from_node, snap))} → ${esc(actorDisplayName(event.to_node, snap))}</span>
               ${event.seq ? `<button class="md-seq-ref" type="button" data-action="scroll-seq" data-seq="${esc(event.seq)}">#${esc(event.seq)} ↗</button>` : ""}
               <time class="muted">${esc(fmtTime(event.created_at))}</time>`
@@ -7521,6 +7766,7 @@ function cleanupGraphObservers(): void {
 
 export function disposeEmbeddedWorkbench(): void {
   workbenchDisposed = true;
+  nativeDetail = null;
   workbenchEpoch += 1;
   connected = false;
   embeddedSwarmId = null;
@@ -7669,6 +7915,11 @@ export async function startDashboard(embedded?: EmbeddedWorkbench, injectedMcpAp
   }
   if (!dashboardKeydownListener) {
     dashboardKeydownListener = (event) => {
+      if (event.key === "Escape" && nativeDetail) {
+        event.preventDefault();
+        closeNativeDetail();
+        return;
+      }
       if (event.key !== "Escape" || !state.blackboardOpen || !(event.target instanceof Element)
         || !event.target.closest("#coordination-board")) return;
       event.preventDefault();
@@ -7777,7 +8028,7 @@ export async function startDashboard(embedded?: EmbeddedWorkbench, injectedMcpAp
         }
         if (!state.globalOverride && snap.ui_focus.tab) applyTab(snap.ui_focus.tab);
       }
-      state.snapshot = snap;
+      state.snapshot = mergeNativeWindow(snap, state.snapshot ?? undefined);
       reconcileAgySelection();
       render();
     };

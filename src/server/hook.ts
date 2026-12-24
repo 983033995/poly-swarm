@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { observeNativePayload } from "./native_hook.js";
 import { fetchHostConversationMeta, hasHostConversationEnv } from "../core/host_conversations.js";
 
 interface TranscriptStep {
@@ -66,7 +67,7 @@ function isToolMatch(toolName: string, target: string): boolean {
 }
 
 function isPolySwarmTool(toolName: string): boolean {
-  return /(?:^|[_/])poly_(?:swarm|board|worker|workflow)(?:$|[_a-z0-9]*)/i.test(toolName);
+  return /(?:^|[_/])poly_(?:swarm|board|worker|workflow|native)(?:$|[_a-z0-9]*)/i.test(toolName);
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -191,6 +192,7 @@ export function evaluatePostInvocationHook(
 
   let swarm: SwarmRow | null = null;
   let workers: WorkerRow[] = [];
+  let nativeCount = 0;
   const sqlite = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const rawBinding = sqlite
@@ -230,11 +232,17 @@ export function evaluatePostInvocationHook(
       )
       .all(swarm.id) as Record<string, unknown>[];
     workers = rawWorkers.map((row) => ({ ...row }) as unknown as WorkerRow);
+    if (binding.active_swarm_id === swarm.id && sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_executions'").get()) {
+      const native = sqlite.prepare(`SELECT count(*) AS n, MAX(updated_at) AS last_seen FROM native_executions
+        WHERE swarm_id=? AND host='antigravity' AND conversation_id=? AND origin<>'main'`).get(swarm.id, conversationId);
+      nativeCount = Number(native?.n ?? 0);
+      if (nativeCount) swarm.updated_at = Math.max(swarm.updated_at, Number(native?.last_seen));
+    }
   } finally {
     sqlite.close();
   }
 
-  if (workers.length === 0) return {};
+  if (!workers.length && !nativeCount) return {};
 
   const userInputMs = typeof lastUser.created_at === "string" ? Date.parse(lastUser.created_at) || 0 : 0;
   if (!touchedPolySwarmInTurn && !(userInputMs > 0 && Number(swarm.updated_at) >= userInputMs - 5000)) {
@@ -262,7 +270,7 @@ export function evaluatePostInvocationHook(
     return `- **@${w.name}** · \`${w.backend}${modelPart}\` · ${w.role} · ${w.state} · ${formatCompactTokens(Number(w.total_tokens) || 0)} tokens`;
   });
   const markdown = [
-    `**${workers.length} 位团队成员** · \`${swarm.title}\` (\`${swarm.id}\`, ${statusText})`,
+    `**${nativeCount ? `原生执行 ${nativeCount} 项 · 外部成员 ${workers.length} 位` : `${workers.length} 位团队成员`}** · \`${swarm.title}\` (\`${swarm.id}\`, ${statusText})`,
     ...lines,
   ].join("\n");
 
@@ -436,8 +444,13 @@ export async function runPostInvocationHookCli(): Promise<void> {
       const payload = JSON.parse(raw) as unknown;
       if (payload && typeof payload === "object" && !Array.isArray(payload)) {
         const rec = payload as Record<string, unknown>;
-        await syncHookConversationTitles(rec).catch(() => 0);
-        output = evaluatePostInvocationHook(rec);
+        // Do not parse a child transcript or inject a team recap into a subagent.
+        if (!rec.rootConversationId || rec.rootConversationId === rec.conversationId) {
+          await syncHookConversationTitles(rec).catch(() => 0);
+          output = evaluatePostInvocationHook(rec);
+        } else if (Buffer.byteLength(raw) <= 65_536) {
+          observeNativePayload("antigravity", rec);
+        }
       }
     }
   } catch (err) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { persistentNodePath } from "../scripts/host-install-config.mjs";
 import { installWorkbuddyPlugin } from "../scripts/install-workbuddy-plugin.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +19,27 @@ const PROXY = "http://127.0.0.1:7897";
 const withProxy = { HTTPS_PROXY: PROXY, NO_PROXY: "localhost,127.0.0.1,::1" };
 
 describe("WorkBuddy 宿主适配配置", () => {
+  it("只持久化指向安装器自身的 Homebrew 稳定路径，版本切换后仍有效", (t) => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "poly-node-")));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const formula of ["node", "node@22"]) {
+      const stable = path.join(dir, formula === "node" ? "bin/node" : `opt/${formula}/bin/node`);
+      const [old, next] = ["1", "2"].map(v => path.join(dir, "Cellar", formula, v, "bin/node")) as [string, string];
+      for (const item of [old, next, stable]) fs.mkdirSync(path.dirname(item), { recursive: true });
+      for (const item of [old, next]) fs.writeFileSync(item, "");
+      assert.equal(persistentNodePath(old), old);
+      fs.symlinkSync(old, stable);
+      const installed = persistentNodePath(old);
+      assert.equal(installed, stable);
+      fs.unlinkSync(stable);
+      fs.symlinkSync(next, stable);
+      assert.equal(persistentNodePath(old), old, "must not silently choose another runtime");
+      fs.unlinkSync(old);
+      assert.equal(fs.realpathSync(installed), next);
+      assert.equal(persistentNodePath(next), stable);
+    }
+  });
+
   it("安装前完整预检，保留旧包、配置和运行中的服务", async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ps-wb-install-"));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -68,6 +90,8 @@ describe("WorkBuddy 宿主适配配置", () => {
     const bridge = JSON.parse(fs.readFileSync(path.join(market, ".mcp.json"), "utf8"));
     assert.deepEqual(bridge.mcpServers["poly-swarm"].args, [server, "--mcp-connect", path.join(base, "mcp.sock")]);
     const plist = fs.readFileSync(path.join(home, "Library/LaunchAgents/com.poly-swarm.workbuddy.plist"), "utf8");
+    assert.equal(bridge.mcpServers["poly-swarm"].command, persistentNodePath());
+    assert.ok(plist.includes(`<string>${persistentNodePath()}</string><string>${server}</string>`));
     assert.match(plist, /--http-port.*18801.*--share-talent.*--host.*workbuddy/);
     assert.ok(commands.every(cmd => cmd === "launchctl print" || cmd === "plutil -lint"));
     assert.equal(commands.filter(cmd => cmd === "plutil -lint").length, 2);

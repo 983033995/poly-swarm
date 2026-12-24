@@ -101,6 +101,36 @@ describe("task timing report CLI", () => {
     }
   });
 
+  it("counts workflow turns before their dispatch edge without inventing a closure", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "poly-timing-workflow-"));
+    const dbPath = path.join(dir, "fixture.db");
+    try {
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.exec(`
+          CREATE TABLE swarms (id TEXT,title TEXT,status TEXT,created_at INTEGER,updated_at INTEGER);
+          CREATE TABLE workers (id TEXT,swarm_id TEXT,name TEXT,role TEXT,review_of TEXT);
+          CREATE TABLE board_messages (seq INTEGER,swarm_id TEXT,sender TEXT,tag TEXT,text TEXT,turn_id TEXT,created_at INTEGER);
+          CREATE TABLE dispatch_edges (swarm_id TEXT,from_node TEXT,to_node TEXT,kind TEXT,seq INTEGER,turn_id TEXT,created_at INTEGER);
+          CREATE TABLE turns (id TEXT,swarm_id TEXT,worker_name TEXT,backend TEXT,mode TEXT,status TEXT,error_kind TEXT,started_at INTEGER,ended_at INTEGER,duration_ms INTEGER);
+          INSERT INTO swarms VALUES ('wf','fixture','active',90,95);
+          INSERT INTO dispatch_edges VALUES ('wf','coordinator','wf:a','dispatch',NULL,'a',101);
+          INSERT INTO turns VALUES ('early','wf','wf:a','agy','readonly','completed','none',96,99,3),
+            ('a','wf','wf:a','agy','readonly','completed','none',100,140,40),
+            ('b','wf','wf:b','agy','readonly','failed','unknown',150,170,20);
+        `);
+      } finally { db.close(); }
+      const result = spawnSync(process.execPath, [path.join(process.cwd(), "scripts", "task-timing-report.mjs"), "--db", dbPath, "--json"], { encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      const task = JSON.parse(result.stdout).tasks[0];
+      assert.equal(task.start_at, 100);
+      assert.equal(task.turn_count, 2);
+      assert.equal(task.turn_execution_ms_union, 60);
+      assert.equal(task.end_at, null);
+      assert.equal(task.wall_clock_ms, null);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("opens the database read-only", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "poly-swarm-timing-readonly-"));
     const dbPath = path.join(dir, "fixture.db");

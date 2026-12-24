@@ -132,11 +132,13 @@ function summarizeSwarm(swarm, data) {
   const terminalMessages = messages.filter((row) => ["done", "review_pass", "merged"].includes(row.tag));
   const isClosed = ["done", "completed", "merged", "cancelled"].includes(String(swarm.status).toLowerCase());
   const terminal = isClosed ? terminalMessages.reduce((latest, row) => Math.max(latest, row.created_at), 0) || null : null;
-  const observationEnd = Number(swarm.updated_at) || null;
+  const turns = data.turns.filter((row) => row.swarm_id === swarm.id);
+  // Workflow turns can finish without touching the swarm or posting to the board.
+  const observationEnd = isClosed ? Number(swarm.updated_at) || null : turns.reduce(
+    (latest, row) => Math.max(latest, row.ended_at ?? row.started_at ?? 0), Number(swarm.updated_at) || 0) || null;
   const end = terminal ?? (isClosed ? observationEnd : null);
   const completed = isClosed;
 
-  const turns = data.turns.filter((row) => row.swarm_id === swarm.id);
   const relevantTurns = start == null ? [] : turns.filter((row) => row.started_at >= start && (end == null || row.started_at <= end));
   const intervals = relevantTurns
     .map((row) => ({ start: row.started_at, end: Math.min(row.ended_at ?? observationEnd, end ?? observationEnd) }))
@@ -235,9 +237,12 @@ function loadDatabase(dbPath) {
     const workerBySwarmName = new Map(workers.map((row) => [`${row.swarm_id}\0${row.name}`, row]));
     const messages = all(db, "SELECT seq,swarm_id,sender,tag,text,turn_id,created_at FROM board_messages ORDER BY seq");
     // A dispatch edge may be recorded after its turn starts; the triggering brief is the start.
-    const dispatches = all(db, `SELECT e.swarm_id,e.to_node AS worker_name,e.seq,COALESCE(m.created_at,e.created_at) AS created_at
+    const linkedTurn = columns(db, "dispatch_edges").has("turn_id");
+    const dispatches = all(db, `SELECT e.swarm_id,e.to_node AS worker_name,e.seq,
+      COALESCE(m.created_at,${linkedTurn ? "MIN(t.started_at,e.created_at)," : ""}e.created_at) AS created_at
       FROM dispatch_edges e LEFT JOIN board_messages m ON m.swarm_id=e.swarm_id AND m.seq=e.seq
-      WHERE e.kind='dispatch' AND e.from_node='coordinator' AND (m.tag='brief' OR m.tag IS NULL)`);
+      ${linkedTurn ? "LEFT JOIN turns t ON t.id=e.turn_id AND t.swarm_id=e.swarm_id AND t.worker_name=e.to_node AND e.seq IS NULL" : ""}
+      WHERE e.kind='dispatch'  AND e.from_node='coordinator' AND (m.tag='brief' OR m.tag IS NULL)`);
     const turnSelect = `SELECT t.id,t.swarm_id,t.worker_name,t.backend,t.mode,t.status,t.error_kind,t.started_at,t.ended_at,t.duration_ms${turnColumns.has("company_id") ? ",t.company_id" : ",NULL AS company_id"}${turnColumns.has("actual_model") ? ",t.actual_model" : ",NULL AS actual_model"},
       w.role,w.review_of${workerColumns.has("company_id") ? ",w.company_id" : ",NULL"} AS worker_company_id${workerColumns.has("agy_account_id") ? ",w.agy_account_id" : ",NULL AS agy_account_id"}
       FROM turns t LEFT JOIN workers w ON w.swarm_id=t.swarm_id AND w.name=t.worker_name ORDER BY t.started_at,t.id`;

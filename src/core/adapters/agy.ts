@@ -4,6 +4,8 @@ import path from "node:path";
 import type { BackendModelOption } from "../../shared/types.js";
 import type { BackendOverrideConfig } from "../config.js";
 import { agyProfileCommand, agyProxyEnv, type AgyLaunchProfile } from "../agy_accounts.js";
+import { requiredFileIssue } from "../worker_inputs.js";
+import { screenAgyReadPaths } from "./agy_paths.js";
 import {
   AGY_ACCOUNT_VERIFICATION_GUIDANCE,
   isAgyAccountVerificationRequired,
@@ -40,7 +42,7 @@ const HEADLESS_READONLY_INSTRUCTIONS = [
   "AGY headless read-only: use the following only if advertised by this session: list_dir, grep_search and read_file within the assigned workspace, plus evidence supplied in this prompt. External paths and binary media are out of scope.",
   "Do not use run_command, shell commands, or any tool that requests approval, even for reading, listing, searching, Git, or tests. This session cannot request approval.",
   "If a tool is denied, leave that action and its target alone; do not retry via another tool or wrapper. Report findings from permitted evidence, or report [blocked] with what is missing if you cannot answer.",
-  "Locate before reading: start with the verified path list, list_dir, or grep_search. Read files whose exact paths were observed or supplied. If a file does not exist, locate its real name with list_dir or grep_search before another read; never try a series of guessed filenames. If directory/search tools are absent, use the verified paths and supplied excerpts directly. A partial list is not proof of absence. Skip absent optional files and report a missing required input rather than guessing.",
+  "Locate before reading: start with verified workspace paths, list_dir, or grep_search. A mention in a brief, history, excerpt or diff does not authorize a read. Never follow links outside the assigned workspace, inspect Git internals or reconstruct omitted paths from fragments. Prefer supplied evidence. If a file does not exist, locate its real name before another read; never try a series of guessed filenames. A partial list is not proof of absence. Skip absent optional files and report [blocked] for missing required evidence.",
 ].join("\n");
 
 /** Small path-only hint from the actual turn directory, including uncommitted files. */
@@ -151,7 +153,7 @@ export class AgyAdapter extends BaseCliAdapter {
 
   buildCommand(input: AdapterRunInput): { args: string[] } {
     const prompt = input.mode === "readonly"
-      ? `${HEADLESS_READONLY_INSTRUCTIONS}${readonlyWorkspacePaths(input.cwd)}\n\n${input.prompt}`
+      ? `${HEADLESS_READONLY_INSTRUCTIONS}${readonlyWorkspacePaths(input.cwd)}\n\n${screenAgyReadPaths(input)}`
       : input.prompt;
     const args: string[] = ["-p", prompt, "--output-format", "stream-json"];
     if (input.sessionId) {
@@ -193,7 +195,19 @@ export class AgyAdapter extends BaseCliAdapter {
     if (input.mode !== "readonly") {
       return sanitizeResult(await super.runTurn({ ...input, onEvent: publishEvent }));
     }
+    // A queued seat, a resumed turn and a material continuation can all outlive
+    // the dispatch-time check. Check the actual checkout, not the source HEAD.
+    for (const [index, file] of (input.workspaceBrief?.requiredFiles ?? []).entries()) {
+      const issue = requiredFileIssue(input.cwd, file);
+      if (!issue) continue;
+      const message = `AGY 当前工作区 required_files 第 ${index + 1} 项不可用（${issue}）。请改用可读且不经符号链接的普通文件，或提供已授权的材料摘录；未启动 CLI。`;
+      publishEvent({ kind: "error", title: "AGY workspace preflight", content: message });
+      return { ok: false, outputText: "", finalReply: null, errorKind: "evidence_missing", errorMessage: message,
+        usage: { accuracy: "estimated", input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: null },
+        durationMs: 0, toolCallsCount: 0, exitCode: null };
+    }
     let permissionDeniedWithoutReply = false;
+    let deniedReadTool: string | undefined;
     let deniedTool: string | null = null;
     let consecutiveMisses = 0;
     let totalMisses = 0;
@@ -203,12 +217,13 @@ export class AgyAdapter extends BaseCliAdapter {
       signal: input.signal ? AbortSignal.any([input.signal, lookupStop.signal]) : lookupStop.signal,
       onEvent: (ev) => {
         if (ev.meta?.agySubstantiveReply === true) permissionDeniedWithoutReply = false;
-        if (ev.kind === "error" && /permission check failed for|user denied permission/i.test(ev.content)) {
+        if ((ev.kind === "error" || (ev.kind === "raw" && ev.title === "stderr")) &&
+            /permission check failed for|user denied permission|no output produced.*required.*permission.*auto-denied/i.test(ev.content)) {
           permissionDeniedWithoutReply = true;
-          deniedTool = /^[a-z][a-z0-9_]{0,63}$/i.test(ev.title ?? "") ? ev.title! : null;
-        } else if (ev.kind === "raw" && ev.title === "stderr" && /no output produced.*required.*permission.*auto-denied/i.test(ev.content)) {
-          permissionDeniedWithoutReply = true;
-          deniedTool ??= /required the "([a-z][a-z0-9_]{0,63})" permission/i.exec(ev.content)?.[1] ?? null;
+          const namedTool = /required the "([a-z][a-z0-9_]{0,63})" permission/i.exec(ev.content)?.[1]
+            ?? /permission check failed for (read_file|list_dir|grep_search)\b/i.exec(ev.content)?.[1];
+          deniedTool = namedTool ?? (ev.kind === "error" && /^[a-z][a-z0-9_]{0,63}$/i.test(ev.title ?? "") ? ev.title! : deniedTool);
+          if (deniedTool && /^(?:read_file|list_dir|grep_search)$/i.test(deniedTool)) deniedReadTool = deniedTool;
         }
         publishEvent(ev);
         const tool = ev.title?.toLowerCase();
@@ -222,6 +237,9 @@ export class AgyAdapter extends BaseCliAdapter {
         }
       },
     });
+    // Progress deltas (and stderr ordering) cannot prove that a denied read
+    // was followed by an answer based on other, permitted evidence.
+    if (deniedReadTool) permissionDeniedWithoutReply = !result.finalReply?.trim();
     if (lookupStop.signal.aborted && !input.signal?.aborted && !permissionDeniedWithoutReply) {
       return {
         ...result, ok: false, outputText: "", errorKind: "file_lookup_exhausted",
@@ -230,8 +248,9 @@ export class AgyAdapter extends BaseCliAdapter {
     }
     if (permissionDeniedWithoutReply && (result.ok || result.errorKind === "unknown" || result.errorKind === "permission_denied")) {
       return {
-        ...result, ok: false, errorKind: "permission_denied",
-        errorMessage: `AGY headless tool approval required for ${deniedTool ?? "a tool"}. Readonly workers have no approval channel; AGY returned no follow-up answer. Narrow the task to permitted workspace inputs.`,
+        ...result, ok: false, errorKind: "permission_denied", deniedWorkspaceRead: Boolean(deniedReadTool),
+        errorMessage: `AGY headless tool approval required for ${deniedReadTool ?? deniedTool ?? "a tool"}. Readonly workers have no approval channel; AGY returned no follow-up answer. Narrow the task to permitted workspace inputs.` +
+          (deniedReadTool ? " 读取被拒，未自动续跑。请核对实际工作区及符号链接，或由主会话提供已授权的摘要或摘录。" : ""),
       };
     }
     return sanitizeResult(result);

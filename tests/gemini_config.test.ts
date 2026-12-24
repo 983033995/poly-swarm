@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { installGeminiPlugin } from "../scripts/install-gemini-plugin.mjs";
-import { readHostBackendsConfig, writeInitialHostBackendsConfig } from "../scripts/host-install-config.mjs";
+import { persistentNodePath, readHostBackendsConfig, writeInitialHostBackendsConfig } from "../scripts/host-install-config.mjs";
 import { loadPolySwarmConfig } from "../src/core/config.js";
 import { PolySwarmDB } from "../src/core/db.js";
 import { PolySwarmEngine } from "../src/core/engine.js";
@@ -154,14 +154,14 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
     tmpDirs.push(dir);
     const root = path.join(dir, "project");
     const home = path.join(dir, "home");
-    for (const folder of ["dist", "scripts", "plugin/skills/poly-swarm"]) fs.mkdirSync(path.join(root, folder), { recursive: true });
+    for (const folder of ["dist", "scripts", "plugin-gemini/skills/poly-swarm"]) fs.mkdirSync(path.join(root, folder), { recursive: true });
     for (const file of ["server.mjs", "dashboard.html", "inline-nodes.html", "hook.mjs"]) {
       fs.writeFileSync(path.join(root, "dist", file), `fixture:${file}`);
     }
     fs.writeFileSync(path.join(root, "scripts", "worker-source.mjs"), "fixture worker source");
-    fs.writeFileSync(path.join(root, "plugin/skills/poly-swarm/SKILL.md"), "fixture skill");
+    fs.writeFileSync(path.join(root, "plugin-gemini/skills/poly-swarm/SKILL.md"), "fixture skill");
 
-    const runFixtureInstall = async (fixtureHome: string, env: NodeJS.ProcessEnv = {}) => {
+    const runFixtureInstall = async (fixtureHome: string, env: NodeJS.ProcessEnv = {}, agentRunning = false) => {
       const commands: Array<[string, readonly string[]]> = [];
       const logs: string[] = [];
       let listenCalls = 0;
@@ -170,6 +170,7 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
         runCommand: (command, args) => {
           commands.push([command, args]);
           if (command === "launchctl" && args[0] === "print") {
+            if (agentRunning) return;
             const error = Object.assign(new Error("fixture agent is not loaded"), { status: 1 });
             throw error;
           }
@@ -186,8 +187,14 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
     fs.mkdirSync(path.dirname(existingConfig), { recursive: true });
     const originalConfig = ` {\n  "backends": {\n    "agy": { "defaultModel": "my-custom-model", "env": { "HTTPS_PROXY": "http://user-proxy.invalid" } }\n  },\n  "routes": { "author": ["agy"] }\n}\n`;
     fs.writeFileSync(existingConfig, originalConfig, { mode: 0o640 });
+    fs.chmodSync(existingConfig, 0o640); // Establish the fixture even under a restrictive umask.
+    const geminiConfigPath = path.join(existingHome, ".gemini", "config", "config.json");
+    const originalGeminiConfig = `{"mcpServers":{"existing":{"command":"/custom/mcp"}}}\n`;
+    fs.mkdirSync(path.dirname(geminiConfigPath), { recursive: true });
+    fs.writeFileSync(geminiConfigPath, originalGeminiConfig);
     const existingResult = await runFixtureInstall(existingHome);
     assert.equal(fs.readFileSync(existingConfig, "utf8"), originalConfig);
+    assert.equal(fs.readFileSync(geminiConfigPath, "utf8"), originalGeminiConfig);
     assert.equal(fs.statSync(existingConfig).mode & 0o777, 0o640);
     assert.ok(existingResult.commands.some(([command, args]) => command === "launchctl" && args[0] === "bootstrap"));
     assert.ok(!existingResult.commands.some(([command, args]) => command === "launchctl" && args[0] === "bootout"));
@@ -197,8 +204,25 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
     assert.equal(fs.readFileSync(path.join(existingBase, "skills", "poly-swarm", "SKILL.md"), "utf8"), "fixture skill");
     const bridge = JSON.parse(fs.readFileSync(path.join(existingBase, "mcp.json"), "utf8"));
     assert.equal(bridge.mcpServers["poly-swarm"].args[1], "--mcp-connect");
+    const plistPath = path.join(existingHome, "Library", "LaunchAgents", `${GEMINI_LAUNCH_AGENT_LABEL}.plist`);
+    const plist = fs.readFileSync(plistPath, "utf8");
+    const programArguments = /<key>ProgramArguments<\/key><array>(.*?)<\/array>/.exec(plist)?.[1];
+    assert.ok(programArguments, "LaunchAgent plist must contain ProgramArguments");
+    const plistArgs = [...programArguments.matchAll(/<string>(.*?)<\/string>/g)].map(([, value]) =>
+      value!.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
+    const stableNode = persistentNodePath(process.execPath);
+    assert.equal(bridge.mcpServers["poly-swarm"].command, stableNode);
+    assert.equal(plistArgs[0], stableNode);
+    assert.equal(plistArgs[1], path.join(existingBase, "runtime", "server.mjs"));
     assert.equal(fs.statSync(path.join(existingBase, "runtime", "server.mjs")).mode & 0o777, 0o600);
     assert.equal(fs.statSync(existingBase).mode & 0o777, 0o700);
+
+    const reinstallResult = await runFixtureInstall(existingHome, {}, true);
+    assert.ok(!reinstallResult.commands.some(([command, args]) => command === "launchctl" && args[0] === "bootstrap"));
+    assert.ok(!reinstallResult.commands.some(([command, args]) => command === "launchctl" && args[0] === "bootout"));
+    assert.ok(reinstallResult.logs.some((line) => line.includes("未自动重启")));
+    assert.equal(fs.readFileSync(existingConfig, "utf8"), originalConfig);
+    assert.equal(fs.readFileSync(geminiConfigPath, "utf8"), originalGeminiConfig);
 
     const freshHome = path.join(home, "fresh");
     const freshConfigPath = path.join(freshHome, ".poly-swarm", "gemini-app", "backends.json");
@@ -317,17 +341,30 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
         await tools.poly_board_wait!.handler({ swarm_id: swarm.id, since: 0, timeout_ms }, {});
       }
       assert.deepEqual(waits, [10000, 2500, 12000]);
-      const workflow = { swarm_id: swarm.id, description: "short mock", phases: [
+      const workflow = { swarm_id: swarm.id, conversation_id: "gem-chat-1", description: "short mock", phases: [
         { mode: "pipeline", name: "test", steps: [{ id: "test", backend: "mock", prompt: "test" }] },
       ] };
       const background = await tools.poly_workflow!.handler(workflow, {});
       assert.match(background.content[0]!.text, /Started background workflow/);
+      assert.equal(background.structuredContent?.swarm_id, swarm.id);
+      assert.equal(background.structuredContent?.status, "running");
+      assert.equal(background.structuredContent?.background, true);
+      assert.equal(background.structuredContent?.workbench_url, publicUrlFor(swarm.id));
+      const bgId = String(background.structuredContent?.workflow_id ?? "");
+      assert.ok(bgId.startsWith("wf-"));
+      const bgFetched = await tools.poly_workflow!.handler({ workflow_id: bgId, conversation_id: "gem-chat-1" }, {});
+      assert.equal(bgFetched.structuredContent?.status, "completed");
+      assert.match(bgFetched.content[0]!.text, /completed/);
       const sync = await tools.poly_workflow!.handler({ ...workflow, background: false }, {});
       assert.match(sync.content[0]!.text, /completed/);
       const hub = await tools.poly_swarm_hub!.handler({}, {});
       assert.equal(hub.structuredContent?.workbench_url, publicUrlFor());
       assert.deepEqual(hub.structuredContent?.workbench_open, { status: "focused", browser: "Google Chrome" });
       assert.ok(hub.content[0]!.text.includes(publicUrlFor()));
+      assert.ok(hub.content[0]!.text.includes(`Gemini App build ${hub.structuredContent?.ui_build_id}; host conversation metadata: absent`));
+      const boundHub = await tools.poly_swarm_hub!.handler({}, { _meta: { conversationId: "gem-chat-1" } });
+      assert.match(boundHub.content[0]!.text, /host conversation metadata: present/);
+      assert.doesNotMatch(boundHub.content[0]!.text, /gem-chat-1/);
       const globalOpen = await tools.poly_swarm_open!.handler({ surface: "global", swarm_id: swarm.id }, {});
       assert.equal(globalOpen.structuredContent?.workbench_url, publicUrlFor());
       assert.deepEqual(globalOpen.structuredContent?.workbench_open, { status: "skipped", reason: "already_opened_recently" });
@@ -341,7 +378,7 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
       assert.deepEqual(swOpen.structuredContent?.workbench_open, { status: "failed", reason: "browser_open_failed" });
       assert.equal(opened.length, 3);
       assert.deepEqual(opened, [urlFor(), urlFor(swarm.id), urlFor(secondSwarm.id)]);
-      for (const result of [hub, globalOpen, swarmOpen, swOpen]) {
+      for (const result of [background, bgFetched, sync, hub, globalOpen, swarmOpen, swOpen]) {
         assert.doesNotMatch(JSON.stringify(result), /action_token|t1/);
         assert.doesNotMatch(result.content.map((item) => item.text).join("\n"), /action_token|t1/);
       }
@@ -349,6 +386,150 @@ describe("Gemini App 宿主适配配置与联合定案契约", () => {
       engine.shutdown(); db.close();
       pHost === undefined ? delete process.env.POLY_SWARM_HOST : (process.env.POLY_SWARM_HOST = pHost);
       pCodex === undefined ? delete process.env.CODEX_THREAD_ID : (process.env.CODEX_THREAD_ID = pCodex);
+    }
+  });
+
+  it("poly_workflow checks the wave owner before starting or retrieving a workflow without its own conversation ID", async () => {
+    const p = fs.mkdtempSync(path.join(os.tmpdir(), "poly-gem-owner-"));
+    tmpDirs.push(p);
+    const db = new PolySwarmDB(path.join(p, "n"));
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(p, "b.json")), explicitHost: "gemini-app" });
+    const server = createPolySwarmMcpServer(engine, undefined, false, { host: "gemini-app" });
+    type Res = { isError?: boolean; structuredContent?: { workflow_id?: string; status?: string } };
+    const { handler } = (server as unknown as { _registeredTools: { poly_workflow: { handler: (a: Record<string, unknown>, e: unknown) => Promise<Res> } } })._registeredTools.poly_workflow;
+    try {
+      const bound = await engine.createSwarm({ title: "Bound", repo_root: p, conversation_id: "owner" });
+      const definition = { description: "short mock", phases: [
+        { name: "test", mode: "pipeline" as const, steps: [{ id: "test", backend: "mock" as const, prompt: "test" }] },
+      ] };
+      const legacy = db.createWorkflow({ swarm_id: bound.id, description: definition.description, definition });
+      db.completeWorkflow(legacy.id, { status: "completed", results: { test: "bound-result" } });
+      for (const extra of [{}, { _meta: { conversationId: "other" } }]) {
+        const response = await handler({ workflow_id: legacy.id }, extra);
+        assert.equal(response.isError, true);
+        assert.doesNotMatch(JSON.stringify(response), /bound-result/);
+        assert.equal((await handler({ ...definition, swarm_id: bound.id }, extra)).isError, true);
+      }
+      assert.equal(db.listWorkflows(bound.id).length, 1, "rejected calls do not start work");
+      assert.equal((await handler({ workflow_id: legacy.id, conversation_id: "owner" }, {})).structuredContent?.status, "completed");
+      const unbound = await engine.createSwarm({ title: "Unbound", repo_root: p });
+      const started = await handler({ ...definition, swarm_id: unbound.id }, {});
+      assert.ok(started.structuredContent?.workflow_id);
+      assert.equal((await handler({ workflow_id: started.structuredContent.workflow_id }, {})).structuredContent?.status, "completed");
+
+      const wait = engine.waitForWorkflow.bind(engine);
+      engine.waitForWorkflow = async (params) => {
+        const result = await wait(params);
+        db.db.prepare("UPDATE swarms SET conversation_id=? WHERE id=?").run("changed", bound.id);
+        return result;
+      };
+      const changed = await handler({ workflow_id: legacy.id, conversation_id: "owner" }, {});
+      assert.equal(changed.isError, true);
+      assert.doesNotMatch(JSON.stringify(changed), /bound-result/);
+    } finally {
+      engine.shutdown();
+      db.close();
+    }
+  });
+
+  it("poly_workflow 支持后台 workflow_id 有界等待、同步超时转后台及会话/公司隔离校验", async () => {
+    const p = fs.mkdtempSync(path.join(os.tmpdir(), "poly-gem-wf-"));
+    tmpDirs.push(p);
+    const repo = path.join(p, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    const db = new PolySwarmDB(path.join(p, "n"));
+    const engine = new PolySwarmEngine({ db, config: loadPolySwarmConfig(path.join(p, "b.json")), explicitHost: "gemini-app" });
+    const urlFor = (id?: string) => `http://127.0.0.1:18803/?${id ? `swarm_id=${id}` : "surface=global"}#action_token=t1`;
+    const publicUrlFor = (id?: string) => urlFor(id).replace(/#action_token=.*$/, "");
+    const server = createPolySwarmMcpServer(engine, urlFor, false, { host: "gemini-app" });
+    type Res = { isError?: boolean; content: Array<{ text: string }>; structuredContent?: Record<string, unknown> };
+    const tools = (server as unknown as { _registeredTools: Record<string, { handler: (a: Record<string, unknown>, e: unknown) => Promise<Res> }> })._registeredTools;
+
+    try {
+      const swarm = await engine.createSwarm({ title: "Gem Workflow", repo_root: repo, conversation_id: "gem-chat-wf" });
+      const origWaitForWorkflow = engine.waitForWorkflow.bind(engine);
+      const wfWaits: Array<number | undefined> = [];
+      const runningWf = db.createWorkflow({
+        swarm_id: swarm.id,
+        description: "wait bounds probe",
+        definition: { description: "wait bounds probe", conversation_id: "gem-chat-wf", phases: [] },
+      });
+      engine.waitForWorkflow = async (params) => {
+        wfWaits.push(params.timeout_ms);
+        return db.getWorkflow(params.workflow_id);
+      };
+      for (const wait_ms of [undefined, 2500, 30000]) {
+        await tools.poly_workflow!.handler({ workflow_id: runningWf.id, ...(wait_ms !== undefined ? { wait_ms } : {}) }, { _meta: { conversationId: "gem-chat-wf" } });
+      }
+      assert.deepEqual(wfWaits, [10000, 2500, 12000]);
+      engine.waitForWorkflow = origWaitForWorkflow;
+
+      const slowStart = await tools.poly_workflow!.handler({
+        swarm_id: swarm.id,
+        description: "slow mock workflow",
+        background: false,
+        wait_ms: 40,
+        phases: [{
+          mode: "pipeline",
+          name: "slow-phase",
+          steps: [{ id: "slow", backend: "mock", prompt: '[MOCK:{"sleepMs":250,"text":"slow-ok"}]' }],
+        }],
+      }, { _meta: { conversationId: "gem-chat-wf" } });
+      assert.equal(slowStart.isError, undefined);
+      assert.equal(slowStart.structuredContent?.status, "running");
+      assert.equal(slowStart.structuredContent?.timed_out, true);
+      assert.equal(slowStart.structuredContent?.swarm_id, swarm.id);
+      assert.equal(slowStart.structuredContent?.workbench_url, publicUrlFor(swarm.id));
+      assert.doesNotMatch(JSON.stringify(slowStart), /action_token|t1/);
+      const slowWfId = String(slowStart.structuredContent?.workflow_id ?? "");
+      assert.ok(slowWfId.startsWith("wf-"));
+
+      const slowDone = await tools.poly_workflow!.handler(
+        { workflow_id: slowWfId },
+        { _meta: { conversationId: "gem-chat-wf" } },
+      );
+      assert.equal(slowDone.isError, undefined);
+      assert.equal(slowDone.structuredContent?.status, "completed");
+      assert.match(slowDone.content[0]!.text, /slow-ok/);
+
+      const crossConv = await tools.poly_workflow!.handler(
+        { workflow_id: slowWfId },
+        { _meta: { conversationId: "other-chat" } },
+      );
+      assert.equal(crossConv.isError, true);
+      assert.match(crossConv.content[0]!.text, /different conversation/);
+
+      const missingConv = await tools.poly_workflow!.handler({ workflow_id: slowWfId }, {});
+      assert.equal(missingConv.isError, true);
+      assert.doesNotMatch(JSON.stringify(missingConv), /slow-ok/);
+      const explicitConv = await tools.poly_workflow!.handler(
+        { workflow_id: slowWfId, conversation_id: "gem-chat-wf" }, {},
+      );
+      assert.equal(explicitConv.structuredContent?.status, "completed");
+      for (const invalid of ["{", "null", '{"phases":[{}]}']) {
+        db.db.prepare("UPDATE workflows SET definition_json=? WHERE id=?").run(invalid, slowWfId);
+        const unreadable = await tools.poly_workflow!.handler({ workflow_id: slowWfId }, {});
+        assert.equal(unreadable.isError, true);
+        assert.doesNotMatch(JSON.stringify(unreadable), /slow-ok/);
+      }
+
+      const privateWf = db.createWorkflow({
+        swarm_id: swarm.id,
+        description: "private deliverable workflow",
+        definition: {
+          description: "private deliverable workflow",
+          phases: [{ name: "p", mode: "pipeline", steps: [{ id: "s1", prompt: "secret", expected_company_id: "co-1" }] }],
+        },
+      });
+      const privateLookup = await tools.poly_workflow!.handler(
+        { workflow_id: privateWf.id },
+        { _meta: { conversationId: "gem-chat-wf" } },
+      );
+      assert.equal(privateLookup.isError, true);
+      assert.match(privateLookup.content[0]!.text, /deliverable workflows/);
+    } finally {
+      engine.shutdown();
+      db.close();
     }
   });
 });

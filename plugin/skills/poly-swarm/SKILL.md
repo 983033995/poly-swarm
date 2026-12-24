@@ -1,6 +1,6 @@
 ---
 name: poly-swarm
-description: Orchestrate multiple external CLI coding agents (agy, cursor, grok, opencode, codex, qoder, codebuddy, trae) via shared board, isolated git worktrees, cross-vendor verification, and live MCP App dashboard.
+description: Coordinate native host subagents and external CLI coding agents (agy, cursor, grok, opencode, codex, qoder, codebuddy, trae) via a shared board, execution tracking, cross-vendor verification, and the live MCP App dashboard.
 ---
 
 直接派单若要求作者本人提交，请在写席传 `inputs.requires: ["git_commit"]`。仅需草稿时可以省略。没有匹配凭证时，说明哪个席位/工作区缺少资格；不能删掉此要求继续派同一正式任务。主动校准会运行真实 CLI，仅在用户要求后使用 `poly_swarm(action="calibrate_commit_capability")`；校准不授予系统权限。
@@ -23,13 +23,15 @@ description: Orchestrate multiple external CLI coding agents (agy, cursor, grok,
 
 **运行中补材料**：已授权的本仓范围可预配 `inputs.on_request: [{id:"runtime",commit:"完整 SHA",directory:"src/runtime"}]`。跨仓已核对的片段可用 `{id:"contract",source:{repo,commit,path,first_line,text}}`。只读员工需要时在最终回复单独发送 `[need] {"id":"contract","reason":"核对返回值"}`；申请本仓片段还要给相对路径和起止行。由宿主在同一任务内补给原工位，最多两次；只记录来源，不计作员工亲自执行。缺授权、同一请求重复、被拒或写入结果未知时交回主会话，不能自动重放或把部分结果标成完成。
 
-**派单前核实输入和工具**：手动派单 `poly_swarm_dispatch.workers[].inputs`（或 `poly_swarm(action="add", inputs=...)`）。需要亲自读指定文件就填 `required_files`（相对被分配的仓库，隔离工位按 HEAD 核查）；需要亲自运行 Git、shell、写入则在 `requires` 填 `git_read`、`workspace_shell`、`workspace_write`。AGY 严格只读不提供 shell，不能用文字授权改变这一点；可保留指定员工，给它提交原文。如果必须亲自执行 Git，选支持的只读工位。禁止只给一个兄弟仓路径或短 SHA 就算完成交接。
+**派单前核实输入和工具**：手动派单 `poly_swarm_dispatch.workers[].inputs`（或 `poly_swarm(action="add", inputs=...)`）。需要亲自读指定文件就填 `required_files`（相对被分配的仓库，不经符号链接，隔离工位按 HEAD 核查）；需要亲自运行 Git、shell、写入则在 `requires` 填 `git_read`、`workspace_shell`、`workspace_write`。AGY 严格只读不提供 shell。指向仓外的软链接不要写成阅读指令，即使附有备用摘要；直接给已授权的摘要或摘录，证据不足则报告阻塞。读权限被拒不要自动重派。如果必须亲自执行 Git，选支持的只读工位。禁止只给一个兄弟仓路径或短 SHA 就算完成交接。
 
 **目录与检索**：需要定位未知文件时，可以在 `inputs.lookups` 提供 `{commit: 完整提交, directory: "src"}` 来列直接子项，加 `contains: "关键字"` 则返回该子树内包含字面量的文本文件。结果由宿主 Git 查出，仅投递给该工位，返回最多 32 条并标明截断；不含未提交文件、隐藏及敏感命名路径。若必须由员工亲自进行交互式搜索，声明 `requires: ["directory_list","text_search"]` 并选 Codex 只读席位，不把 AGY 的启动工具列表当作该模型能实际调用的证明。
 
 **跨仓或历史版本**：主会话在已获准读取的各仓根目录运行 `node <插件目录>/scripts/worker-source.mjs <提交号> <文件> <起始行> <结束行>`（源码检出使用仓库的 `scripts/worker-source.mjs`），先核对敏感内容，仅将必要的 JSON 对象放入目标员工的 `inputs.sources`。不要粘到共享黑板；仅提供仓名、完整 commit、相对路径、起始行及原文，不授予外部目录访问权。员工引用提供的片段只能说明读过这些行。这个入口不代替独立正式审校。
 
 ## 新需求先走通用工作流
+
+先区分**单个宿主内分工**与**启动整套交付流程**。单个同宿主调研、非正式审阅或草稿，先按下方原生委派协议选择路径；若已选原生，不再为同一工作启动外部流程。用户指定完整工作流、正式交付、隔离工位或外部账号时，按下面的流程和权限门禁执行。
 
 用户把一项新需求交给 Poly Swarm 时，先调用 `poly_workflow_route(op="preview")`。使用宿主的当前会话和用户指定或当前团队的工作区。传用户原请求和结构化判断，按**最终成果与用户实际授权**选流：要改可运行的软件走 `software_change`；只要排障结论、选型或资料报告走 `research`；业务决策备忘录走 `business_decision`；文章或短视频走对应内容预览。阅读代码、附代码示例本身不授权改仓库。
 
@@ -48,14 +50,22 @@ You orchestrate heterogeneous CLI worker agents (`agy`, `cursor`, `grok`, `openc
 - Pass the current host's `conversation_id` and the absolute `repo_root` when calling `poly_swarm_dispatch`, `poly_swarm_open`, `poly_swarm`, or `poly_workflow`, whenever the values are available. Use the actual host conversation ID; omit it when unknown. Explicit arguments take precedence over host request metadata.
 - Use `swarm_id` to target a specific wave and `team_id` to identify the organization across waves. In a new window, carry over the `team_id` or discover it with `poly_swarm(action="teams", conversation_id=..., repo_root=...)`. To resume the same organization, use `poly_swarm(action="attach", team_id=..., conversation_id=..., repo_root=...)` and follow its handoff context. Use `reopen=false` when attaching for inspection only; use `action="new_wave"` with the same `team_id` for a separate wave.
 
-## Core Workflow
+## 宿主原生子 Agent
+
+同宿主调研、非正式审阅和草稿默认优先原生委派，点名外部账号、需要独立隔离或正式审核时仍用外部路径。没有活跃任务时，先用 `poly_swarm(action="create", title, repo_root, conversation_id)` 创建空波次。用 `poly_native(op="reserve")` 登记精确的活跃 `swarm_id`、当前可信 `conversation_id`、稳定 `request_id` 和成员名称。只有宿主已核实支持所需模型与权限时才传 `native_available: true`，并且只有 `route: "native"` 且 `should_delegate: true` 时才委派一次；`external` 使用现有 CLI / ACP 工位。正式研发或正式审校传 `purpose: "formal"` 并沿用外部门禁。上报时通过同一请求 ID 调用 `poly_native(op="report")`，传 `event: {agent_id, event_id, kind}`，依次报告 `started`、进度与终态，无确切用量时不填零。工具调用可记录为过程，不能单独证明异步子 Agent 已完成。
+
+已获准在工作台复盘且工具支持 `event.message` 时，主动回报本次委派的可见原文：`started` 配 `task`，`progress` 配 `follow_up` / `reply`，实际结果配 `final`（进度或终态）。传 `event.turn_id` 和 `event.message: {kind, text, trigger_seq?}`；同轮用真实子轮次 ID，缺失时用稳定的本轮关联键，不冒充宿主 ID。仅关联已核实的同波次群聊序号。无授权、不安全、无原文或超过 16,000 个 UTF-16 单元时仅传简短 `summary`。禁止复制父会话、隐藏指令、私有推理、凭证、敏感源码和工具载荷。`record_in_chat: true` 的工作台追加不要再报一遍；仅在宿主确认其对应轮次后，接受该追加的 `ack` 可传顶层 `turn_id`。
+
+Antigravity Hook 的自动观测仅在当前活跃绑定波次显式开启后运行。子会话回调同时提供可信 `rootConversationId` 和不同的 `conversationId` 时，以后者关联子执行。主会话的 `invoke_subagent` 返回只能证明调用进度，不代表子任务完成。始终用 `op="report"` 补报真实进展和终态；不要猜测子级用量。SDK 轨迹数据不能直接推定为桌面插件数据。用 `poly_native(op="status")` 查看执行摘要与控制请求；`op="ack"` 只确认请求被接受或拒绝，只有收到宿主确认停止后才能报告已中止。原生任务状态不明时不得启动重复 CLI 任务，原生 Agent 报告不替代正式 SHA 审校。在进度检查点和收尾前读取请求，处理时遵守原授权范围。
+
+## External worker workflow
 
 1. **Inspect healthy CLI backends:**
    - Call `poly_swarm(action="backends")` first to confirm which local CLIs are enabled, installed, and not cooling down.
 2. **Dispatch workers:**
    - **个人 AI 团队（`reviewed_change`）**：用户明确指定走旧版研发变更调度时，可调用 `poly_swarm_schedule`；一般新需求先走通用入口。传入当前 `conversation_id`（可用时）、明确的 `title` 和绝对 `repo_root`，在 `schedule` 内传 `{ task: "write", template: "reviewed_change", brief, acceptance: ["可验证的验收项"], request_id }`。填写 1–3 项验收标准；该流程创建独立波次，省略 `swarm_id` 和 `team_id`。在 `schedule` 内设 `preview: true` 可先展示分工而不启动成员；已经授权执行时可直接派发。重试同一次请求时复用 `request_id`。
    - 用内联任务卡查看阶段和下一步责任人，在侧栏交付区核对验收清单、消息编号和提交证据。作者提交干净的 commit 后才安排独立审校，审校通过后等待确认合入。用户明确指定多个后端、席位或分工时，继续走 `poly_swarm_dispatch`。
-   - When the user explicitly requests legacy scheduling or only staff selection, call `poly_swarm_schedule` with the active task (or `title` and absolute `repo_root`), host `conversation_id` when available, and `schedule: { task: "read" | "write", brief, strategy: "economy" | "rigorous" | "auto", risk: "low" | "normal" | "high", request_id }`. Default to `auto` and set `high` for changes with significant consequences or hard-to-reverse effects. Reuse the same `request_id` on a retry. Use `preview: true` for a plan without launching staff. Do not wake the selected reviewer before a clean commit is submitted.
+   - When the user explicitly requests legacy scheduling or only staff selection, call `poly_swarm_schedule` with the active task (or `title` and absolute `repo_root`), host `conversation_id` when available, and `schedule: { task: "read" | "write", brief, strategy: "economy" | "rigorous" | "auto", risk: "low" | "normal" | "high", request_id }`. Default to `auto` and set `high` for changes with significant consequences or hard-to-reverse effects. Reuse the same `request_id` on a retry. Set `preview: true` inside `schedule` (not as a top-level argument) for a plan without launching staff; a top-level `preview` is ignored. Do not wake the selected reviewer before a clean commit is submitted.
    - Call `poly_swarm_dispatch(title="...", conversation_id=..., repo_root="/abs/path/to/repo", workers=[...])` (or pass an existing `swarm_id`) so the whole team renders as **one minimalist streaming-node card** in the main conversation.
    - `poly_swarm_dispatch` and `poly_swarm_open` return projected minimal skeletons (`projected: true`) to protect main conversation context; use `poly_board_read` / `poly_worker_inspect` when you need full board text or execution diffs.
    - For a named Talent Park employee, list candidates with `poly_swarm(action="staff")` and pass the selected `staff_id`. To dispatch directly to a named Antigravity company, use `poly_swarm(action="companies")` and pass its exact `company_id`. Keep configured defaults unless the user asks to override them.

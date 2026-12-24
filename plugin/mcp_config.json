@@ -2,7 +2,7 @@
   "mcpServers": {
     "poly-swarm": {
       "command": "node",
-      "args": ["${PLUGIN_ROOT}/dist/server.mjs", "--data-dir", "${PLUGIN_DATA}", "--share-talent"]
+      "args": ["${PLUGIN_ROOT}/dist/server.mjs", "--data-dir", "${PLUGIN_DATA}", "--share-talent", "--host", "antigravity"]
     }
   }
 }

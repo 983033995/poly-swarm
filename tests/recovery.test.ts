@@ -94,6 +94,13 @@ describe("requiresExplicitRecoveryRetry", () => {
     );
   });
 
+  it("does not let general mentions restart a denied AGY read-only task", () => {
+    const denied = turn({ mode: "readonly", error_kind: "permission_denied" });
+    assert.equal(requiresExplicitRecoveryRetry(worker({ role: "researcher" }), denied), true);
+    assert.equal(requiresExplicitRecoveryRetry(worker(), { ...denied, mode: "write" }), false);
+    assert.equal(requiresExplicitRecoveryRetry(worker({ backend: "grok" }), { ...denied, backend: "grok" }), false);
+  });
+
   it("conservatively gates legacy account failures whose turn did not record the account", () => {
     assert.equal(requiresExplicitRecoveryRetry(worker(), turn({ company_id: null })), true);
     assert.equal(

@@ -64,6 +64,7 @@ import {
   rosterMemberToCouncilCandidate,
 } from "../shared/team_flow.js";
 import { inferVendorFamily } from "../shared/vendor_family.js";
+import { renderNativeOverview } from "./native_view.js";
 import { getLanguage, getPreferences, t } from "./i18n.js";
 import { esc } from "./markdown.js";
 import {
@@ -1542,6 +1543,7 @@ export function renderGlobalStaff(
   ];
 
   return `<div class="tab-scroll-pane staff-gallery-pane team-flow-page">
+    ${renderNativeOverview(snap)}
     <section class="panel-card team-flow-header" aria-label="${label("staffGallery")}">
       <div class="team-flow-title-row">
         <div>
@@ -1801,7 +1803,7 @@ export function renderTeamCards(teams: TeamSummary[], options: TeamCardRenderOpt
         <span>${esc(t("archiveMembersCount"))} ${esc(worker_count)}</span>
         <span>${esc(wave_count)} ${words("轮", "waves")}</span>
         ${bound_conversations > 0 ? `<span>${esc(bound_conversations)} ${words("个会话关联", "linked chats")}</span>` : ""}
-        <span>${esc(priced_turns ? usd(known_cost_usd) : `${compact(total_tokens)} tok`)}</span>
+        <span>CLI ${esc(priced_turns ? usd(known_cost_usd) : `${compact(total_tokens)} tok`)}</span>
       </div>
       ${
         backends.length
@@ -1962,6 +1964,14 @@ function renderArchiveSignalLine(signal: { seq: number; tag: BoardMessage["tag"]
   return `<div class="team-note note-${tone}">#${esc(signal.seq)} · ${esc(signalTagText(signal.tag))}</div>`;
 }
 
+function archiveTokens(cli: string, native?: import("../shared/native.js").NativeTotals): string {
+  if (!native) return esc(cli);
+  const value = native.known_tokens == null ? words("未知", "unknown") : `${esc(compact(native.known_tokens))} tok`;
+  const missing = native.known_tokens != null && native.unknown_exec_count ? ` · ${native.unknown_exec_count} ${words("项未知", "unknown")}` : "";
+  const partial = native.known_tokens != null && native.exact_exec_count < native.executions - native.unknown_exec_count;
+  return `CLI ${esc(cli)} · ${words("原生", "Native")} ${value}${partial ? words("（部分）", " (partial)") : ""}${missing}`;
+}
+
 function renderConversationCards(
   sessions: readonly ConversationArchiveSummary[],
   repoLabels: Map<string, string>,
@@ -1998,7 +2008,7 @@ function renderConversationCards(
           <span class="archive-repo-chip mono" title="${esc(s.repo_roots.join(", "))}">${esc(shortRepo)}${esc(extraRepos)}</span>
           <span class="muted">${esc(s.wave_count)} ${esc(t("archiveWavesCount"))}</span>
           <span class="archive-list-signal ${tone ? `tone-${tone}` : "muted"}">${s.latest_signal ? `#${esc(s.latest_signal.seq)} · ${esc(signalTagText(s.latest_signal.tag))}` : esc(t("archiveNoSignal"))}</span>
-          <span class="mono muted" title="${esc(spendInfo.title)}">${esc(spendDisplay)}</span>
+          <span class="mono muted" title="${esc(spendInfo.title)}">${archiveTokens(spendDisplay, s.native_totals)}</span>
           <time class="muted" title="${esc(new Date(s.last_activity_at).toLocaleString(lang))}">${esc(formatRelativeTime(s.last_activity_at, lang))}</time>
           <span class="archive-list-cta">
             <button type="button" class="btn btn-sm-pad" data-action="open-archive-session" data-conv-id="${esc(s.conversation_id)}">${esc(t("archiveOpen"))} ›</button>
@@ -2034,7 +2044,7 @@ function renderConversationCards(
         <div class="project-history-stats">
           <span>${esc(s.wave_count)} ${esc(t("archiveWavesCount"))}</span>
           ${s.worker_count > 0 ? `<span>${esc(t("archiveMembersCount"))} ${esc(s.worker_count)}</span>` : ""}
-          <span>${esc(compact(u.total_tokens))} tok</span>
+          <span>${archiveTokens(`${compact(u.total_tokens)} tok`, s.native_totals)}</span>
           ${hitPct !== null ? `<span class="archive-hit-chip">${esc(t("archiveCacheHit"))} ${esc(hitPct)}%</span>` : ""}
           ${u.duration_ms > 0 ? `<span>${esc(fmtDurationHuman(u.duration_ms))}</span>` : ""}
           ${spendInfo.text !== "—" ? `<span class="${spendInfo.isEstimated ? "archive-est-chip" : ""}" title="${esc(spendInfo.title)}">${esc(spendInfo.text)}</span>` : ""}
@@ -2189,7 +2199,7 @@ function renderSessionArchiveDetail(
         </div>
         <div class="archive-wave-meta">
           ${w.worker_count > 0 ? `<span>${label("waveSeats")} ${esc(w.worker_count)}</span>` : ""}
-          <span>${esc(compact(wu.total_tokens))} tok</span>
+          <span>${archiveTokens(`${compact(wu.total_tokens)} tok`, w.native_totals)}</span>
           ${wHitPct !== null ? `<span class="badge archive-hit-chip">${esc(t("archiveCacheHit"))} ${esc(wHitPct)}%</span>` : ""}
           ${wu.duration_ms > 0 ? `<span>${esc(fmtDurationHuman(wu.duration_ms))}</span>` : ""}
           ${wSpendInfo.text !== "—" ? `<span class="${wSpendInfo.isEstimated ? "archive-est-chip badge" : ""}" title="${esc(wSpendInfo.title)}">${esc(wSpendInfo.text)}</span>` : ""}
@@ -2242,6 +2252,7 @@ function renderSessionArchiveDetail(
         </div>
       </div>
 
+      ${session.native_totals ? `<p class="muted">${archiveTokens(`${compact(u.total_tokens)} tok`, session.native_totals)}</p>` : ""}
       ${jumpBarHtml}
     </section>
 
@@ -2350,7 +2361,7 @@ export function renderGlobalHistory(snap: DashboardSnapshot, stateOrBusy: Archiv
                       </div>
                       <div class="archive-wave-meta">
                           ${w.worker_count > 0 ? `<span>${label("waveSeats")} ${esc(w.worker_count)}</span>` : ""}
-                        <span>${esc(compact(wu.total_tokens))} tok</span>
+                        <span>${archiveTokens(`${compact(wu.total_tokens)} tok`, w.native_totals)}</span>
                         ${wHit !== null ? `<span class="badge archive-hit-chip">${esc(t("archiveCacheHit"))} ${esc(wHit)}%</span>` : ""}
                         ${wSpend.text !== "—" ? `<span class="${wSpend.isEstimated ? "badge archive-est-chip" : ""}" title="${esc(wSpend.title)}">${esc(wSpend.text)}</span>` : ""}
                         <time class="muted" title="${esc(new Date(w.last_activity_at).toLocaleString(lang))}">${esc(formatRelativeTime(w.last_activity_at, lang))}</time>

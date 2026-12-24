@@ -1,3 +1,5 @@
+import { isNativeMember } from "../shared/native.js";
+
 /** Extract only host-supplied session hints; a matched team's repo is not a window hint. */
 export function readSessionHints(input: unknown): { conversationId?: string; repoRoot?: string } {
   if (!input || typeof input !== "object") return {};
@@ -83,7 +85,7 @@ import type {
 import { getLanguage, t } from "./i18n.js";
 import { isMissingReadFileResult, summarizeToolStep } from "./trace_model.js";
 
-export function projectTeamTaskCard(snap: Pick<DashboardSnapshot, "team_task" | "plan" | "workers" | "deliverables" | "staff_roster"> & {
+export function projectTeamTaskCard(snap: Pick<DashboardSnapshot, "team_task" | "plan" | "workers" | "deliverables" | "staff_roster" | "native"> & {
   swarm: (NonNullable<DashboardSnapshot["swarm"]> & { goal?: string | null }) | null;
 }) {
   if (!snap.swarm) return null;
@@ -101,15 +103,19 @@ export function projectTeamTaskCard(snap: Pick<DashboardSnapshot, "team_task" | 
 
   const seats = snap.workers.filter(w => !w.seat_state || w.seat_state === "active");
   const running = seats.filter(w => w.state === "working");
+  const native = snap.native?.executions.filter(isNativeMember) ?? [];
+  const nativeRunning = native.filter((x) => x.state === "running");
   const queued = seats.filter(w => w.pending_dispatch_seq != null);
   const closed = snap.swarm.status !== "active";
   const approval = seats.some(w => (w.pending_approval_count ?? 0) > 0);
-  const stage = closed ? "ended" : approval ? "approval" : running.length ? "running" :
-    queued.length ? "queued" : seats.some(w => w.state === "error") ? "needs_attention" : "standby";
+  const stage = closed ? "ended" : approval ? "approval" : running.length || nativeRunning.length ? "running" :
+    queued.length ? "queued" : seats.some(w => w.state === "error") || native.some(x => x.state === "failed" || x.state === "disconnected" || x.state === "unconfirmed") ? "needs_attention" : "standby";
   const owners = stage === "running" ? running : stage === "queued" ? queued : [];
   const duplicateNames = duplicateWorkerDisplayNames(seats, snap.staff_roster);
-  const nextText = owners.length
-    ? t(stage === "running" ? "task.awaitResult" : "task.awaitStart") + owners.map(w => workerHeadingLabel(w, snap.staff_roster, duplicateNames)).join(", ")
+  const names = owners.map(w => workerHeadingLabel(w, snap.staff_roster, duplicateNames));
+  if (stage === "running") names.push(...nativeRunning.map(x => x.name));
+  const nextText = names.length
+    ? t(stage === "running" ? "task.awaitResult" : "task.awaitStart") + names.join(", ")
     : t(closed ? "task.none" : approval ? "task.handleApproval" : stage === "needs_attention" ? "task.checkError" : "task.unassigned");
   const review = Object.values(snap.deliverables ?? {}).filter(d => d.latest_review?.tag === "review_pass" || d.latest_review?.tag === "review_fail")
     .sort((a, b) => b.latest_review!.seq - a.latest_review!.seq)[0];
@@ -588,7 +594,7 @@ export function deriveSwarmPlan(snap: DashboardSnapshot): DerivedSwarmPlan {
   const statusHint = snap.swarm.status === "done" ? "已完成" : "进行中";
   const goal = {
     title: snap.swarm.title,
-    line: `${repoName} · ${snap.workers.length} 位成员 · ${statusHint}`,
+    line: `${repoName} · ${snap.workers.length + (snap.native?.executions.filter(isNativeMember).length ?? 0)} 位成员 · ${statusHint}`,
   };
 
   const channelGroups = new Map<string, string[]>();
@@ -1402,7 +1408,7 @@ export function workerHeadingLabel(
 
 export function actorDisplayName(
   actorId: string,
-  snap?: Pick<DashboardSnapshot, "workers" | "staff_roster"> | null,
+  snap?: Pick<DashboardSnapshot, "workers" | "staff_roster" | "native"> | null,
   opts?: { selfAsYou?: boolean },
 ): string {
   const en = getLanguage() === "en";
@@ -1414,7 +1420,8 @@ export function actorDisplayName(
     const dups = duplicateWorkerDisplayNames(snap!.workers, snap?.staff_roster);
     return workerHeadingLabel(worker, snap?.staff_roster, dups);
   }
-  return `@${actorId}`;
+  const child = snap?.native?.executions.find((x) => `native:${x.id}` === actorId);
+  return child ? child.name : `@${actorId}`;
 }
 
 export function buildMentionLabelMap(

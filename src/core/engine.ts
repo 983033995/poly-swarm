@@ -1,3 +1,6 @@
+import type { NativeHost } from "../shared/native.js";
+import { isNativeHost, nativeSnapshot } from "./native_store.js";
+import { nativeOverview, nativeTotals, usageByExecution } from "./native_usage.js";
 import { describeWorkerAccess } from "../shared/worker_access.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -75,6 +78,7 @@ import type {
   WorkerSeatLifecycleRecord,
   WorkerSummary,
   WorkerSwitchRecord,
+  WorkflowRecord,
   WorkbenchTab,
   WorkspaceMode,
   WorktreeGcStatus,
@@ -141,6 +145,7 @@ import {
 } from "./db.js";
 export { TEAM_FLOW_PROFILE_KV_KEY, TeamFlowRevisionConflictError };
 import { buildDispatchGraph } from "./graph.js";
+import { withNativeGraph } from "../shared/native_graph.js";
 import { rankRoutes } from "./routing.js";
 import { requiresExplicitRecoveryRetry } from "./recovery.js";
 import {
@@ -240,7 +245,7 @@ import {
   type MergeReceiptInput,
   type MergeResult,
 } from "./worktree.js";
-import { INLINE_PATCH_LIMIT, TRIGGER_LIMIT, readFixedCommitReviewDiff, singleReviewUsesInlinePatch } from "./formal_review_evidence.js";
+import { INLINE_PATCH_LIMIT, REVIEW_MANIFEST_PREFIX, TRIGGER_LIMIT, readFixedCommitReviewDiff, singleReviewUsesInlinePatch } from "./formal_review_evidence.js";
 
 const WORKER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const RESERVED_NAMES = new Set(["all", "coordinator", "watchdog"]);
@@ -612,6 +617,7 @@ export class PolySwarmEngine extends EventEmitter {
   private healthInitialization?: Promise<BackendHealth[]>;
   private readonly agyAccounts: AgyAccounts;
   private readonly explicitHost: string | null;
+  private readonly nativePeers: Partial<Record<NativeHost, string>>;
   private isShutdown = false;
   private instanceHeartbeatTimer: NodeJS.Timeout | null = null;
   private readonly focusBySwarm = new Map<string, Omit<UiFocusState, "workbench_alive">>();
@@ -632,10 +638,12 @@ export class PolySwarmEngine extends EventEmitter {
     workspace?: WorkspaceManager;
     agyAccounts?: AgyAccounts;
     explicitHost?: string | null;
+    nativePeers?: Partial<Record<NativeHost, string>>;
   }) {
     super();
     this.db = params.db;
     this.explicitHost = params.explicitHost ?? null;
+    this.nativePeers = params.nativePeers ?? {};
     this.approvals = new ApprovalManager(this.db, {
       onWritePending: (swarmId, workerName) => {
         // Board waiters need a signal, not the private command, paths, or an approval capability.
@@ -1104,7 +1112,7 @@ export class PolySwarmEngine extends EventEmitter {
     });
   }
 
-  getDispatchGraph(swarmId: string): DispatchGraph {
+  getDispatchGraph(swarmId: string, view: "model" | "dashboard" = "dashboard"): DispatchGraph {
     const swarm = this.db.getSwarm(swarmId);
     if (!swarm) {
       throw new Error(`Swarm '${swarmId}' not found.`);
@@ -1121,7 +1129,7 @@ export class PolySwarmEngine extends EventEmitter {
     const policy = this.resolvePolicy({ swarmId: swarm.id, repoRoot: swarm.repo_root });
     this.ensureSwarmBackfilled(swarm);
     const lifecycle = this.loadSwarmLifecycleContext(swarm.id);
-    return buildDispatchGraph({
+    const graph = buildDispatchGraph({
       swarm,
       workers,
       boardMessages,
@@ -1144,6 +1152,8 @@ export class PolySwarmEngine extends EventEmitter {
         }
       }).map((worker) => worker.name)),
     });
+    const { host } = this.resolveHostContext();
+    return isNativeHost(host) ? withNativeGraph(graph, nativeSnapshot(this.db.db, host, swarmId, view)) : graph;
   }
 
   async updateDispatchPolicy(input: {
@@ -3241,6 +3251,13 @@ export class PolySwarmEngine extends EventEmitter {
     }
 
     const staff = this.resolveStaffForDispatch(params.staff_id, name, params.backend);
+    // Reject before preparing a worktree. A DB trigger enforces the same fence
+    // if another instance reserves the assignment while preparation is in flight.
+    if (this.db.db.prepare(`SELECT 1 FROM native_executions WHERE swarm_id=? AND run_generation=?
+      AND origin='delegated' AND (lower(name)=? OR staff_id=?) AND state IN ('reserved','running','disconnected')`)
+      .get(swarm.id, swarm.run_generation ?? 1, name, staff?.id ?? null)) {
+      throw new Error("Native assignment already reserved; do not launch a duplicate CLI worker.");
+    }
     if (staff && params.company_id && staff.company_id !== params.company_id) {
       throw new Error("The selected employee belongs to a different company.");
     }
@@ -5490,6 +5507,15 @@ export class PolySwarmEngine extends EventEmitter {
     if (worker.role !== "verifier") {
       return null;
     }
+    // An advisory verifier can assess supplied examples without a Git delivery.
+    // Managed plan reviewers also lack review_of, but have a formal target.
+    if (!pinnedReview && !worker.review_of && automaticDispatch(worker)?.phase !== "review" &&
+        !this.db.getAppKv(developmentRunKey(swarmId))) {
+      return "READONLY ADVISORY REVIEW: Assess the assigned scope using only permitted evidence. " +
+        "For advice or scenario analysis, no Git commit is required. Start with [done] and state findings, limits and what was not checked. " +
+        "If required evidence is missing or a formal verdict is requested without a bound target, use [blocked] and specify what is missing. " +
+        "Do not issue a formal verdict. Poly Swarm publishes your final reply; do not call poly_board_post.";
+    }
     const pinned = pinnedReview ?? null;
     const authorId = pinned?.authorId ?? (worker.review_of ? this.db.getWorker(swarmId, worker.review_of)?.id : undefined);
     const current = authorId ? this.db.getOpenDeliverable(authorId) : null;
@@ -5578,7 +5604,9 @@ export class PolySwarmEngine extends EventEmitter {
       headerParts.push(
         `You are worker '@${worker.name}' (identity: ${identityId}, role: ${worker.role}) in Poly-Swarm '${swarm.title}' (${swarm.id}).`,
       );
-      headerParts.push(`Workspace path: ${worker.workspace_path}`);
+      const workspaceLabel = worker.backend === "agy" && isReadonlyRole(worker.role) && /\s/.test(worker.workspace_path)
+        ? JSON.stringify(worker.workspace_path) : worker.workspace_path;
+      headerParts.push(`Workspace path: ${workspaceLabel}`);
       if (worker.worktree_branch) {
         headerParts.push(`Git branch: ${worker.worktree_branch} (isolated worktree; stay within this directory).`);
       }
@@ -5938,7 +5966,7 @@ export class PolySwarmEngine extends EventEmitter {
         res = await this.executeSingleTurn(swarmId, { ...worker, session_id: null }, triggerSeq, undefined, claimEpoch, true);
         if (res.handledStaleTarget) return;
       }
-      if (!res.ok && res.errorKind === "permission_denied" && res.turnProtocol !== "acp" && isReadonlyRole(worker.role) &&
+      if (!res.ok && res.errorKind === "permission_denied" && !res.deniedWorkspaceRead && res.turnProtocol !== "acp" && isReadonlyRole(worker.role) &&
           this.registry.get(worker.backend).capabilities.supportsResume && res.sessionId &&
           !this.isShutdown && this.db.getSwarm(swarmId)?.status === "active") {
         const action =
@@ -6616,8 +6644,15 @@ export class PolySwarmEngine extends EventEmitter {
       ...inputs,
       requires: inputs.requires?.filter(operation => operation !== "git_commit" || commitRequiredThisTurn),
     } : undefined;
-    const promptPreview = [reviewGuidance, promptPrefix, authorReceipt, attachedReview ? promptOverride : undefined, basePrompt]
-      .filter(Boolean).join("\n\n")
+    const throughBrief = [reviewGuidance, promptPrefix, authorReceipt, attachedReview ? promptOverride : undefined, basePrompt]
+      .filter(Boolean).join("\n\n");
+    // Only a managed verifier's host-built trigger carries its immutable
+    // evidence at the end. A marker in ordinary board text is not trusted.
+    const packet = attachedReview && managedDevelopment && promptTriggerMsg && basePrompt.endsWith(promptTriggerMsg.text)
+      ? promptTriggerMsg.text : "";
+    const manifestAt = packet.indexOf(`\n${REVIEW_MANIFEST_PREFIX}`);
+    const briefEnd = manifestAt < 0 ? throughBrief.length : throughBrief.length - packet.length + manifestAt;
+    const promptPreview = throughBrief
       + (ordinaryReviewSummary ? "\n\nOrdinary review orientation only (not a formal review scope):\n" + ordinaryReviewSummary : "");
     const prompt = promptPreview + requiredOperationPrompt(turnInputs ?? undefined)
       + (inputs?.required_files?.length ? "\nVerified at dispatch (relative files): " + JSON.stringify(inputs.required_files) : "")
@@ -7016,6 +7051,7 @@ export class PolySwarmEngine extends EventEmitter {
       const runInput = {
         cwd: worker.workspace_path,
         prompt,
+        workspaceBrief: { start: throughBrief.length - basePrompt.length, end: briefEnd, requiredFiles: inputs?.required_files },
         mode,
         formalReview: attachedReview,
         // Follow-ups must not revert to the ordinary writer's broader CLI mode.
@@ -8828,6 +8864,47 @@ export class PolySwarmEngine extends EventEmitter {
     });
   }
 
+  waitForWorkflow(params: {
+    workflow_id: string;
+    timeout_ms?: number;
+  }): Promise<WorkflowRecord | null> {
+    const existing = this.db.getWorkflow(params.workflow_id);
+    if (!existing) return Promise.resolve(null);
+    if (existing.status !== "running") return Promise.resolve(existing);
+
+    const timeoutMs = Math.max(0, Math.min(params.timeout_ms ?? 30_000, 120_000));
+    if (timeoutMs === 0) return Promise.resolve(existing);
+
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout | null = null;
+      let settled = false;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        this.off("workflow:updated", onUpdate);
+      };
+      const finish = (record: WorkflowRecord | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(record);
+      };
+      const onUpdate = (wf: WorkflowRecord) => {
+        if (wf.id !== params.workflow_id || wf.status === "running") return;
+        finish(wf);
+      };
+      this.on("workflow:updated", onUpdate);
+      const fresh = this.db.getWorkflow(params.workflow_id);
+      if (!fresh || fresh.status !== "running") {
+        finish(fresh);
+        return;
+      }
+      timer = setTimeout(() => {
+        finish(this.db.getWorkflow(params.workflow_id));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
   // --- UI Focus & Heartbeat (strictly scoped per swarm_id) ---
 
   private focusKey(swarmId?: string | null): string {
@@ -9351,7 +9428,7 @@ export class PolySwarmEngine extends EventEmitter {
     return company;
   }
 
-  private resolveStaffForDispatch(staffId: string | undefined, name: string, backend?: BackendId): StaffRosterMember | undefined {
+  resolveStaffForDispatch(staffId: string | undefined, name: string, backend?: BackendId): StaffRosterMember | undefined {
     const roster = this.getStaffRoster();
     if (staffId) {
       const member = roster.find((entry) => entry.id === staffId);
@@ -10842,6 +10919,28 @@ export class PolySwarmEngine extends EventEmitter {
       clientName: opts?.clientName,
       transport: opts?.transport ?? "http",
     });
+    const localUsage = includeEvidence && opts?.surface === "global" && isNativeHost(hostContext.host)
+      ? usageByExecution(this.db.db, hostContext.host) : undefined;
+    if (localUsage?.size && conversationArchives) {
+      // Reuse the local overview's deduplicated ledger. Never copy peer traces or
+      // merge native charges into external turn totals or price estimates.
+      const byWave = new Map<string, import("../shared/native.js").NativeUsage[]>();
+      for (const { id, swarm_id } of this.db.db.prepare("SELECT id,swarm_id FROM native_executions WHERE host=?").iterate(hostContext.host)) {
+        const usage = localUsage.get(String(id));
+        if (!usage) continue;
+        const items = byWave.get(String(swarm_id)) ?? [];
+        items.push(usage);
+        byWave.set(String(swarm_id), items);
+      }
+      for (const session of conversationArchives.sessions) {
+        const rows = session.waves.flatMap((wave) => byWave.get(wave.swarm.id) ?? []);
+        if (rows.length) session.native_totals = nativeTotals(rows);
+      }
+      for (const wave of [...conversationArchives.sessions.flatMap((s) => s.waves), ...conversationArchives.unassigned_waves]) {
+        const rows = byWave.get(wave.swarm.id);
+        if (rows) wave.native_totals = nativeTotals(rows);
+      }
+    }
     const uiFocus = this.getUiFocus(focusScopeId);
     const dispatchPolicy = this.resolvePolicy(policyTarget);
     let lifecycle: SwarmLifecycleContext | null = null;
@@ -10859,6 +10958,9 @@ export class PolySwarmEngine extends EventEmitter {
       custom_agents: listCustomAgentSpecs(this.config.configPath).map(toCustomAgentSummary),
       company_usage: this.db.aggregateCompanyUsage(),
       ...(opts?.surface === "global" ? {
+        ...(isNativeHost(hostContext.host) ? {
+          native_overview: nativeOverview(this.db.db, hostContext.host, this.nativePeers, localUsage),
+        } : {}),
         agy_companies: this.getAgyCompanies(), agy_company_usage: this.db.aggregateAgyCompanyUsage(),
         staff_performance: this.db.listStaffPerformance(),
       } : {}),
@@ -10982,6 +11084,9 @@ export class PolySwarmEngine extends EventEmitter {
           };
         })()
       : {};
+    const native = isNativeHost(hostContext.host)
+      ? nativeSnapshot(this.db.db, hostContext.host, swarm.id, includeEvidence ? "dashboard" : "model", activeConversationId ?? undefined)
+      : undefined;
     const dispatchGraph = buildDispatchGraph({
       swarm,
       workers: rawWorkers,
@@ -11007,6 +11112,7 @@ export class PolySwarmEngine extends EventEmitter {
       ...session,
       ...evidence,
       ...sessionUsageExtras,
+      ...(native ? { native } : {}),
       surface: opts?.surface ?? "workbench",
       swarm,
       swarms,
@@ -11028,7 +11134,7 @@ export class PolySwarmEngine extends EventEmitter {
       host_context: hostContext,
       council_plan: this.getCouncilPlan(swarm.id),
       dispatch_policy: dispatchPolicy,
-      dispatch_graph: dispatchGraph,
+      dispatch_graph: withNativeGraph(dispatchGraph, native),
       active_risks: lifecycle ? this.buildActiveRisks(swarm, rawWorkers, lifecycle) : [],
       merge_receipts: lifecycle ? this.buildMergeReceipts(rawWorkers, lifecycle) : [],
       config_path: this.config.configPath,

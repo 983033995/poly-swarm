@@ -1,6 +1,6 @@
 # Poly Swarm
 
-**在原有聊天里调度本机已登录的编程 CLI：隔离实现、跨厂商独立审校，确认完整 Git SHA 后再合入。**
+**在 Codex、Antigravity、WorkBuddy 和 Gemini App 中协调本机 CLI 及宿主可用的原生 Agent：统一观测任务与用量，并按完整 Git SHA 审校交付。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22%20(recommended%2026)-46a768.svg)](package.json)
@@ -9,9 +9,9 @@
 
 [English](README.en.md) · [快速上手](#快速上手) · [支持的 CLI](#cli-适配器与只读门禁矩阵) · [v0.6 团队流程](#v06-团队流程) · [参与贡献](CONTRIBUTING.md)
 
-![Codex 插件内的 Poly Swarm 团队回执：合入状态、验收清单、提交证据和两位成员](docs/media/codex-team-recap.png)
+**[▶ 52 秒看懂 Poly Swarm](https://github.com/user-attachments/assets/b0553f79-4af7-4512-8650-00249abb5c34)** · 在 Gemini 里派单，让 Codex 写出光环效果，再由 Antigravity 检查代码。
 
-*由当前插件界面渲染的团队回执。任务、成员和提交均为示例数据。*
+https://github.com/user-attachments/assets/b0553f79-4af7-4512-8650-00249abb5c34
 
 ---
 
@@ -21,6 +21,10 @@
 2. **隔离实现**：作者在独立 `git worktree` 修改代码、运行检查并提交。进展、返修意见和差异可以在聊天旁的工作台查看。
 3. **独立审校**：另一厂商的只读审校员核对累计差异和完整提交 SHA。证据不足时记录阻塞；审校期间发现共享工作区变动或快照无法验证时，正式裁决不能用于放行。
 4. **核对后合入**：在工作台查看验收清单、审校结论和提交对象，确认后才合入。提交变化后须重新审校。
+
+![Codex 插件内的 Poly Swarm 团队回执：合入状态、验收清单、提交证据和两位成员](docs/media/codex-team-recap.png)
+
+*由当前插件界面渲染的团队回执。任务、成员和提交均为示例数据。*
 
 ---
 
@@ -33,6 +37,7 @@
 | 能力维度 | Poly Swarm 怎么做 |
 | :--- | :--- |
 | **原聊天内嵌工作台** | 通过 MCP Apps（Antigravity）或本机插件/看板（Codex、WorkBuddy、独立浏览器）把团队状态、群聊、轨迹和差异聚合在一起，同时使用 `projected: true` 瘦快照保护主对话上下文。 |
+| **原生与外部 Agent 协作** | 宿主执行原生子 Agent；Poly Swarm 可在绑定波次记录其执行及可用用量，CLI / ACP 成员仍使用原外部执行路径。未知用量单独显示，避免重复累计父子记录。 |
 | **Git worktree 隔离与 SHA 合入门禁** | 服务端校验干净的作者工作树、有效的独立只读审校轮次、厂商独立性，以及裁决是否绑定当前 40/64 位完整 SHA。 |
 | **本机 CLI 与账号配置** | 各 CLI 使用各自的登录态、权限和额度。支持 `economy`、`rigorous`、`auto`、多 Antigravity 账号，以及自定义 ACP 后端（`custom:<slug>`）。 |
 | **跨宿主名册与本地诊断** | `--share-talent` 共享员工与账号配置；任务记录按宿主分别保存。可用 `scripts/task-timing-report.mjs` 只读检查耗时和返修。 |
@@ -61,7 +66,7 @@ pnpm install --frozen-lockfile
 | **Gemini App（macOS）** | `pnpm run install-gemini-plugin` | 启动独立本地服务并输出 MCP 桥接参数；再到 Gemini App 的本地 MCP 连接器中登记命令。使用 `poly_swarm_open` 或 `poly_swarm_hub` 时，由本机在浏览器打开工作台。 |
 | **独立本地浏览器看板** | `pnpm run build` | 运行 `node dist/server.mjs --data-dir ~/.poly-swarm/data --http-port 8799`，打开 `http://127.0.0.1:8799`（仅监听 `127.0.0.1`）。 |
 
-Gemini App 安装器不会改写 Gemini 的配置文件，也不会自动注册连接器。运行后按终端提示把 `~/.poly-swarm/gemini-app/mcp.json` 中的 command 和 args 填入 Gemini App 的本地 MCP 连接器。授权 token 只随本机浏览器打开请求传递，不出现在聊天回执中。
+Gemini App 安装器不会改写 Gemini 的配置文件，也不会自动注册连接器。运行后按终端提示把 `~/.poly-swarm/gemini-app/mcp.json` 中的 command 和 args 填入 Gemini App 的本地 MCP 连接器。若连接器仍使用旧的版本目录，请同步更新命令。总控回执标明构建号及是否收到宿主会话元数据；这不证明宿主能创建子任务。授权 token 只随本机浏览器打开请求传递，不出现在聊天回执中。
 
 ### 一条零成本预览指令（先试再派）
 
@@ -72,6 +77,7 @@ Gemini App 安装器不会改写 Gemini 的配置文件，也不会自动注册�
 
 更多说明：
 - 自动调度规则：[docs/staff-scheduling.md](docs/staff-scheduling.md)
+- 点击原生成员 → **会话**，按轮回看已记录的任务、追加指令和可见回复，切到 **执行流程** 看工具与用量。未采集的历史只显示摘要。[各宿主采集范围与开关](docs/native-agents.md)
 - 完整技术参考：[docs/technical-reference.md](docs/technical-reference.md)
 - 耗时与返修统计：[docs/task-timing-diagnostics.md](docs/task-timing-diagnostics.md)
 
@@ -93,6 +99,8 @@ Gemini App 安装器不会改写 Gemini 的配置文件，也不会自动注册�
 | `claude-code` | `headless_cli`（`stream-json`） | **不支持**（禁止任审校/只读） | `--resume` |
 | `opencode` | `headless_cli`（`run --format json`） | **不支持**（禁止任审校/只读） | `-s` |
 | `custom:<slug>` | `acp`（`acp_stdio`） | **按显式声明**（默认 `false`） | ACP 会话恢复 |
+
+**AGY 只读派单**：必须读取的文件请在对应工位的 `required_files` 中声明，使用工作区相对路径。派发时检查，启动和续接时按实际工作区再核对；文件缺失、不可读或路径经过符号链接时不启动 AGY。普通简报只会尽力排除可识别的仓外路径（包括指向仓外的软链接），不代表获得读取权限。跨仓请提供已授权的摘要或 `sources` 摘录。读工具被拒且无最终答复时，不自动续跑；核对材料后由协调员明确点名重新派单。
 
 ---
 

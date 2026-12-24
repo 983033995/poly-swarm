@@ -798,7 +798,7 @@ export function formatDispatchGraphSummary(graph: DispatchGraph): string {
   const s = graph.summary;
   const lines: string[] = [
     `Dispatch Graph for '${graph.title}' (${graph.swarm_id})${graph.backfilled ? " [backfilled from history]" : ""}:`,
-    `Nodes: ${s.worker_count} active worker(s), ${s.planned_only_count} planned node(s) | Edges: ${s.actual_edge_count} actual, ${s.planned_edge_count} planned`,
+    `Nodes: ${s.worker_count} active worker(s), ${s.native_count ? `${s.native_count} native seat(s), ` : ""}${s.planned_only_count} planned node(s) | Edges: ${s.actual_edge_count} actual, ${s.planned_edge_count} planned`,
     `Review status: ${s.review_pass_count} pass, ${s.review_fail_count} fail, ${s.pending_review_count} pending | Fallbacks: ${s.fallback_count} | Merges: ${s.merge_count}`,
     "",
     "Nodes:",

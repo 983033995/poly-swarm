@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import net from "node:net";
 import { pathToFileURL } from "node:url";
-import { readHostBackendsConfig, writeInitialHostBackendsConfig } from "./host-install-config.mjs";
+import { persistentNodePath, readHostBackendsConfig, writeInitialHostBackendsConfig } from "./host-install-config.mjs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -132,7 +132,7 @@ function preflight({ root, home, runtime, pluginDir, marketRoot, plist, configPa
   return copies;
 }
 
-function assemble({ copies, runtime, pluginDir, marketRoot, bundle, socket }) {
+function assemble({ node, copies, runtime, pluginDir, marketRoot, bundle, socket }) {
   fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
   const staged = [];
   try {
@@ -150,7 +150,7 @@ function assemble({ copies, runtime, pluginDir, marketRoot, bundle, socket }) {
     for (const to of staged) fs.rmSync(`${to}.next`, { force: true });
   }
   json(path.join(pluginDir, ".mcp.json"), {
-    mcpServers: { "poly-swarm": { command: process.execPath, args: [bundle, "--mcp-connect", socket] } },
+    mcpServers: { "poly-swarm": { command: node, args: [bundle, "--mcp-connect", socket] } },
   });
   const catalog = path.join(marketRoot, ".codebuddy-plugin");
   fs.mkdirSync(catalog, { recursive: true });
@@ -193,12 +193,13 @@ export async function installWorkbuddyPlugin(options) {
   const config = readHostBackendsConfig(configPath, canonicalizeBackends);
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   if (config.needsWrite) writeInitialHostBackendsConfig(configPath, config.config);
-  assemble({ copies, runtime, pluginDir, marketRoot, bundle, socket });
+  const node = persistentNodePath();
+  assemble({ node, copies, runtime, pluginDir, marketRoot, bundle, socket });
 
   // parseCliFlags 要求 --mcp-socket 必须配 --http-port；显式传入 --host workbuddy 区分 Codex 宿主。
   // --share-talent 让 server 打开共享 talent.db，三端花名册一致。
   const argv = buildWorkbuddyServerArgs({
-    node: process.execPath, bundle,
+    node, bundle,
     socket, dataDir: path.join(base, "data"), configPath, httpPort: Number(port),
   });
   writePlist({ launchAgents, plist, label, base }, argv, runCommand);

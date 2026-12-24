@@ -5,7 +5,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { readHostBackendsConfig, writeInitialHostBackendsConfig } from "./host-install-config.mjs";
+import { persistentNodePath, readHostBackendsConfig, writeInitialHostBackendsConfig } from "./host-install-config.mjs";
 
 // 以下纯函数与 src/core/gemini_config.ts 保持等价；
 // 安装脚本为独立 .mjs，内联实现以避免运行时依赖 TS 编译，并由 gemini_config.test.ts 校验无漂移。
@@ -107,7 +107,9 @@ function writePlist(paths, argv, runCommand) {
   runCommand("plutil", ["-lint", paths.plist]);
 }
 
-function assemble(paths) {
+function assemble(paths, node) {
+  const skillSource = path.join(paths.root, "plugin-gemini", "skills", "poly-swarm", "SKILL.md");
+  if (!fs.existsSync(skillSource)) throw new Error("缺少 Gemini App 专用协调技能 SKILL.md，未更新运行时。");
   fs.mkdirSync(paths.runtime, { recursive: true, mode: 0o700 });
   for (const file of DIST_FILES) {
     const from = path.join(paths.root, "dist", file);
@@ -122,12 +124,9 @@ function assemble(paths) {
     fs.copyFileSync(workerSource, path.join(paths.scriptsDestDir, "worker-source.mjs"));
   }
   fs.mkdirSync(paths.skillDestDir, { recursive: true, mode: 0o700 });
-  const skillSource = path.join(paths.root, "plugin", "skills", "poly-swarm", "SKILL.md");
-  if (fs.existsSync(skillSource)) {
-    fs.copyFileSync(skillSource, path.join(paths.skillDestDir, "SKILL.md"));
-  }
+  fs.copyFileSync(skillSource, path.join(paths.skillDestDir, "SKILL.md"));
   json(paths.mcpConfigPath, buildGeminiMcpBridgeConfig({
-    node: process.execPath,
+    node,
     bundle: paths.bundle,
     socket: paths.socket,
   }));
@@ -159,6 +158,7 @@ export async function installGeminiPlugin(options) {
   paths.bundle = path.join(paths.runtime, "server.mjs");
   const configPath = path.join(paths.base, "backends.json");
   const env = options.env ?? process.env;
+  const node = persistentNodePath(process.execPath);
 
   if (platform !== "darwin") throw new Error("Gemini App LaunchAgent installation requires macOS.");
   let running = false;
@@ -172,7 +172,7 @@ export async function installGeminiPlugin(options) {
   const backendConfig = readHostBackendsConfig(configPath, (current) => canonicalizeBackends(current, env));
 
   fs.mkdirSync(paths.base, { recursive: true, mode: 0o700 });
-  assemble(paths);
+  assemble(paths, node);
   for (const d of [paths.base, path.join(paths.base, "data"), paths.runtime, paths.scriptsDestDir, path.join(paths.base, "skills"), paths.skillDestDir]) {
     fs.mkdirSync(d, { recursive: true, mode: 0o700 }); fs.chmodSync(d, 0o700);
   }
@@ -182,7 +182,7 @@ export async function installGeminiPlugin(options) {
   if (backendConfig.needsWrite) writeInitialHostBackendsConfig(configPath, backendConfig.config);
 
   const argv = buildGeminiServerArgs({
-    node: process.execPath,
+    node,
     bundle: paths.bundle,
     socket: paths.socket,
     dataDir: path.join(paths.base, "data"),

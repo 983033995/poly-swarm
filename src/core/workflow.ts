@@ -1,5 +1,6 @@
 import { createWorkerOperationProofTracker, trackWorkerOperationProof, missingTrackedWorkerEvidence } from "./worker_proof.js";
 import fs from "node:fs";
+import path from "node:path";
 import { prepareWorkerInputs, requiredOperationPrompt } from "./prepare_worker_inputs.js";
 import { WORKER_INPUTS, missingOperation, sourcePrompt } from "./worker_inputs.js";
 import { runWithWorkerMaterials } from "./worker_materials.js";
@@ -143,12 +144,17 @@ export class WorkflowRunner {
     this.engine = engine;
   }
 
-  async run(definition: WorkflowDefinition): Promise<WorkflowRecord> {
+  async start(definition: WorkflowDefinition): Promise<{ workflow: WorkflowRecord; done: Promise<WorkflowRecord> }> {
     validateWorkflowDefinition(definition);
+
+    const hasWorkerInputs = definition.phases.some((phase) => phase.steps.some((s) => Boolean(s.worker_inputs)));
+    const explicitRoot = definition.repo_root?.trim() || undefined;
+    const isExistingDir = (dir?: string) => Boolean(dir && fs.existsSync(dir) && fs.statSync(dir).isDirectory());
 
     let swarmId = definition.swarm_id ?? null;
     const createdByWorkflow = !swarmId;
-    let cwd = definition.repo_root || process.cwd();
+    let cwd = explicitRoot || process.cwd();
+    let swarmRepoRoot: string;
 
     if (swarmId) {
       const existing = this.engine.db.getSwarm(swarmId);
@@ -158,20 +164,31 @@ export class WorkflowRunner {
       if (definition.team_id && existing.team_id !== definition.team_id) {
         throw new Error(`Swarm '${swarmId}' does not belong to team '${definition.team_id}'.`);
       }
-      if (!definition.repo_root) cwd = existing.repo_root;
-      if (definition.phases.some(phase => phase.steps.some(s => s.worker_inputs)) &&
-          fs.realpathSync(cwd) !== fs.realpathSync(existing.repo_root)) throw new Error("Worker inputs must use the assigned project workspace.");
+      swarmRepoRoot = existing.repo_root;
+      if (hasWorkerInputs) {
+        cwd = explicitRoot || existing.repo_root;
+        if (fs.realpathSync(cwd) !== fs.realpathSync(existing.repo_root)) {
+          throw new Error("Worker inputs must use the assigned project workspace.");
+        }
+      } else if (isExistingDir(explicitRoot)) {
+        cwd = path.resolve(explicitRoot!);
+      } else {
+        cwd = existing.repo_root;
+      }
     } else {
       const team = definition.team_id ? this.engine.db.getTeam(definition.team_id) : null;
       const swarm = await this.engine.createSwarm({
         title: `Workflow: ${definition.description}`,
-        repo_root: definition.repo_root || team?.repo_root || cwd,
+        repo_root: explicitRoot || team?.repo_root || cwd,
         team_id: definition.team_id,
         conversation_id: definition.conversation_id,
         auto_created_by_workflow: true,
       });
       swarmId = swarm.id;
-      cwd = swarm.repo_root;
+      swarmRepoRoot = swarm.repo_root;
+      cwd = !hasWorkerInputs && isExistingDir(explicitRoot)
+        ? path.resolve(explicitRoot!)
+        : swarm.repo_root;
     }
 
     const wf = this.engine.db.createWorkflow({
@@ -182,11 +199,37 @@ export class WorkflowRunner {
         steps: phase.steps.map(({worker_inputs: _privateInputs, ...publicStep}) => publicStep)}))},
     });
 
+    const done = this.executePrepared({
+      wf,
+      swarmId: swarmId!,
+      swarmRepoRoot,
+      cwd,
+      createdByWorkflow,
+      definition,
+    });
+    return { workflow: wf, done };
+  }
+
+  async run(definition: WorkflowDefinition): Promise<WorkflowRecord> {
+    const { done } = await this.start(definition);
+    return done;
+  }
+
+  private async executePrepared(input: {
+    wf: WorkflowRecord;
+    swarmId: string;
+    swarmRepoRoot: string;
+    cwd: string;
+    createdByWorkflow: boolean;
+    definition: WorkflowDefinition;
+  }): Promise<WorkflowRecord> {
+    const { wf, swarmId, swarmRepoRoot, cwd, createdByWorkflow, definition } = input;
     const results: Record<string, unknown> = {};
     const appendLog = (msg: string) => {
       this.engine.db.appendWorkflowLog(wf.id, `[${new Date().toISOString()}] ${msg}`);
     };
 
+    let finalRecord: WorkflowRecord | null = null;
     try {
       for (const phase of definition.phases) {
         appendLog(`Phase '${phase.name}' (${phase.mode}, ${phase.steps.length} step(s))`);
@@ -204,7 +247,8 @@ export class WorkflowRunner {
                 try {
                   const out = await this.executeStep(
                     wf.id,
-                    swarmId!,
+                    swarmId,
+                    swarmRepoRoot,
                     cwd,
                     step,
                     results,
@@ -228,7 +272,7 @@ export class WorkflowRunner {
         } else {
           for (const step of phase.steps) {
             const out = await this.engine.runWithConcurrencySlot(() =>
-              this.executeStep(wf.id, swarmId!, cwd, step, results, appendLog),
+              this.executeStep(wf.id, swarmId, swarmRepoRoot, cwd, step, results, appendLog),
             );
             results[step.id] = out;
           }
@@ -236,7 +280,7 @@ export class WorkflowRunner {
       }
 
       this.engine.db.completeWorkflow(wf.id, { status: "completed", results });
-      return this.engine.db.getWorkflow(wf.id)!;
+      finalRecord = this.engine.db.getWorkflow(wf.id)!;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       appendLog(`FAILED: ${message}`);
@@ -245,7 +289,7 @@ export class WorkflowRunner {
         results,
         error: message,
       });
-      return this.engine.db.getWorkflow(wf.id)!;
+      finalRecord = this.engine.db.getWorkflow(wf.id)!;
     } finally {
       if (createdByWorkflow) {
         this.engine.db.transaction(() => {
@@ -262,19 +306,23 @@ export class WorkflowRunner {
           }
         });
       }
+      finalRecord ??= this.engine.db.getWorkflow(wf.id)!;
+      this.engine.emit("workflow:updated", finalRecord);
     }
+    return finalRecord;
   }
 
   private async executeStep(
     workflowId: string,
     swarmId: string,
+    swarmRepoRoot: string,
     cwd: string,
     step: WorkflowStepDef,
     results: Record<string, unknown>,
     appendLog: (msg: string) => void,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    const policy = this.engine.resolvePolicy({ swarmId, repoRoot: cwd });
+    const policy = this.engine.resolvePolicy({ swarmId, repoRoot: swarmRepoRoot });
     const staff = step.staff_id
       ? this.engine.resolveReadonlyWorkflowStaff(step.staff_id, swarmId, true, step.expected_company_id)
       : null;
@@ -383,6 +431,7 @@ export class WorkflowRunner {
     let res = await runWithWorkerMaterials(adapter, {
       cwd,
       prompt: privatePrompt,
+      workspaceBrief: { start: 0, end: prompt.length, requiredFiles: inputs?.required_files },
       mode,
       model: effectiveModel,
       effort: effectiveEffort,

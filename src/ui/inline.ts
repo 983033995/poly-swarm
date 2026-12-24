@@ -12,6 +12,7 @@ import type {
 import { STUDIO_AVATAR_URIS } from "./assets_studio.generated.js";
 import { registerEmployeeAvatarAssets, renderBrandLogoSvg, renderEmployeeAvatarSvg } from "./avatars_3d.js";
 import { readBrowserWorkbench } from "./browser_workbench.js";
+import { nativeMembers, runningNativeMembers, renderNativeExecutions } from "./native_view.js";
 import { applyPreferences, getLanguage, getPreferences, hydratePreferences, t } from "./i18n.js";
 import { esc, renderMarkdown } from "./markdown.js";
 import {
@@ -1670,9 +1671,10 @@ function tickElapsed(): void {
 }
 
 function pillMetaText(workers: WorkerSummary[], snap: DashboardSnapshot | null): string {
-  const workingCount = workers.filter((w) => w.state === "working").length;
+  const workingCount = workers.filter((w) => w.state === "working").length + (snap ? runningNativeMembers(snap).length : 0);
   if (workingCount > 0) return `${esc(workingCount)} ${words("运行中", "running")}`;
   if (snap?.swarm?.status === "done") return words("已完成", "completed");
+  if (snap && nativeMembers(snap).length) return words("待命中", "Idle");
   return `${esc(compact(snap?.usage_totals.total_tokens ?? 0))} tokens`;
 }
 
@@ -1681,7 +1683,9 @@ function renderCollapsedPill(
   snap: DashboardSnapshot | null,
   sidebarHtml: string,
 ): string {
-  const extraCount = Math.max(0, workers.length - 4);
+  const children = snap ? nativeMembers(snap) : [];
+  const count = workers.length + children.length;
+  const extraCount = Math.max(0, count - 4);
   const stack = workers
     .slice(0, 4)
     .map((w) =>
@@ -1695,11 +1699,13 @@ function renderCollapsedPill(
         animated: false,
       }),
     )
-    .join("");
+    .join("") + children.slice(0, Math.max(0, 4 - workers.length)).map((x) => renderEmployeeAvatarSvg({
+      backend: x.host === "antigravity" || x.host === "gemini-app" ? "agy" : x.host, model: x.actual_model, name: x.name, size: 24, animated: false,
+    })).join("");
   return `<div class="team-pill-bar${inlineMode === "recap" ? " is-recap" : ""}">
     <button type="button" class="team-pill-toggle" data-action="collapse" aria-expanded="false">
       <span class="pill-avatar-stack" aria-hidden="true">${stack}${extraCount > 0 ? `<span class="pill-avatar-more">+${esc(extraCount)}</span>` : ""}</span>
-      <span class="pill-count">${esc(workers.length)} ${words("位团队成员", "team members")}</span>
+      <span class="pill-count">${esc(count)} ${words("位团队成员", "team members")}</span>
       <span class="pill-meta">${pillMetaText(workers, snap)}</span>
       <span class="pill-chevron" aria-hidden="true">⌄</span>
     </button>
@@ -1713,6 +1719,7 @@ function render(): void {
   if (!root) return;
   const snap = snapshot;
   const workers = snap?.workers ?? [];
+  const memberCount = workers.length + (snap ? nativeMembers(snap).length : 0);
   const task = snap && projectTeamTaskCard(snap);
   const groupMembers = task?.template === "reviewed_change" && inlineMode !== "recap";
   const previousMembers = groupMembers ? root.querySelectorAll<HTMLDetailsElement>(".task-members")[0] : undefined;
@@ -1746,16 +1753,17 @@ function render(): void {
       <div class="badge-meta">${esc(staticReceipt.status)}</div></div></div>
     <div class="inline-tools">${languageButton}</div></header>
     ${staticReceipt.isError ? `<p class="inline-error" role="alert">${esc(staticReceipt.message)}</p>` : `<div class="inline-notice">${esc(staticReceipt.message)}</div>`}`
-    : collapsed && workers.length && !groupMembers
+    : collapsed && memberCount && !groupMembers
     ? `${renderCollapsedPill(workers, snap, sidebar)}
+      ${snap ? renderNativeExecutions(snap, { compact: true }) : ""}
       ${task ? renderTeamTask(task) : ""}
       ${guide}
       ${error ? `<p class="inline-error" role="alert">${esc(error)}</p>` : ""}`
     : `<header class="inline-header">
     <div class="badge-brand">${renderBrandLogoSvg(26)}<div><strong>${task ? label("task.title") : esc(snap?.swarm?.title ?? "Poly Swarm")}</strong>
-      <div class="badge-meta">${snap?.swarm ? `${esc(workers.length)} ${words("席位", "seats")} · ${esc(compact(snap.usage_totals.total_tokens))} tokens · ${cost(snap.usage_totals)}` : label(snap ? "noProject" : "inlineLoading")}</div></div></div>
+      <div class="badge-meta">${snap?.swarm ? !workers.length && memberCount ? `${memberCount} ${words("位团队成员", "team members")}` : `${esc(workers.length)} ${words("外部 CLI 席位", "external CLI seats")} · ${esc(compact(snap.usage_totals.total_tokens))} CLI tokens · ${cost(snap.usage_totals)}` : label(snap ? "noProject" : "inlineLoading")}</div></div></div>
     <div class="inline-tools">${sidebar}${languageButton}
-      ${workers.length && !groupMembers ? `<button type="button" class="inline-btn" data-action="collapse" aria-expanded="true">${words("收起成员 ⌃", "Hide team ⌃")}</button>` : ""}</div></header>
+      ${memberCount && !groupMembers ? `<button type="button" class="inline-btn" data-action="collapse" aria-expanded="true">${words("收起成员 ⌃", "Hide team ⌃")}</button>` : ""}</div></header>
     ${task ? renderTeamTask(task) : ""}
     ${guide}
     ${workers.length && snap ? (() => {
@@ -1763,6 +1771,7 @@ function render(): void {
       const nodes = `<div class="nodes-card">${workers.map((w) => renderWorker(w, snap, dups)).join("")}</div>`;
       return groupMembers ? `<details class="task-members" data-wave="${esc(snap.swarm?.id)}"${previousMembers?.dataset.wave === snap.swarm?.id && previousMembers?.open ? " open" : ""}><summary>${label("employees")} · ${esc(workers.length)}</summary>${nodes}</details>` : nodes;
     })() : ""}
+    ${snap ? renderNativeExecutions(snap, { compact: true }) : ""}
     ${error ? `<p class="inline-error" role="alert">${esc(error)}</p>` : ""}`;
   if (markup === previousMarkup) {
     syncElapsedTimer();

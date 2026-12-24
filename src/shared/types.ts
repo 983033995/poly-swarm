@@ -815,6 +815,7 @@ export type GraphNodeKind =
   | "coordinator"
   | "user"
   | "worker"
+  | "native"
   | "planned"
   | "workflow_step"
   | "repo";
@@ -842,6 +843,17 @@ export interface DispatchEdgeRecord {
   label: string | null;
   meta_json: string | null;
   created_at: number;
+  /** Native timeline marker and bounded display fields; never copy NativeEvent.summary here. */
+  native_event_id?: string;
+  native_execution_id?: string;
+  native_host?: import("./native.js").NativeHost;
+  native_kind?: import("./native.js").NativeEvent["kind"];
+  native_source?: import("./native.js").NativeSource;
+  native_agent_id?: string;
+  native_name?: string;
+  native_model?: string;
+  native_tool?: string;
+  native_status?: string;
 }
 
 export interface DispatchGraphNode {
@@ -866,6 +878,10 @@ export interface DispatchGraphNode {
   total_tokens?: number;
   cost_usd?: number;
   review_status?: "pending" | "pass" | "fail" | null;
+  /** Native-only identity metadata; kept separate from schedulable worker fields. */
+  native_execution_id?: string;
+  native_host?: import("./native.js").NativeHost;
+  native_state?: import("./native.js").NativeState;
 }
 
 export interface DispatchGraphEdge {
@@ -885,6 +901,7 @@ export interface DispatchGraphEdge {
 
 export interface DispatchGraphSummary {
   worker_count: number;
+  native_count?: number;
   planned_only_count: number;
   actual_edge_count: number;
   planned_edge_count: number;
@@ -1085,6 +1102,7 @@ export interface VendorUsageSummary {
 }
 
 export interface ConversationWaveSummary extends SwarmBriefSummary {
+  native_totals?: import("./native.js").NativeTotals;
   swarm: SwarmRecord;
   team_id: string | null;
   team_name: string | null;
@@ -1097,6 +1115,7 @@ export interface ConversationWaveSummary extends SwarmBriefSummary {
 }
 
 export interface ConversationArchiveSummary {
+  native_totals?: import("./native.js").NativeTotals;
   conversation_id: string;
   title: string | null;
   custom_title: string | null;
@@ -1387,6 +1406,8 @@ export interface CouncilPlanRecord {
 }
 
 export interface DashboardSnapshot {
+  native?: import("./native.js").NativeSnapshot;
+  native_overview?: import("./native.js").NativeHostOverview[];
   surface?: "workbench" | "inline" | "global";
   swarm: SwarmRecord | null;
   swarms: SwarmRecord[];

@@ -601,6 +601,7 @@ if (process.argv[2] === "app-server") {
         "poly_swarm_hub",
         "poly_swarm_dispatch",
         "poly_swarm_recap",
+        "poly_native",
         "poly_swarm",
         "poly_board_post",
         "poly_board_read",
@@ -685,6 +686,9 @@ if (process.argv[2] === "app-server") {
 
       for (const appTool of [
         "app_get_dashboard",
+        "app_native_action",
+        "app_native_events",
+        "app_native_messages",
         "app_respond_approval",
         "app_team_action",
         "app_preferences",

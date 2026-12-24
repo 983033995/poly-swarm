@@ -1,3 +1,4 @@
+import { NATIVE_ACTION, NATIVE_EVENTS_REQUEST, nativeAction, nativeEvents, nativeMessages } from "./native_actions.js";
 import { DELIVERABLE_REQUEST, deliverableAction, TEAM_WORKFLOW_DEFAULT_REQUEST, teamWorkflowDefaultAction } from "./deliverable_actions.js";
 import { developmentPlanAction } from "../core/development_plan.js";
 import { BusinessWorkflowConflict } from "../core/business_workflow.js";
@@ -86,7 +87,7 @@ function assertUiActionToken(engine: PolySwarmEngine, provided: unknown): void {
 
 function isReadOnlyPost(pathname: string, op: unknown): boolean {
   // Deliverable-workflow "get" is not exempt: legacy drafts can be persisted on read.
-  return (pathname === "/api/team-workflow-default" && op === "get") ||
+  return pathname === "/api/native-messages" || (pathname === "/api/team-workflow-default" && op === "get") ||
     (pathname === "/api/development-plan" && (op === "suggest" || op === "preview" || op === "status"));
 }
 
@@ -257,6 +258,41 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
         return;
       }
 
+      // Same-origin JSON only. Archived/read-only workbenches need no write credential to inspect a conversation.
+      if (req.method === "POST" && url.pathname === "/api/native-messages") {
+        const query = NATIVE_EVENTS_REQUEST.safeParse(postBody);
+        if (!query.success) throw new HttpError(400, "Invalid native message query");
+        try {
+          sendJson(res, 200, nativeMessages(engine, query.data));
+        } catch (err) {
+          if (err instanceof Error && /cursor/i.test(err.message)) throw new HttpError(400, err.message);
+          throw new HttpError(404, "Native conversation not found for this host and wave");
+        }
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/native-events") {
+        const keys = [...url.searchParams.keys()];
+        if (keys.some((key) => !["swarm_id", "execution_id", "before"].includes(key)) ||
+            new Set(keys).size !== keys.length) {
+          throw new HttpError(400, "Invalid native event query parameters");
+        }
+        const query = NATIVE_EVENTS_REQUEST.safeParse({
+          swarm_id: url.searchParams.get("swarm_id"),
+          execution_id: url.searchParams.get("execution_id"),
+          ...(url.searchParams.has("before") ? { before: Number(url.searchParams.get("before")) } : {}),
+        });
+        if (!query.success) throw new HttpError(400, z.prettifyError(query.error));
+        try {
+          sendJson(res, 200, nativeEvents(engine, query.data));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (/cursor/i.test(message)) throw new HttpError(400, message);
+          throw new HttpError(404, "Native execution not found for this host and wave");
+        }
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === "/api/teams") {
         sendJson(res, 200, await runTeamAction(engine, {
           action: "list",
@@ -281,6 +317,17 @@ export function startDashboardHttpServer(engine: PolySwarmEngine, port: number):
 
       if (req.method === "POST" && url.pathname === "/api/development-plan") {
         sendJson(res, 200, await developmentPlanAction(engine, postBody));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/native") {
+        const body = NATIVE_ACTION.safeParse(postBody);
+        if (!body.success) throw new HttpError(400, z.prettifyError(body.error));
+        try {
+          sendJson(res, 200, nativeAction(engine, body.data));
+        } catch (err) {
+          throw new HttpError(409, err instanceof Error ? err.message : String(err));
+        }
         return;
       }
 

@@ -7,6 +7,32 @@
         "command": "./scripts/post-invocation-hook.sh",
         "timeout": 5
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/post-invocation-hook.sh --native-antigravity",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/post-invocation-hook.sh --native-antigravity",
+        "timeout": 2
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/post-invocation-hook.sh --native-antigravity",
+        "timeout": 2
+      }
     ]
   }
 }
